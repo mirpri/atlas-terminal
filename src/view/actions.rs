@@ -91,7 +91,8 @@ impl AtlasView {
             let start_current = self.app_settings.start_directory.eq_ignore_ascii_case("current");
             if start_current {
                 let active_cwd = self.active_pane().and_then(|pane| {
-                    let live = pane.session.borrow().pid.and_then(crate::cwd::process_cwd);
+                    let s = pane.session.borrow();
+                    let live = s.reported_cwd.clone().or_else(|| s.pid.and_then(crate::cwd::process_cwd));
                     crate::workspace::sanitize_working_dir(live.or_else(|| pane.cwd.clone()))
                 });
                 active_cwd.or_else(|| crate::workspace::resolve_start_directory("current", None))
@@ -333,7 +334,8 @@ impl AtlasView {
         };
         let inherit_cwd = match tab.panes.get(tab.active_pane) {
             Some(pane) => {
-                let live_cwd = pane.session.borrow().pid.and_then(crate::cwd::process_cwd);
+                let s = pane.session.borrow();
+                let live_cwd = s.reported_cwd.clone().or_else(|| s.pid.and_then(crate::cwd::process_cwd));
                 crate::workspace::sanitize_working_dir(live_cwd.or_else(|| pane.cwd.clone()))
             }
             None => None,
@@ -540,7 +542,7 @@ impl AtlasView {
                             };
                             for hud_json in huds {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&hud_json) {
-                                    let title = val["title"].as_str().unwrap_or("Atlas Terminal");
+                                    let title = val["title"].as_str().unwrap_or("Atlas+");
                                     let msg = val["message"].as_str().unwrap_or("");
                                     let status = val["status"].as_str().unwrap_or("info");
                                     let action = val["action"].as_str().unwrap_or("notify");
@@ -589,7 +591,7 @@ impl AtlasView {
                                             && !crate::rounded_corners::is_active()
                                         {
                                             crate::platform::send_desktop_notification(
-                                                "Atlas Terminal",
+                                                "Atlas+",
                                                 &format!("{cmd_name} finished in {elapsed}s"),
                                             );
                                         }
@@ -611,7 +613,7 @@ impl AtlasView {
                                     && !crate::rounded_corners::is_active()
                                 {
                                     crate::platform::send_desktop_notification(
-                                        "Atlas Terminal",
+                                        "Atlas+",
                                         &format!("{cmd_name} exited in {elapsed}s"),
                                     );
                                 }

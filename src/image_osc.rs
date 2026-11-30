@@ -102,6 +102,7 @@ pub enum OscScannerEvent {
     Kitty(KittyAction),
     SideBySideCompensation,
     HudNotification(String),
+    CwdChanged(std::path::PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,8 @@ enum ScannerState {
     DropUntilEnd,
     HudPayload,
     HudEscape,
+    CwdPayload,
+    CwdEscape,
     Apc,
     KittyParams,
     KittyPayload,
@@ -188,6 +191,7 @@ pub struct Osc1337Scanner {
     params_buf: Vec<u8>,
     payload_buf: Vec<u8>,
     post_image_buf: Vec<u8>,
+    cwd_is_osc7: bool,
     kitty_chunk: Option<(KittyParams, Vec<u8>)>,
 }
 
@@ -205,6 +209,7 @@ impl Osc1337Scanner {
             params_buf: Vec::with_capacity(256),
             payload_buf: Vec::with_capacity(8192),
             post_image_buf: Vec::with_capacity(32),
+            cwd_is_osc7: false,
             kitty_chunk: None,
         }
     }
@@ -249,9 +254,13 @@ impl Osc1337Scanner {
 
                     const PREFIX_IMG: &[u8] = b"1337;File=";
                     const PREFIX_HUD: &[u8] = b"1338;hud;";
+                    const PREFIX_OSC7: &[u8] = b"7;";
+                    const PREFIX_OSC9_9: &[u8] = b"9;9;";
 
                     let could_be_img = len <= PREFIX_IMG.len() && self.header_buf[..len] == PREFIX_IMG[..len];
                     let could_be_hud = len <= PREFIX_HUD.len() && self.header_buf[..len] == PREFIX_HUD[..len];
+                    let could_be_osc7 = len <= PREFIX_OSC7.len() && self.header_buf[..len] == PREFIX_OSC7[..len];
+                    let could_be_osc9_9 = len <= PREFIX_OSC9_9.len() && self.header_buf[..len] == PREFIX_OSC9_9[..len];
 
                     if could_be_img {
                         if len == PREFIX_IMG.len() {
@@ -270,6 +279,26 @@ impl Osc1337Scanner {
                             self.header_buf.clear();
                             self.payload_buf.clear();
                             self.state = ScannerState::HudPayload;
+                        }
+                    } else if could_be_osc7 {
+                        if len == PREFIX_OSC7.len() {
+                            if !clean_bytes.is_empty() {
+                                events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
+                            }
+                            self.header_buf.clear();
+                            self.payload_buf.clear();
+                            self.cwd_is_osc7 = true;
+                            self.state = ScannerState::CwdPayload;
+                        }
+                    } else if could_be_osc9_9 {
+                        if len == PREFIX_OSC9_9.len() {
+                            if !clean_bytes.is_empty() {
+                                events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
+                            }
+                            self.header_buf.clear();
+                            self.payload_buf.clear();
+                            self.cwd_is_osc7 = false;
+                            self.state = ScannerState::CwdPayload;
                         }
                     } else {
                         // Mismatch with both OSC 1337 and OSC 1338: pass through
@@ -304,6 +333,32 @@ impl Osc1337Scanner {
                         self.payload_buf.push(0x1B);
                         self.payload_buf.push(byte);
                         self.state = ScannerState::HudPayload;
+                    }
+                }
+                ScannerState::CwdPayload => {
+                    if byte == 0x07 {
+                        if let Some(path) = parse_osc_cwd(self.cwd_is_osc7, &self.payload_buf) {
+                            events.push(OscScannerEvent::CwdChanged(path));
+                        }
+                        self.payload_buf.clear();
+                        self.state = ScannerState::Ground;
+                    } else if byte == 0x1B {
+                        self.state = ScannerState::CwdEscape;
+                    } else if self.payload_buf.len() < 4096 {
+                        self.payload_buf.push(byte);
+                    }
+                }
+                ScannerState::CwdEscape => {
+                    if byte == b'\\' {
+                        if let Some(path) = parse_osc_cwd(self.cwd_is_osc7, &self.payload_buf) {
+                            events.push(OscScannerEvent::CwdChanged(path));
+                        }
+                        self.payload_buf.clear();
+                        self.state = ScannerState::Ground;
+                    } else {
+                        self.payload_buf.push(0x1B);
+                        self.payload_buf.push(byte);
+                        self.state = ScannerState::CwdPayload;
                     }
                 }
                 ScannerState::Params => {
@@ -733,6 +788,62 @@ pub fn compute_kitty_grid_size(
     (c.min(grid_cols.max(1)), r.min(grid_rows.max(1)))
 }
 
+fn parse_osc_cwd(is_osc7: bool, payload: &[u8]) -> Option<std::path::PathBuf> {
+    let raw = std::str::from_utf8(payload).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !is_osc7 {
+        let p = std::path::PathBuf::from(raw);
+        return p.is_dir().then_some(p);
+    }
+    let rest = raw.strip_prefix("file://").unwrap_or(raw);
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else if let Some(idx) = rest.find('/') {
+        &rest[idx..]
+    } else {
+        rest
+    };
+    let decoded = percent_decode(path_part);
+    #[cfg(windows)]
+    let normalized = {
+        let s = if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+            &decoded[1..]
+        } else {
+            &decoded
+        };
+        s.replace('/', "\\")
+    };
+    #[cfg(not(windows))]
+    let normalized = decoded;
+    if normalized.is_empty() {
+        return None;
+    }
+    let p = std::path::PathBuf::from(normalized);
+    p.is_dir().then_some(p)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Parse parameter key=value list from OSC 1337 File=...
 pub fn parse_params(params_str: &str) -> ImageParams {
     let mut params = ImageParams::default();
@@ -988,7 +1099,9 @@ mod tests {
                     OscScannerEvent::Bytes(b) => all_clean.extend_from_slice(&b),
                     OscScannerEvent::Image(img) => all_images.push(img),
                     OscScannerEvent::SideBySideCompensation => {}
-                    OscScannerEvent::HudNotification(_) => {}
+                    OscScannerEvent::HudNotification(_)
+                    | OscScannerEvent::Kitty(_)
+                    | OscScannerEvent::CwdChanged(_) => {}
                 }
             }
         }
@@ -1013,7 +1126,9 @@ mod tests {
                     OscScannerEvent::Bytes(b) => all_clean.extend_from_slice(&b),
                     OscScannerEvent::Image(_) => images_count += 1,
                     OscScannerEvent::SideBySideCompensation => compensation_count += 1,
-                    OscScannerEvent::HudNotification(_) => {}
+                    OscScannerEvent::HudNotification(_)
+                    | OscScannerEvent::Kitty(_)
+                    | OscScannerEvent::CwdChanged(_) => {}
                 }
             }
         }

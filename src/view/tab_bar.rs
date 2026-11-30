@@ -54,16 +54,7 @@ impl AtlasView {
             .pt(bar_pt)
             .pl(bar_pl)
             .relative()
-            .bg(chrome_bg)
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(0.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .h(px(1.0))
-                    .bg(tb.hairline),
-            );
+            .bg(chrome_bg);
 
         // Left Anchor: Unified Split Capsule ( + │ ▾ )
         let is_menu_open = self.profile_menu;
@@ -152,9 +143,9 @@ impl AtlasView {
                 None => "Terminal".to_string(),
             };
             let win_title = if label == "Terminal" || label.is_empty() {
-                "Atlas Terminal".to_string()
+                "Atlas+".to_string()
             } else {
-                format!("{label} — Atlas Terminal")
+                format!("{label} — Atlas+")
             };
             crate::rounded_corners::set_window_title(&win_title);
         }
@@ -174,9 +165,19 @@ impl AtlasView {
             .overflow_hidden();
 
         let tab_h = bar_h - bar_pt - px(6.0);
+        let active_tab_bg = if sheet_bg.a < 0.999 {
+            let sheet_lum = 0.2126 * sheet_bg.r + 0.7152 * sheet_bg.g + 0.0722 * sheet_bg.b;
+            let chrome_lum = 0.2126 * chrome_bg.r + 0.7152 * chrome_bg.g + 0.0722 * chrome_bg.b;
+            Rgba {
+                a: sheet_bg.a.clamp(0.0, 1.0),
+                ..sheet_bg
+            }
+        } else {
+            sheet_bg
+        };
         let pill_colors = move |active: bool| -> (Rgba, Rgba, Rgba, Rgba) {
             if active {
-                (sheet_bg, sheet_bg, tb.chrome_fg_active, tb.accent)
+                (active_tab_bg, rgba(0x00000000), tb.chrome_fg_active, tb.accent)
             } else {
                 (rgba(0x00000000), rgba(0x00000000), tb.chrome_fg, tb.chrome_fg)
             }
@@ -248,12 +249,11 @@ impl AtlasView {
                 .flex_shrink()
                 .rounded_t(px(8.0))
                 .bg(if is_dragged { tb.elevated_bg } else { pill_bg })
-                .border_1()
-                .border_color(if is_dragged { tb.accent } else { pill_border })
                 .text_color(pill_fg);
 
             if is_dragged {
                 pill = pill
+                    .border_color(tb.accent)
                     .border_2()
                     .shadow_xl()
                     .cursor_grabbing();
@@ -264,8 +264,10 @@ impl AtlasView {
             }
 
             if !tab.closing {
+                if !active {
+                    pill = pill.hover(move |style| style.bg(pill_hover).text_color(pill_hot));
+                }
                 pill = pill
-                    .hover(move |style| style.bg(pill_hover).text_color(pill_hot))
                     .active(move |style| style.opacity(0.82))
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
                         if *hovered && view.tab_is_dragging {
@@ -410,8 +412,6 @@ impl AtlasView {
                 .flex_shrink()
                 .rounded_t(px(8.0))
                 .bg(pill_bg)
-                .border_1()
-                .border_color(pill_border)
                 .text_color(pill_fg);
 
             if !active {
@@ -515,8 +515,6 @@ impl AtlasView {
                 .flex_shrink()
                 .rounded_t(px(8.0))
                 .bg(pill_bg)
-                .border_1()
-                .border_color(pill_border)
                 .text_color(pill_fg);
 
             if !active {

@@ -1000,35 +1000,94 @@ impl AtlasView {
         }
 
         let font_list = self.available_fonts.clone();
-        let font_ctrl = stepper(
-            105,
-            self.font_family.clone(),
-            theme,
-            move |view, cx| {
-                if !font_list.is_empty() {
-                    let cur = font_list.iter().position(|f| f.eq_ignore_ascii_case(&view.font_family)).unwrap_or(0);
-                    let prev = if cur == 0 { font_list.len() - 1 } else { cur - 1 };
-                    view.font_family = font_list[prev].clone();
-                    view.font = crate::view::resolve_terminal_font(&view.font_family);
-                    view.sync_and_save_settings();
-                    cx.notify();
-                }
-            },
-            {
-                let font_list = self.available_fonts.clone();
-                move |view, cx| {
-                    if !font_list.is_empty() {
-                        let cur = font_list.iter().position(|f| f.eq_ignore_ascii_case(&view.font_family)).unwrap_or(0);
-                        let next = (cur + 1) % font_list.len();
-                        view.font_family = font_list[next].clone();
-                        view.font = crate::view::resolve_terminal_font(&view.font_family);
-                        view.sync_and_save_settings();
-                        cx.notify();
-                    }
-                }
-            },
-            cx,
-        );
+        let is_font_open = self.font_picker_open;
+        let font_btn_bg = if is_dark { rgba(0xFFFFFF0D) } else { rgba(0x00000008) };
+        let font_btn_border = if is_font_open {
+            theme.accent
+        } else if is_dark {
+            rgba(0xFFFFFF18)
+        } else {
+            rgba(0x00000014)
+        };
+        let font_ctrl = div()
+            .id(ElementId::named_usize("settings-font-picker-btn", 0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(6.0))
+            .bg(font_btn_bg)
+            .border_1()
+            .border_color(font_btn_border)
+            .hover(move |s| s.bg(theme.card_hover))
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(sc_title)
+                    .child(self.font_family.clone()),
+            )
+            .child(
+                icons::icon(if is_font_open { icons::CHEVRON_UP } else { icons::CHEVRON_DOWN })
+                    .size(px(11.0))
+                    .text_color(theme.chrome_fg),
+            )
+            .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
+                view.font_picker_open = !view.font_picker_open;
+                cx.notify();
+            }))
+            .into_any_element();
+
+        let mut font_grid = div()
+            .w(relative(1.0))
+            .px(px(20.0))
+            .pt(px(12.0))
+            .pb(px(16.0))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.0))
+            .border_b_1()
+            .border_color(theme.hairline);
+        for (idx, fname) in font_list.iter().enumerate() {
+            let is_cur = fname.eq_ignore_ascii_case(&self.font_family);
+            let name_owned = fname.clone();
+            let mut chip = div()
+                .id(ElementId::named_usize("settings-font-opt", idx))
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(6.0))
+                .bg(if is_cur { theme.card_active } else { font_btn_bg })
+                .border_1()
+                .border_color(if is_cur { theme.accent } else { theme.hairline })
+                .text_size(px(12.0))
+                .text_color(if is_cur { sc_title } else { theme.chrome_fg })
+                .hover(move |s| s.bg(theme.card_hover).text_color(sc_title))
+                .cursor_pointer()
+                .child(fname.clone());
+            if is_cur {
+                chip = chip.child(
+                    icons::icon(icons::CHECK)
+                        .size(px(11.0))
+                        .text_color(theme.accent),
+                );
+            }
+            let chip = chip.on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
+                view.font_family = name_owned.clone();
+                view.font = crate::view::resolve_terminal_font(&view.font_family);
+                view.font_picker_open = false;
+                view.sync_and_save_settings();
+                cx.notify();
+            }));
+            font_grid = font_grid.child(chip);
+        }
 
         let font_size_ctrl = stepper(
             110,
@@ -1081,6 +1140,8 @@ impl AtlasView {
                 } * 100.0).round() as i32;
                 let next_pct = if current_pct <= 5 {
                     (current_pct - 1).max(1)
+                } else if current_pct % 5 != 0 {
+                    (current_pct / 5) * 5
                 } else {
                     current_pct - 5
                 };
@@ -1099,6 +1160,10 @@ impl AtlasView {
                 } * 100.0).round() as i32;
                 let next_pct = if current_pct < 5 {
                     current_pct + 1
+                } else if current_pct >= 95 {
+                    99
+                } else if current_pct % 5 != 0 {
+                    ((current_pct / 5) + 1) * 5
                 } else {
                     (current_pct + 5).min(99)
                 };
@@ -1399,13 +1464,17 @@ impl AtlasView {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(
-                card()
+            .child({
+                let mut typo_card = card()
                     .child(section_header("TYPOGRAPHY"))
-                    .child(setting_row("Active Typeface", Some("Cycle installed monospace fonts (saved to settings.json)"), font_ctrl, false))
+                    .child(setting_row("Active Typeface", Some("Click to choose an installed monospace font"), font_ctrl, !is_font_open));
+                if is_font_open {
+                    typo_card = typo_card.child(font_grid);
+                }
+                typo_card
                     .child(setting_row("Font Size", Some("Glyph rendering dimension"), font_size_ctrl, false))
-                    .child(setting_row("Line Height", Some("Vertical cell proportion multiplier"), line_height_ctrl, true)),
-            )
+                    .child(setting_row("Line Height", Some("Vertical cell proportion multiplier"), line_height_ctrl, true))
+            })
             .child(
                 card()
                     .child(section_header("TERMINAL CARET"))

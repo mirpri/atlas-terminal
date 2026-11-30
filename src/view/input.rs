@@ -672,7 +672,7 @@ impl AtlasView {
                     self.open_search(window, cx);
                     return;
                 }
-                if chord == self.get_shortcut(ACTION_TOGGLE_SIDEBAR) || chord == "ctrl+b" {
+                if self.app_settings.tab_bar_position == "sidebar" && (chord == self.get_shortcut(ACTION_TOGGLE_SIDEBAR) || chord == "ctrl+b") {
                     self.cycle_sidebar_mode(cx);
                     return;
                 }

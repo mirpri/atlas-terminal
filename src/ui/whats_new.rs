@@ -392,7 +392,7 @@ impl AtlasView {
                                                             .text_size(px(17.0))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(theme.chrome_fg_active)
-                                                            .child("Atlas Terminal"),
+                                                            .child("Atlas+"),
                                                     )
                                                     .child(
                                                         div()
@@ -457,7 +457,7 @@ impl AtlasView {
                                             )
                                             .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
                                                 crate::url::open_url(
-                                                    "https://github.com/akrram0/atlas-terminal/releases",
+                                                    "https://github.com/mirpri/atlas-terminal/releases",
                                                 );
                                                 cx.notify();
                                             })),

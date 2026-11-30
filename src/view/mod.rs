@@ -201,6 +201,7 @@ pub struct AtlasView {
     pub(crate) font_family: String,
     pub(crate) available_fonts: Vec<String>,
     pub(crate) fonts_scanned: bool,
+    pub(crate) font_picker_open: bool,
     pub(crate) line_height: f32,
     pub(crate) corner_radius: f32,
     pub(crate) opacity: f32,
@@ -420,6 +421,7 @@ impl AtlasView {
             font_family,
             available_fonts: vec!["Cascadia Code".into(), "Cascadia Mono".into(), "JetBrains Mono".into(), "Fira Code".into(), "Consolas".into()],
             fonts_scanned: false,
+            font_picker_open: false,
             line_height,
             corner_radius,
             opacity,
@@ -723,7 +725,9 @@ impl AtlasView {
                     for &i in tabs_to_remove.iter().rev() {
                         let removed = view.tabs.remove(i);
                         for pane in removed.panes {
-                            pane.session.borrow_mut().kill();
+                            if !pane.exited {
+                                pane.session.borrow_mut().kill();
+                            }
                         }
                         if i < view.active {
                             view.active = view.active.saturating_sub(1);
@@ -781,7 +785,9 @@ impl AtlasView {
                         }
                         for &p_ix in panes_to_remove.iter().rev() {
                             let removed = tab.panes.remove(p_ix);
-                            removed.session.borrow_mut().kill();
+                            if !removed.exited {
+                                removed.session.borrow_mut().kill();
+                            }
                             tab.tile_tree.remove_pane(p_ix);
                             if p_ix < tab.active_pane {
                                 tab.active_pane = tab.active_pane.saturating_sub(1);
@@ -918,7 +924,8 @@ impl AtlasView {
                                     }
                                 }
 
-                                let Some(cwd) = pid_opt.and_then(crate::cwd::process_cwd) else {
+                                let reported = pane.session.borrow().reported_cwd.clone();
+                                let Some(cwd) = reported.or_else(|| pid_opt.and_then(crate::cwd::process_cwd)) else {
                                     continue;
                                 };
                                 if !crate::workspace::is_internal_app_dir(&cwd) && pane.cwd.as_deref() != Some(cwd.as_path()) {
@@ -1140,7 +1147,7 @@ impl Render for AtlasView {
         // Window chrome and top tab bar use the cohesive application theme
         let tb = theme.clone();
 
-        let term_base = if self.settings_open || self.whats_new_open { theme.elevated_bg } else { active_bg };
+        let term_base = if self.settings_open || self.whats_new_open { theme.bg } else { active_bg };
 
         // Inactive chrome ink (tab titles, bar icons). In translucent mode the
         // muted token sits on a semi-transparent bar, so over a bright blurred
@@ -1526,7 +1533,7 @@ impl Render for AtlasView {
             // Right: Terminal sheet with floating controls in top-right
             container
                 .flex_row()
-                .child(self.render_sidebar(&theme, is_translucent, zoomed, cx))
+                .child(self.render_sidebar(&theme, is_translucent, chrome_bg, sheet_bg, zoomed, cx))
                 .child(sheet_with_controls)
         } else {
             // Sidebar Hidden mode OR Borderless layout:

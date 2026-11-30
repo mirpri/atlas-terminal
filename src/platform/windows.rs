@@ -937,7 +937,7 @@ pub fn apply() {
                     // 2b. Set initial native window title for taskbar preview, Alt+Tab, and Task Manager.
                     let initial_title = {
                         let last = LAST_WINDOW_TITLE.lock().unwrap_or_else(|e| e.into_inner());
-                        last.clone().unwrap_or_else(|| "Atlas Terminal".to_string())
+                        last.clone().unwrap_or_else(|| "Atlas+".to_string())
                     };
                     let mut wide: Vec<u16> = initial_title.encode_utf16().collect();
                     wide.push(0);

@@ -903,13 +903,6 @@ impl AtlasView {
                         .text_size(px(13.0))
                         .text_color(theme.fg)
                         .child("Process exited"),
-                )
-                .child(
-                    div()
-                        .mt(px(6.0))
-                        .text_size(px(11.5))
-                        .text_color(theme.chrome_fg)
-                        .child("Press R to restart this pane"),
                 );
         } else {
             let tab_font = tab.font_size.unwrap_or(self.font_size);

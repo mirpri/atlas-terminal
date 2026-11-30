@@ -322,10 +322,11 @@ pub fn init_process_job_object() {}
 pub fn terminate_process_tree(pid: u32) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+    // Fire-and-forget so closing a tab/pane/window never blocks the UI thread.
     let _ = std::process::Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
+        .spawn();
 }
 
 #[cfg(not(windows))]
@@ -378,13 +379,15 @@ pub struct Session {
     pub placed_images: Vec<PlacedImage>,
     /// Pending HUD notifications parsed from OSC 1338 stream sequences.
     pub hud_notifications: Vec<String>,
+    /// Working directory reported by the shell via OSC 7 or OSC 9;9.
+    pub reported_cwd: Option<PathBuf>,
     next_image_id: usize,
     kitty_images: HashMap<u32, KittyImageData>,
     next_kitty_id: u32,
     osc_scanner: Osc1337Scanner,
     writer: Option<Box<dyn Write + Send>>,
-    master: Box<dyn MasterPty>,
-    child: Box<dyn Child + Send + Sync>,
+    master: Option<Box<dyn MasterPty>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
     #[cfg(windows)]
     _job: Option<JobObject>,
 }
@@ -795,13 +798,14 @@ impl Session {
                 max_active_row: 0,
                 placed_images: Vec::new(),
                 hud_notifications: Vec::new(),
+                reported_cwd: None,
                 next_image_id: 1,
                 kitty_images: HashMap::new(),
                 next_kitty_id: 1,
                 osc_scanner: Osc1337Scanner::new(),
                 writer: Some(writer),
-                master,
-                child,
+                master: Some(master),
+                child: Some(child),
                 #[cfg(windows)]
                 _job,
             },
@@ -862,6 +866,9 @@ impl Session {
                 }
                 OscScannerEvent::HudNotification(payload) => {
                     self.hud_notifications.push(payload);
+                }
+                OscScannerEvent::CwdChanged(path) => {
+                    self.reported_cwd = Some(path);
                 }
                 OscScannerEvent::Image(decoded) => {
                     let is_alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
@@ -1174,8 +1181,10 @@ impl Session {
                     );
                 }
 
-                // Restore all preserved scrollback history lines
-                for h in 1..=old_history {
+                // Restore all preserved scrollback history lines (clamped to the
+                // post-resize history_size, which can shrink if widening unwrapped lines).
+                let restore_hist = old_history.min(self.term.history_size());
+                for h in 1..=restore_hist {
                     let target = &mut self.term.grid_mut()[alacritty_terminal::index::Line(-(h as i32))];
                     let src = &saved_history[h - 1];
                     let copy_cols = src.len().min(cols);
@@ -1188,7 +1197,7 @@ impl Session {
                 }
 
                 // Restore visible rows at 0..old_rows
-                for r in 0..old_rows {
+                for r in 0..old_rows.min(rows) {
                     let target = &mut self.term.grid_mut()[alacritty_terminal::index::Line(r as i32)];
                     let src = &saved_screen[r];
                     let copy_cols = src.len().min(cols);
@@ -1246,9 +1255,11 @@ impl Session {
                 pixel_width: p_width,
                 pixel_height: p_height,
             };
-            if self.master.resize(size).is_ok() {
-                self.pty_cols = cols;
-                self.pty_rows = rows;
+            if let Some(master) = self.master.as_ref() {
+                if master.resize(size).is_ok() {
+                    self.pty_cols = cols;
+                    self.pty_rows = rows;
+                }
             }
             // On failure the stale pty size stays recorded so the next
             // call retries instead of assuming success.
@@ -1261,8 +1272,10 @@ impl Session {
 
     #[allow(dead_code)]
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        if let Some(pid) = self.pid {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+        if let Some(pid) = self.pid.take() {
             terminate_process_tree(pid);
         }
         trim_working_set();
@@ -1271,13 +1284,22 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Killing the child closes the ConPTY; the reader thread then exits
-        // and the channel closes, which stops the UI watcher task.
-        let _ = self.child.kill();
-        if let Some(pid) = self.pid {
-            terminate_process_tree(pid);
-        }
-        trim_working_set();
+        // Offload child/writer teardown so Drop never stalls the UI thread.
+        let writer = self.writer.take();
+        let mut child = self.child.take();
+        let pid = self.pid.take();
+        let _ = std::thread::Builder::new()
+            .name("atlas-pty-drop".into())
+            .spawn(move || {
+                if let Some(c) = child.as_mut() {
+                    let _ = c.kill();
+                }
+                if let Some(p) = pid {
+                    terminate_process_tree(p);
+                }
+                drop(writer);
+                drop(child);
+            });
     }
 }
 

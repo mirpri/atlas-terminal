@@ -22,6 +22,8 @@ impl AtlasView {
         &self,
         theme: &Theme,
         is_translucent: bool,
+        chrome_bg: Rgba,
+        sheet_bg: Rgba,
         zoomed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -29,22 +31,8 @@ impl AtlasView {
         let current_w = self.sidebar_current_width;
         let sb_width = current_w.round().max(0.0);
 
-        let sidebar_bg = if is_translucent {
-            let op = self.opacity.clamp(0.0, 1.0);
-            if op <= 0.005 {
-                Rgba {
-                    a: 0.0,
-                    ..tb.panel_bg
-                }
-            } else {
-                Rgba {
-                    a: (op * 0.95).clamp(0.0, 1.0),
-                    ..tb.panel_bg
-                }
-            }
-        } else {
-            tb.panel_bg
-        };
+        let _ = is_translucent;
+        let sidebar_bg = chrome_bg;
 
         let chrome_ink = if is_translucent {
             crate::theme::lerp_color(tb.chrome_fg, tb.chrome_fg_active, 0.40)
@@ -69,16 +57,15 @@ impl AtlasView {
                 .items_center()
                 .justify_center()
                 .border_b_1()
-                .border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.03 })
+                .border_color(tb.hairline)
                 .child(
                     div()
                         .id(ElementId::named_usize("sidebar-compact-cycle-btn", 0))
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .w(relative(1.0))
+                        .h(relative(1.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.0))
                         .hover(move |s| s.bg(tb.card_hover))
                         .active(|s| s.opacity(0.75))
                         .cursor_pointer()
@@ -127,10 +114,11 @@ impl AtlasView {
             // Icon tiles stack
             let mut tab_list = div()
                 .flex_1()
+                .w(relative(1.0))
                 .flex()
                 .flex_col()
-                .items_center()
                 .gap(px(4.0))
+                .pl(px(8.0))
                 .py(px(4.0))
                 .overflow_hidden();
 
@@ -143,26 +131,26 @@ impl AtlasView {
                     None => icons::TERMINAL,
                 };
 
-                let (card_bg, card_border, icon_color) = if active {
-                    (tb.elevated_bg, tb.elevated_border, tb.accent)
+                let (card_bg, icon_color) = if active {
+                    (sheet_bg, tb.accent)
                 } else {
-                    (rgba(0x00000000), rgba(0x00000000), chrome_ink)
+                    (rgba(0x00000000), chrome_ink)
                 };
+                let tile_hover = if active { sheet_bg } else { tb.card_hover };
 
                 let is_hovered = self.hover_tab == Some(ix);
 
                 let mut tile = div()
                     .id(ElementId::named_usize("sidebar-compact-tab", ix))
                     .relative()
-                    .w(px(36.0))
+                    .w(relative(1.0))
                     .h(px(36.0))
+                    .pr(px(8.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.0))
+                    .rounded_l(px(8.0))
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(card_border)
                     .cursor_pointer()
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
                         if !*hovered && view.hover_tab == Some(ix) {
@@ -175,8 +163,10 @@ impl AtlasView {
                     }));
 
                 if !tab.closing {
+                    if !active {
+                        tile = tile.hover(move |s| s.bg(tile_hover).text_color(tb.chrome_fg_active));
+                    }
                     tile = tile
-                        .hover(move |s| s.bg(tb.card_hover).text_color(tb.chrome_fg_active))
                         .active(|s| s.opacity(0.82))
                         .on_mouse_down(
                             MouseButton::Middle,
@@ -206,8 +196,8 @@ impl AtlasView {
                         div()
                             .id(ElementId::named_usize("sidebar-compact-close-btn", ix))
                             .absolute()
-                            .top(px(-3.0))
-                            .right(px(-3.0))
+                            .top(px(2.0))
+                            .right(px(4.0))
                             .w(px(16.0))
                             .h(px(16.0))
                             .flex()
@@ -246,7 +236,7 @@ impl AtlasView {
                 .justify_center()
                 .gap(px(4.0))
                 .border_t_1()
-                .border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.03 });
+                .border_color(tb.hairline);
 
             if self.whats_new_tab_open {
                 let is_wn_active = self.whats_new_open;
@@ -259,10 +249,8 @@ impl AtlasView {
                         .items_center()
                         .justify_center()
                         .rounded(px(6.0))
-                        .bg(if is_wn_active { tb.elevated_bg } else { rgba(0x00000000) })
-                        .border_1()
-                        .border_color(if is_wn_active { tb.elevated_border } else { rgba(0x00000000) })
-                        .hover(move |s| s.bg(tb.card_hover))
+                        .bg(if is_wn_active { sheet_bg } else { rgba(0x00000000) })
+                        .hover(move |s| s.bg(if is_wn_active { sheet_bg } else { tb.card_hover }))
                         .active(|s| s.opacity(0.8))
                         .cursor_pointer()
                         .child(
@@ -287,10 +275,8 @@ impl AtlasView {
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
-                    .bg(if is_settings_active { tb.elevated_bg } else { rgba(0x00000000) })
-                    .border_1()
-                    .border_color(if is_settings_active { tb.elevated_border } else { rgba(0x00000000) })
-                    .hover(move |s| s.bg(tb.card_hover))
+                    .bg(if is_settings_active { sheet_bg } else { rgba(0x00000000) })
+                    .hover(move |s| s.bg(if is_settings_active { sheet_bg } else { tb.card_hover }))
                     .active(|s| s.opacity(0.8))
                     .cursor_pointer()
                     .child(
@@ -314,8 +300,6 @@ impl AtlasView {
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .bg(sidebar_bg)
-                .border_r_1()
-                .border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
                 .child(header)
                 .child(new_tab_btn)
                 .child(tab_list)
@@ -326,55 +310,38 @@ impl AtlasView {
         // 2. EXPANDED MODE (Full Workspace Sidebar with Titles and Resize Handle)
         // =========================================================================
         let is_menu_open = self.profile_menu;
-        let capsule_bg = if is_menu_open {
-            tb.elevated_bg
-        } else if is_translucent {
-            Rgba { a: 0.12, ..tb.card_hover }
-        } else {
-            tb.card_hover
-        };
-        let capsule_border = if is_menu_open {
-            tb.elevated_border
-        } else {
-            Rgba { a: 0.05, ..tb.hairline }
-        };
 
         let plus_btn = div()
             .id(ElementId::named_usize("sidebar-new-tab-btn", 0))
-            .w(px(22.0))
-            .h(px(24.0))
+            .w(px(26.0))
+            .h(px(26.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_l_full()
+            .rounded(px(6.0))
             .hover(move |s| s.bg(tb.card_hover))
             .active(|s| s.opacity(0.75))
             .cursor_pointer()
-            .child(icons::icon(icons::PLUS).size(px(12.5)).text_color(tb.chrome_fg))
+            .child(icons::icon(icons::PLUS).size(px(14.0)).text_color(tb.chrome_fg_active))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 let prof = view.get_default_profile();
                 view.new_tab(prof, cx);
                 window.focus(&view.focus);
             }));
 
-        let divider = div()
-            .w(px(1.0))
-            .h(px(12.0))
-            .bg(Rgba { a: 0.20, ..tb.elevated_border });
-
         let chevron_btn = div()
             .id(ElementId::named_usize("sidebar-chevron-btn", 0))
             .w(px(20.0))
-            .h(px(24.0))
+            .h(px(26.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_r_full()
+            .rounded(px(6.0))
             .bg(if is_menu_open { tb.card_hover } else { rgba(0x00000000) })
             .hover(move |s| s.bg(tb.card_hover))
             .active(|s| s.opacity(0.75))
             .cursor_pointer()
-            .child(icons::icon(icons::CHEVRON_DOWN).size(px(10.5)).text_color(tb.chrome_fg))
+            .child(icons::icon(icons::CHEVRON_DOWN).size(px(12.0)).text_color(tb.chrome_fg_active))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.toggle_profile_menu(cx);
                 window.focus(&view.focus);
@@ -382,17 +349,12 @@ impl AtlasView {
 
         let new_tab_capsule = div()
             .id(ElementId::named_usize("sidebar-launch-capsule", 0))
-            .h(px(24.0))
+            .h(px(26.0))
             .flex()
             .flex_row()
             .items_center()
-            .rounded_full()
-            .bg(capsule_bg)
-            .border_1()
-            .border_color(capsule_border)
-            .shadow_sm()
+            .gap(px(2.0))
             .child(plus_btn)
-            .child(divider)
             .child(chevron_btn);
 
         let sb_header_h = if zoomed { px(36.0) } else { px(32.0) };
@@ -401,13 +363,13 @@ impl AtlasView {
         let header = div()
             .h(sb_header_h)
             .pt(sb_header_pt)
-            .px(px(10.0))
+            .pr(px(10.0))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.03 })
+            .border_color(tb.hairline)
             .child(
                 div()
                     .flex()
@@ -417,12 +379,11 @@ impl AtlasView {
                     .child(
                         div()
                             .id(ElementId::named_usize("sidebar-expanded-cycle-btn", 0))
-                            .w(px(28.0))
-                            .h(px(28.0))
+                            .w(px(36.0))
+                            .h(relative(1.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(6.0))
                             .hover(move |s| s.bg(tb.card_hover))
                             .active(|s| s.opacity(0.75))
                             .cursor_pointer()
@@ -456,9 +417,11 @@ impl AtlasView {
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(3.0))
-            .p(px(8.0))
+            .gap(px(0.0))
+            .pl(px(6.0))
+            .py(px(6.0))
             .overflow_hidden();
+        let mut prev_active = true;
 
         for ix in 0..self.tabs.len() {
             let active = ix == self.active && !self.settings_open && !self.whats_new_open;
@@ -473,36 +436,44 @@ impl AtlasView {
                 None => icons::TERMINAL,
             };
 
-            let (pill_bg, pill_border, pill_fg, pill_icon) = if active {
-                (
-                    tb.elevated_bg,
-                    tb.elevated_border,
-                    tb.chrome_fg_active,
-                    tb.accent,
-                )
+            if ix > 0 {
+                let hide_sep = prev_active || active;
+                tab_list = tab_list.child(
+                    div()
+                        .w(relative(1.0))
+                        .h(px(1.0))
+                        .px(px(8.0))
+                        .my(px(1.0))
+                        .child(
+                            div()
+                                .w(relative(1.0))
+                                .h(px(1.0))
+                                .bg(if hide_sep { rgba(0x00000000) } else { tb.hairline }),
+                        ),
+                );
+            }
+            prev_active = active;
+
+            let (pill_bg, pill_fg, pill_icon) = if active {
+                (sheet_bg, tb.chrome_fg_active, tb.accent)
             } else {
-                (rgba(0x00000000), rgba(0x00000000), chrome_ink, chrome_ink)
+                (rgba(0x00000000), chrome_ink, chrome_ink)
             };
 
-            let pill_hover = if active {
-                crate::theme::lerp_color(tb.elevated_bg, tb.accent, 0.10)
-            } else {
-                tb.card_hover
-            };
+            let pill_hover = if active { sheet_bg } else { tb.card_hover };
 
             let mut tab_row = div()
                 .id(ElementId::named_usize("sidebar-tab-row", ix))
                 .h(px(32.0))
                 .w(relative(1.0))
-                .px(px(6.0))
+                .pl(px(10.0))
+                .pr(px(8.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded(px(6.0))
+                .rounded_l(px(8.0))
                 .bg(pill_bg)
-                .border_1()
-                .border_color(pill_border)
                 .text_color(pill_fg)
                 .cursor_pointer();
 
@@ -519,8 +490,10 @@ impl AtlasView {
             }
 
             if !tab.closing {
+                if !active {
+                    tab_row = tab_row.hover(move |s| s.bg(pill_hover).text_color(tb.chrome_fg_active));
+                }
                 tab_row = tab_row
-                    .hover(move |s| s.bg(pill_hover).text_color(tb.chrome_fg_active))
                     .active(|s| s.opacity(0.82))
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
                         if *hovered && view.tab_is_dragging {
@@ -575,15 +548,7 @@ impl AtlasView {
                     }));
             }
 
-            // Left vertical accent indicator bar
-            let indicator = if active {
-                div().w(px(3.0)).h(px(16.0)).rounded(px(1.5)).bg(tb.accent)
-            } else {
-                div().w(px(3.0)).h(px(16.0)).bg(rgba(0x00000000))
-            };
-
             tab_row = tab_row
-                .child(indicator)
                 .child(
                     div()
                         .text_color(pill_icon)
@@ -593,17 +558,13 @@ impl AtlasView {
                     div()
                         .flex_1()
                         .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_weight(FontWeight::NORMAL)
                         .truncate()
                         .child(label),
                 );
 
             if !tab.closing {
-                let close_alpha = tab.close_hover_progress.clamp(0.0, 1.0);
+                let close_alpha = if active { tab.close_hover_progress.clamp(0.6, 1.0) } else { tab.close_hover_progress.clamp(0.0, 1.0) };
                 tab_row = tab_row.child(
                     div()
                         .id(ElementId::named_usize("sidebar-tab-close", ix))
@@ -638,8 +599,7 @@ impl AtlasView {
 
         // Footer with Settings and What's New items
         let is_settings_active = self.settings_open;
-        let footer_pill_bg = if is_settings_active { tb.elevated_bg } else { rgba(0x00000000) };
-        let footer_pill_border = if is_settings_active { tb.elevated_border } else { rgba(0x00000000) };
+        let footer_pill_bg = if is_settings_active { sheet_bg } else { rgba(0x00000000) };
         let footer_icon_color = if is_settings_active { tb.accent } else { chrome_ink };
 
         let mut footer = div()
@@ -648,12 +608,11 @@ impl AtlasView {
             .gap(px(4.0))
             .p(px(6.0))
             .border_t_1()
-            .border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.03 });
+            .border_color(tb.hairline);
 
         if self.whats_new_tab_open {
             let is_wn_active = self.whats_new_open;
-            let wn_pill_bg = if is_wn_active { tb.elevated_bg } else { rgba(0x00000000) };
-            let wn_pill_border = if is_wn_active { tb.elevated_border } else { rgba(0x00000000) };
+            let wn_pill_bg = if is_wn_active { sheet_bg } else { rgba(0x00000000) };
             let wn_icon_color = if is_wn_active { tb.accent } else { chrome_ink };
 
             footer = footer.child(
@@ -668,10 +627,8 @@ impl AtlasView {
                     .justify_between()
                     .rounded(px(6.0))
                     .bg(wn_pill_bg)
-                    .border_1()
-                    .border_color(wn_pill_border)
                     .text_color(if is_wn_active { tb.chrome_fg_active } else { chrome_ink })
-                    .hover(move |s| s.bg(tb.card_hover).text_color(tb.chrome_fg_active))
+                    .hover(move |s| s.bg(if is_wn_active { sheet_bg } else { tb.card_hover }).text_color(tb.chrome_fg_active))
                     .active(|s| s.opacity(0.8))
                     .cursor_pointer()
                     .child(
@@ -688,7 +645,7 @@ impl AtlasView {
                             .child(
                                 div()
                                     .text_size(px(12.5))
-                                    .font_weight(if is_wn_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                    .font_weight(FontWeight::NORMAL)
                                     .child("What's New"),
                             ),
                     )
@@ -735,10 +692,8 @@ impl AtlasView {
                 .gap(px(8.0))
                 .rounded(px(6.0))
                 .bg(footer_pill_bg)
-                .border_1()
-                .border_color(footer_pill_border)
                 .text_color(if is_settings_active { tb.chrome_fg_active } else { chrome_ink })
-                .hover(move |s| s.bg(tb.card_hover).text_color(tb.chrome_fg_active))
+                .hover(move |s| s.bg(if is_settings_active { sheet_bg } else { tb.card_hover }).text_color(tb.chrome_fg_active))
                 .active(|s| s.opacity(0.8))
                 .cursor_pointer()
                 .child(
@@ -749,7 +704,7 @@ impl AtlasView {
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .font_weight(if is_settings_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .font_weight(FontWeight::NORMAL)
                         .child("Settings"),
                 )
                 .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
@@ -786,8 +741,6 @@ impl AtlasView {
             .min_h(px(0.0))
             .overflow_hidden()
             .bg(sidebar_bg)
-            .border_r_1()
-            .border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
             .child(header)
             .child(tab_list)
             .child(footer)

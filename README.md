@@ -1,33 +1,33 @@
 <p align="center">
-  <img src="assets/app-icon.png" alt="Atlas Terminal Logo" width="100" height="100">
+  <img src="assets/app-icon.png" alt="Atlas+ Logo" width="100" height="100">
 </p>
 
-<h1 align="center">Atlas Terminal</h1>
+<h1 align="center">Atlas+</h1>
 
 <p align="center">
-  <strong>Fast, aesthetic GPU-accelerated terminal for Windows.</strong><br>
-  DirectX-accelerated · Native Windows 11 Acrylic Blur · Seamless Tabs & Splits · Zero Webview / Electron
+  <strong>Fast, aesthetic GPU-accelerated terminal for Windows (x64 &amp; ARM64).</strong><br>
+  DirectX-accelerated · Native Windows 11 Acrylic Blur · Seamless Tabs &amp; Splits · Zero Webview / Electron<br>
+  <sub>Polished fork of <a href="https://github.com/akrram0/atlas-terminal">akrram0/atlas-terminal</a></sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/akrram0/atlas-terminal/releases/latest"><img src="https://img.shields.io/github/v/release/akrram0/atlas-terminal?color=0ea5e9&label=release" alt="Latest Release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue?logo=windows&logoColor=white" alt="Windows 10 / 11">
+  <a href="https://github.com/mirpri/atlas-terminal/releases/latest"><img src="https://img.shields.io/github/v/release/mirpri/atlas-terminal?color=0ea5e9&label=release" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64%20%2F%20ARM64)-blue?logo=windows&logoColor=white" alt="Windows 10 / 11">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-  <a href="https://github.com/akrram0/atlas-terminal/actions/workflows/native.yml"><img src="https://github.com/akrram0/atlas-terminal/actions/workflows/native.yml/badge.svg" alt="CI Status"></a>
+  <a href="https://github.com/mirpri/atlas-terminal/actions/workflows/native.yml"><img src="https://github.com/mirpri/atlas-terminal/actions/workflows/native.yml/badge.svg" alt="CI Status"></a>
 </p>
 
 ---
 
 ## 🚀 Download & Install
 
-Get the latest stable release for Windows (x64):
+Get the latest stable release for Windows (x64 & ARM64):
 
 | Package | Description | Download |
 | :--- | :--- | :--- |
-| **Windows Installer (`.exe`)** | Automatic setup with Start Menu integration, desktop shortcut, and background updates | [Download Installer](https://github.com/akrram0/atlas-terminal/releases/latest) |
-| **Portable Archive (`.zip`)** | Standalone zero-install archive — extract and run anywhere | [Download Portable `.zip`](https://github.com/akrram0/atlas-terminal/releases/latest) |
+| **Windows Installer (`.exe`)** | Automatic setup (x64 / ARM64) with Start Menu integration, desktop shortcut, and background updates | [Download Installer](https://github.com/mirpri/atlas-terminal/releases/latest) |
 
-> Release notes, previous versions, and SHA-256 checksums are available on the [GitHub Releases page](https://github.com/akrram0/atlas-terminal/releases).
+> Release notes, previous versions, and SHA-256 checksums are available on the [GitHub Releases page](https://github.com/mirpri/atlas-terminal/releases).
 
 ---
 

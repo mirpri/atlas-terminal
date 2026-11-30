@@ -716,8 +716,8 @@ pub fn check_for_updates(
     let _connect_guard = HandleGuard(connect);
 
     let path = match channel {
-        UpdateChannel::Stable => "/repos/akrram0/atlas-terminal/releases/latest",
-        UpdateChannel::Preview => "/repos/akrram0/atlas-terminal/releases/tags/preview",
+        UpdateChannel::Stable => "/repos/mirpri/atlas-terminal/releases/latest",
+        UpdateChannel::Preview => "/repos/mirpri/atlas-terminal/releases/tags/preview",
     };
     let request = unsafe {
         WinHttpOpenRequest(
@@ -904,7 +904,7 @@ pub fn check_for_updates(
 
 #[cfg(windows)]
 fn trusted_release_url(url: &str) -> bool {
-    url.starts_with("https://github.com/akrram0/atlas-terminal/releases/download/")
+    url.starts_with("https://github.com/mirpri/atlas-terminal/releases/download/")
 }
 
 /// Merge `atlas-update.json` into a release discovered from the GitHub API.
@@ -1971,7 +1971,7 @@ pub(crate) fn parse_github_release(
     let raw_tag = release.tag_name.unwrap_or_default();
     let html_url = release
         .html_url
-        .unwrap_or_else(|| "https://github.com/akrram0/atlas-terminal/releases".to_string());
+        .unwrap_or_else(|| "https://github.com/mirpri/atlas-terminal/releases".to_string());
     let title = release.name.unwrap_or_else(|| raw_tag.clone());
     let notes = release.body.unwrap_or_default();
 
@@ -1992,34 +1992,62 @@ pub(crate) fn parse_github_release(
                 }
             }
         }
-        // First pass: locate the primary Inno Setup executable
+        let is_arm64 = cfg!(target_arch = "aarch64");
+        let arch_matches = |name: &str| -> bool {
+            let lower = name.to_ascii_lowercase();
+            let has_arm = lower.contains("arm64") || lower.contains("aarch64");
+            let has_x64 = lower.contains("x64") || lower.contains("x86_64");
+            if is_arm64 {
+                has_arm || !has_x64
+            } else {
+                has_x64 || !has_arm
+            }
+        };
+
+        // First pass: locate the primary architecture-matching Inno Setup executable
         for asset in &assets {
             if let (Some(name), Some(url)) = (&asset.name, &asset.browser_download_url) {
-                if name.starts_with("AtlasTerminal-Setup-") && name.ends_with(".exe") {
+                if name.starts_with("AtlasTerminal-Setup-") && name.ends_with(".exe") && arch_matches(name) {
                     if let Some(stripped) = name.strip_prefix("AtlasTerminal-Setup-") {
-                        if let Some(v) = stripped.strip_suffix(".exe") {
-                            if detected_version.is_empty() || is_newer_version(v, &detected_version) {
-                                detected_version = v.to_string();
-                                installer_url = Some(url.clone());
-                                installer_name = Some(name.clone());
-                                file_size = asset.size;
-                            }
+                        let base = stripped.strip_suffix(".exe").unwrap_or(stripped);
+                        let v = base
+                            .strip_suffix("-arm64")
+                            .or_else(|| base.strip_suffix("-aarch64"))
+                            .or_else(|| base.strip_suffix("-x64"))
+                            .or_else(|| base.strip_suffix("-x86_64"))
+                            .or_else(|| base.strip_suffix("_arm64"))
+                            .or_else(|| base.strip_suffix("_x64"))
+                            .unwrap_or(base);
+                        if detected_version.is_empty() || is_newer_version(v, &detected_version) {
+                            detected_version = v.to_string();
+                            installer_url = Some(url.clone());
+                            installer_name = Some(name.clone());
+                            file_size = asset.size;
                         }
                     }
                 }
             }
         }
 
-        // Fallback: any .exe if setup exe pattern not found
+        // Fallback: any architecture-matching setup .exe, then any architecture-matching .exe
         if installer_url.is_none() {
-            for asset in &assets {
-                if let (Some(name), Some(url)) = (&asset.name, &asset.browser_download_url) {
-                    if name.ends_with(".exe") {
-                        installer_url = Some(url.clone());
-                        installer_name = Some(name.clone());
-                        file_size = asset.size;
-                        break;
+            for prefer_setup in [true, false] {
+                for asset in &assets {
+                    if let (Some(name), Some(url)) = (&asset.name, &asset.browser_download_url) {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.ends_with(".exe")
+                            && arch_matches(name)
+                            && (!prefer_setup || lower.contains("setup"))
+                        {
+                            installer_url = Some(url.clone());
+                            installer_name = Some(name.clone());
+                            file_size = asset.size;
+                            break;
+                        }
                     }
+                }
+                if installer_url.is_some() {
+                    break;
                 }
             }
         }
@@ -2198,11 +2226,11 @@ mod tests {
     #[test]
     fn test_split_url() {
         let (host, port, path, is_https) = split_url(
-            "https://github.com/akrram0/atlas-terminal/releases/download/v0.1.13/AtlasTerminal-Setup-0.1.13.exe"
+            "https://github.com/mirpri/atlas-terminal/releases/download/v0.1.13/AtlasTerminal-Setup-0.1.13.exe"
         ).unwrap();
         assert_eq!(host, "github.com");
         assert_eq!(port, 443);
-        assert_eq!(path, "/akrram0/atlas-terminal/releases/download/v0.1.13/AtlasTerminal-Setup-0.1.13.exe");
+        assert_eq!(path, "/mirpri/atlas-terminal/releases/download/v0.1.13/AtlasTerminal-Setup-0.1.13.exe");
         assert!(is_https);
     }
 
@@ -2348,12 +2376,12 @@ mod tests {
             "assets": [
                 {
                     "name": "AtlasTerminal-Setup-0.1.81.exe",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
                     "size": 8000000
                 },
                 {
                     "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/atlas-update.json",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
                     "size": 1000
                 }
             ]
@@ -2378,12 +2406,12 @@ mod tests {
             "assets": [
                 {
                     "name": "AtlasTerminal-Setup-0.1.81.exe",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
                     "size": 8000000
                 },
                 {
                     "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/atlas-update.json",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
                     "size": 1000
                 }
             ]
@@ -2409,12 +2437,12 @@ mod tests {
             "assets": [
                 {
                     "name": "AtlasTerminal-Setup-0.1.81.exe",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
                     "size": 8000000
                 },
                 {
                     "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/atlas-update.json",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
                     "size": 1000
                 }
             ]
@@ -2435,12 +2463,12 @@ mod tests {
             "assets": [
                 {
                     "name": "AtlasTerminal-Setup-0.1.82.exe",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.82.exe",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.82.exe",
                     "size": 8000000
                 },
                 {
                     "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/preview/atlas-update.json",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
                     "size": 1000
                 }
             ]
@@ -2466,12 +2494,12 @@ mod tests {
             "assets": [
                 {
                     "name": "AtlasTerminal-Setup-0.1.82.exe",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/v0.1.82/AtlasTerminal-Setup-0.1.82.exe",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/v0.1.82/AtlasTerminal-Setup-0.1.82.exe",
                     "size": 8000000
                 },
                 {
                     "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/akrram0/atlas-terminal/releases/download/v0.1.82/atlas-update.json",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/v0.1.82/atlas-update.json",
                     "size": 1000
                 }
             ]
