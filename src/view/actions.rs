@@ -40,8 +40,9 @@ impl AtlasView {
                 let cell_w = 7.8f32;
                 let effective_font = self.tab_font_size(self.active);
                 let cell_h = (effective_font * self.line_height).round().max(1.0);
-                let cols = ((self.app_settings.window_width - 16.0) / cell_w).floor().max(80.0) as usize;
-                let rows = ((self.app_settings.window_height - 70.0) / cell_h).floor().max(24.0) as usize;
+                let top_chrome = if self.app_settings.tab_bar_position == "top" { 40.0 } else { 28.0 };
+                let cols = (self.app_settings.window_width / cell_w).floor().max(80.0) as usize;
+                let rows = ((self.app_settings.window_height - top_chrome) / cell_h).floor().max(24.0) as usize;
                 (cols, rows)
             })
     }
@@ -162,16 +163,11 @@ impl AtlasView {
         // "Confirm before closing active process": hold the close until the
         // dialog is answered. `close_tab_now` is the unconditional path used by
         // the dialog and by non-interactive callers.
-        if self.app_settings.confirm_close_process && self.tab_is_live(index) {
-            self.pending_close_tab = Some(index);
-            self.pending_close_window = false;
-            cx.notify();
-            return;
-        }
         self.close_tab_now(index, cx);
     }
 
     /// Whether the tab still owns a shell that has not exited.
+    #[allow(dead_code)]
     pub(crate) fn tab_is_live(&self, index: usize) -> bool {
         self.tabs
             .get(index)
@@ -180,6 +176,7 @@ impl AtlasView {
     }
 
     /// Whether any tab in the window still owns a live shell.
+    #[allow(dead_code)]
     pub(crate) fn has_live_processes(&self) -> bool {
         self.tabs
             .iter()
@@ -199,8 +196,9 @@ impl AtlasView {
             crate::session::trim_working_set();
             self.hover_tab = None;
             if self.tabs.is_empty() {
-                let profile = self.get_default_profile();
-                self.new_tab(profile, cx);
+                // Closing the last tab closes the window.
+                self.save_session();
+                cx.quit();
                 return;
             }
             if index < self.active {
@@ -424,6 +422,27 @@ impl AtlasView {
         self.close_pane_at(self.active, pane_to_close, cx);
     }
 
+    /// A shell process exited on its own (e.g. `exit`): close its pane, then
+    /// its tab, then the window once nothing is left.
+    pub(crate) fn close_exited_pane(&mut self, tab_ix: usize, pane_ix: usize, cx: &mut Context<Self>) {
+        let open_tabs = self.tabs.iter().filter(|t| !t.closing).count();
+        let Some(tab) = self.tabs.get(tab_ix) else {
+            return;
+        };
+        // Both the PTY reader and the process waiter report the exit.
+        if tab.closing || tab.panes.get(pane_ix).map(|p| p.closing).unwrap_or(true) {
+            return;
+        }
+        let open_panes = tab.panes.iter().filter(|p| !p.closing).count();
+        if open_panes > 1 {
+            self.close_pane_at(tab_ix, pane_ix, cx);
+        } else if open_tabs > 1 {
+            self.close_tab_now(tab_ix, cx);
+        } else {
+            self.close_tab_now(tab_ix, cx);
+        }
+    }
+
     /// Close a specific pane in a tab.
     pub(crate) fn close_pane_at(&mut self, tab_ix: usize, pane_ix: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
@@ -597,6 +616,7 @@ impl AtlasView {
                                     );
                                 }
                             }
+                            view.close_exited_pane(tab_ix, pane_ix, cx);
                         }
                         SessionMsg::Event(Event::TextAreaSizeRequest(formatter)) => {
                             let (cols, rows, cell_w, cell_h) = {

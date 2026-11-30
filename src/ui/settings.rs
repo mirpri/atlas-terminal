@@ -999,19 +999,36 @@ impl AtlasView {
             light_theme_grid = light_theme_grid.child(theme_card);
         }
 
-        // Active font display badge (user customizes font in settings.json)
-        let font_badge = div()
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(5.0))
-            .bg(if is_dark { rgba(0xFFFFFF12) } else { rgba(0x0000000A) })
-            .border_1()
-            .border_color(if is_dark { rgba(0xFFFFFF20) } else { rgba(0x00000015) })
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(sc_title)
-            .child(self.font_family.clone())
-            .into_any_element();
+        let font_list = self.available_fonts.clone();
+        let font_ctrl = stepper(
+            105,
+            self.font_family.clone(),
+            theme,
+            move |view, cx| {
+                if !font_list.is_empty() {
+                    let cur = font_list.iter().position(|f| f.eq_ignore_ascii_case(&view.font_family)).unwrap_or(0);
+                    let prev = if cur == 0 { font_list.len() - 1 } else { cur - 1 };
+                    view.font_family = font_list[prev].clone();
+                    view.font = crate::view::resolve_terminal_font(&view.font_family);
+                    view.sync_and_save_settings();
+                    cx.notify();
+                }
+            },
+            {
+                let font_list = self.available_fonts.clone();
+                move |view, cx| {
+                    if !font_list.is_empty() {
+                        let cur = font_list.iter().position(|f| f.eq_ignore_ascii_case(&view.font_family)).unwrap_or(0);
+                        let next = (cur + 1) % font_list.len();
+                        view.font_family = font_list[next].clone();
+                        view.font = crate::view::resolve_terminal_font(&view.font_family);
+                        view.sync_and_save_settings();
+                        cx.notify();
+                    }
+                }
+            },
+            cx,
+        );
 
         let font_size_ctrl = stepper(
             110,
@@ -1385,7 +1402,7 @@ impl AtlasView {
             .child(
                 card()
                     .child(section_header("TYPOGRAPHY"))
-                    .child(setting_row("Active Typeface", Some("Typeface loaded from settings.json"), font_badge, false))
+                    .child(setting_row("Active Typeface", Some("Cycle installed monospace fonts (saved to settings.json)"), font_ctrl, false))
                     .child(setting_row("Font Size", Some("Glyph rendering dimension"), font_size_ctrl, false))
                     .child(setting_row("Line Height", Some("Vertical cell proportion multiplier"), line_height_ctrl, true)),
             )
@@ -1683,18 +1700,6 @@ impl AtlasView {
             cx,
         );
 
-        let confirm_close_ctrl = toggle_pill(
-            340,
-            self.app_settings.confirm_close_process,
-            theme,
-            |view, cx| {
-                view.app_settings.confirm_close_process = !view.app_settings.confirm_close_process;
-                view.sync_and_save_settings();
-                cx.notify();
-            },
-            cx,
-        );
-
         let notify_ctrl = toggle_pill(
             345,
             self.app_settings.notify_on_complete,
@@ -1944,7 +1949,6 @@ impl AtlasView {
             .child(
                 card()
                     .child(section_header("SAFETY & NOTIFICATIONS"))
-                    .child(setting_row("Confirm Process Exit", Some("Warn before closing tabs running foreground processes"), confirm_close_ctrl, false))
                     .child(setting_row("Notify on Long Commands", Some("Send native Windows notification when a task finishes while Atlas is unfocused"), notify_ctrl, false))
                     .child(setting_row("Alert Threshold", Some("Minimum running duration before triggering an alert"), threshold_ctrl, true)),
             )

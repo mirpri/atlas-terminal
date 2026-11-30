@@ -1,5 +1,7 @@
 //! Top tab bar rendering: launch capsule, horizontal tab pills, settings pill, update badge, and window controls.
 
+#![allow(unused_variables, unused_mut)]
+
 use gpui::prelude::*;
 use gpui::{
     ClickEvent, Context, ElementId, FontWeight,
@@ -24,6 +26,7 @@ impl AtlasView {
         theme: &Theme,
         is_sidebar_visible: bool,
         chrome_bg: Rgba,
+        sheet_bg: Rgba,
         zoomed: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -50,9 +53,17 @@ impl AtlasView {
             .h(bar_h)
             .pt(bar_pt)
             .pl(bar_pl)
+            .relative()
             .bg(chrome_bg)
-            .border_b_1()
-            .border_color(tb.hairline);
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .h(px(1.0))
+                    .bg(tb.hairline),
+            );
 
         // Left Anchor: Unified Split Capsule ( + │ ▾ )
         let is_menu_open = self.profile_menu;
@@ -76,12 +87,12 @@ impl AtlasView {
 
         let plus_btn = div()
             .id(ElementId::named_usize("capsule-plus", 0))
-            .w(px(30.0))
-            .h(px(32.0))
+            .w(px(28.0))
+            .h(px(28.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_l_full()
+            .rounded(px(6.0))
             .hover(move |s| s.bg(tb.card_hover))
             .active(move |s| s.opacity(0.75))
             .cursor_pointer()
@@ -99,19 +110,14 @@ impl AtlasView {
                 window.focus(&view.focus);
             }));
 
-        let divider = div()
-            .w(px(1.0))
-            .h(px(16.0))
-            .bg(tb.elevated_border);
-
         let chevron_btn = div()
             .id(ElementId::named_usize("capsule-chevron", 0))
-            .w(px(26.0))
-            .h(px(32.0))
+            .w(px(22.0))
+            .h(px(28.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_r_full()
+            .rounded(px(6.0))
             .bg(if is_menu_open { tb.card_hover } else { rgba(0x00000000) })
             .hover(move |s| s.bg(tb.card_hover))
             .active(move |s| s.opacity(0.75))
@@ -131,17 +137,12 @@ impl AtlasView {
 
         let capsule = div()
             .id(ElementId::named_usize("topbar-launch-capsule", 0))
-            .h(px(32.0))
+            .h(px(28.0))
             .flex()
             .flex_row()
             .items_center()
-            .rounded_full()
-            .bg(capsule_bg)
-            .border_1()
-            .border_color(capsule_border)
-            .shadow_sm()
+            .gap(px(2.0))
             .child(plus_btn)
-            .child(divider)
             .child(chevron_btn);
 
         if let Some(tab) = self.tabs.get(self.active) {
@@ -165,12 +166,22 @@ impl AtlasView {
             .id(ElementId::named_usize("topbar-tabs-tray", 0))
             .flex_1()
             .min_w(px(0.0))
-            .h(bar_h)
+            .h(bar_h - bar_pt)
             .flex()
             .flex_row()
-            .items_center()
-            .gap(px(4.0))
+            .items_end()
+            .gap(px(0.0))
             .overflow_hidden();
+
+        let tab_h = bar_h - bar_pt - px(6.0);
+        let pill_colors = move |active: bool| -> (Rgba, Rgba, Rgba, Rgba) {
+            if active {
+                (sheet_bg, sheet_bg, tb.chrome_fg_active, tb.accent)
+            } else {
+                (rgba(0x00000000), rgba(0x00000000), tb.chrome_fg, tb.chrome_fg)
+            }
+        };
+        let mut tab_items: Vec<(gpui::AnyElement, bool)> = Vec::new();
 
         // Horizontal tabs: active tab is a clean rounded rect (elevated bg + subtle border)
         // carrying the running process's own mark; inactive tabs are quiet with folder icon.
@@ -197,35 +208,16 @@ impl AtlasView {
                 Some(pane) => session_icon_for_pane(pane),
                 None => icons::TERMINAL,
             };
-            let (pill_bg, pill_border, pill_fg, pill_icon) = if active {
-                (
-                    tb.elevated_bg,
-                    tb.elevated_border,
-                    tb.chrome_fg_active,
-                    tb.accent,
-                )
-            } else {
-                let inactive_bg = if is_dark_theme {
-                    rgba(0xFFFFFF0D)
-                } else {
-                    rgba(0x00000000)
-                };
-                let inactive_border = if is_dark_theme {
-                    rgba(0xFFFFFF12)
-                } else {
-                    tb.hairline
-                };
-                (inactive_bg, inactive_border, chrome_ink, chrome_ink)
-            };
+            let (pill_bg, pill_border, pill_fg, pill_icon) = pill_colors(active);
             // The active pill must stay an opaque fill on hover: card_hover is
             // a translucent wash that would drop the title over a bright
             // blurred wallpaper in translucent mode.
             let pill_hover = if active {
-                crate::theme::lerp_color(tb.elevated_bg, tb.accent, 0.10)
+                sheet_bg
             } else {
                 tb.card_hover
             };
-            let pill_hot = tb.chrome_fg_active;
+            let pill_hot = if active { tb.chrome_fg_active } else { tb.chrome_fg_active };
 
             let is_dragged = self.tab_is_dragging && self.tab_drag_origin == Some(ix);
             let (max_w, min_w, px_pad, opacity) = if tab.closing {
@@ -235,14 +227,14 @@ impl AtlasView {
                 // Squeezed Uno Card in-hand state: visibly contracts
                 (130.0, 48.0, 6.0, 0.95)
             } else if active {
-                (180.0, 68.0, 8.0, 1.0)
+                (180.0, 68.0, 10.0, 1.0)
             } else {
                 (160.0, 40.0, 6.0, 1.0)
             };
 
             let mut pill = div()
                 .id(ElementId::named_usize("tab-pill", tab.id as usize))
-                .h(px(28.0))
+                .h(tab_h)
                 .relative()
                 .flex()
                 .flex_row()
@@ -254,7 +246,7 @@ impl AtlasView {
                 .opacity(opacity)
                 .overflow_hidden()
                 .flex_shrink()
-                .rounded(px(7.0))
+                .rounded_t(px(8.0))
                 .bg(if is_dragged { tb.elevated_bg } else { pill_bg })
                 .border_1()
                 .border_color(if is_dragged { tb.accent } else { pill_border })
@@ -266,7 +258,7 @@ impl AtlasView {
                     .shadow_xl()
                     .cursor_grabbing();
             } else if active {
-                pill = pill.shadow_sm().cursor_pointer();
+                pill = pill.cursor_pointer();
             } else {
                 pill = pill.cursor_pointer();
             }
@@ -340,17 +332,13 @@ impl AtlasView {
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_weight(FontWeight::NORMAL)
                         .truncate()
                         .child(label),
                 );
 
             let close_alpha = if active {
-                tab.close_hover_progress.clamp(0.4, 1.0)
+                tab.close_hover_progress.clamp(0.6, 1.0)
             } else {
                 tab.close_hover_progress.clamp(0.0, 1.0)
             };
@@ -380,18 +368,6 @@ impl AtlasView {
                 );
             }
 
-            if active {
-                pill = pill.child(
-                    div()
-                        .absolute()
-                        .bottom(px(0.0))
-                        .left(px(6.0))
-                        .right(px(6.0))
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(tb.accent),
-                );
-            }
             let tab_element = pill.uno_card_drag(
                 ElementId::named_usize(
                     if is_dragged { "tab-uno-drag" } else { "tab-uno-settle" },
@@ -399,7 +375,7 @@ impl AtlasView {
                 ),
                 is_dragged,
             ).into_any_element();
-            tabs_tray = tabs_tray.child(tab_element);
+            tab_items.push((tab_element, active));
         }
 
         // Settings tab pill: stays mounted on the tab bar until the user explicitly closes it.
@@ -411,36 +387,17 @@ impl AtlasView {
             } else {
                 (160.0, 40.0)
             };
-            let (pill_bg, pill_border, pill_fg, pill_icon) = if active {
-                (
-                    tb.elevated_bg,
-                    tb.elevated_border,
-                    tb.chrome_fg_active,
-                    tb.accent,
-                )
-            } else {
-                let inactive_bg = if is_dark_theme {
-                    rgba(0xFFFFFF0D)
-                } else {
-                    rgba(0x00000000)
-                };
-                let inactive_border = if is_dark_theme {
-                    rgba(0xFFFFFF12)
-                } else {
-                    tb.hairline
-                };
-                (inactive_bg, inactive_border, chrome_ink, chrome_ink)
-            };
+            let (pill_bg, pill_border, pill_fg, pill_icon) = pill_colors(active);
             let pill_hover = if active {
-                crate::theme::lerp_color(tb.elevated_bg, tb.accent, 0.10)
+                sheet_bg
             } else {
                 tb.card_hover
             };
-            let pill_hot = tb.chrome_fg_active;
+            let pill_hot = if active { tb.chrome_fg_active } else { tb.chrome_fg_active };
 
             let mut settings_pill = div()
                 .id(ElementId::named_usize("tab-pill-settings", 0))
-                .h(px(28.0))
+                .h(tab_h)
                 .relative()
                 .flex()
                 .flex_row()
@@ -451,15 +408,11 @@ impl AtlasView {
                 .min_w(px(min_w))
                 .overflow_hidden()
                 .flex_shrink()
-                .rounded(px(7.0))
+                .rounded_t(px(8.0))
                 .bg(pill_bg)
                 .border_1()
                 .border_color(pill_border)
                 .text_color(pill_fg);
-
-            if active {
-                settings_pill = settings_pill.shadow_sm();
-            }
 
             if !active {
                 settings_pill = settings_pill
@@ -497,11 +450,7 @@ impl AtlasView {
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_weight(FontWeight::NORMAL)
                         .truncate()
                         .child("Settings"),
                 )
@@ -531,20 +480,8 @@ impl AtlasView {
                         })),
                 );
 
-            if active {
-                settings_pill = settings_pill.child(
-                    div()
-                        .absolute()
-                        .bottom(px(0.0))
-                        .left(px(6.0))
-                        .right(px(6.0))
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(tb.accent),
-                );
-            }
 
-            tabs_tray = tabs_tray.child(settings_pill.tab_pill_expand("settings-tab-pill-motion"));
+            tab_items.push((settings_pill.tab_pill_expand("settings-tab-pill-motion").into_any_element(), self.settings_open));
         }
 
         // What's New tab pill: stays mounted on the tab bar until explicitly closed.
@@ -555,36 +492,17 @@ impl AtlasView {
             } else {
                 (160.0, 40.0)
             };
-            let (pill_bg, pill_border, pill_fg, pill_icon) = if active {
-                (
-                    tb.elevated_bg,
-                    tb.elevated_border,
-                    tb.chrome_fg_active,
-                    tb.accent,
-                )
-            } else {
-                let inactive_bg = if is_dark_theme {
-                    rgba(0xFFFFFF0D)
-                } else {
-                    rgba(0x00000000)
-                };
-                let inactive_border = if is_dark_theme {
-                    rgba(0xFFFFFF12)
-                } else {
-                    tb.hairline
-                };
-                (inactive_bg, inactive_border, chrome_ink, chrome_ink)
-            };
+            let (pill_bg, pill_border, pill_fg, pill_icon) = pill_colors(active);
             let pill_hover = if active {
-                crate::theme::lerp_color(tb.elevated_bg, tb.accent, 0.10)
+                sheet_bg
             } else {
                 tb.card_hover
             };
-            let pill_hot = tb.chrome_fg_active;
+            let pill_hot = if active { tb.chrome_fg_active } else { tb.chrome_fg_active };
 
             let mut wn_pill = div()
                 .id(ElementId::named_usize("tab-pill-whats-new", 0))
-                .h(px(28.0))
+                .h(tab_h)
                 .relative()
                 .flex()
                 .flex_row()
@@ -595,15 +513,11 @@ impl AtlasView {
                 .min_w(px(min_w))
                 .overflow_hidden()
                 .flex_shrink()
-                .rounded(px(7.0))
+                .rounded_t(px(8.0))
                 .bg(pill_bg)
                 .border_1()
                 .border_color(pill_border)
                 .text_color(pill_fg);
-
-            if active {
-                wn_pill = wn_pill.shadow_sm();
-            }
 
             if !active {
                 wn_pill = wn_pill
@@ -640,11 +554,7 @@ impl AtlasView {
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_weight(FontWeight::NORMAL)
                         .truncate()
                         .child("What's New"),
                 )
@@ -674,22 +584,33 @@ impl AtlasView {
                         })),
                 );
 
-            if active {
-                wn_pill = wn_pill.child(
-                    div()
-                        .absolute()
-                        .bottom(px(0.0))
-                        .left(px(6.0))
-                        .right(px(6.0))
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(tb.accent),
-                );
-            }
 
-            tabs_tray = tabs_tray.child(wn_pill.tab_pill_expand("whats-new-tab-pill-motion"));
+            tab_items.push((wn_pill.tab_pill_expand("whats-new-tab-pill-motion").into_any_element(), self.whats_new_open));
         }
 
+        // Thin separators between neighbouring tabs; hidden next to the active tab.
+        let mut prev_active = true;
+        for (ix, (element, is_active)) in tab_items.into_iter().enumerate() {
+            if ix > 0 {
+                let hidden = prev_active || is_active;
+                tabs_tray = tabs_tray.child(
+                    div()
+                        .h(tab_h)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .mx(px(1.0))
+                        .child(
+                            div()
+                                .w(px(1.0))
+                                .h(px(14.0))
+                                .bg(if hidden { rgba(0x00000000) } else { tb.hairline }),
+                        ),
+                );
+            }
+            prev_active = is_active;
+            tabs_tray = tabs_tray.child(element);
+        }
         tabs_tray = tabs_tray.child(caption_spacer(0));
         bar = bar.child(tabs_tray);
 
@@ -775,7 +696,7 @@ impl AtlasView {
             .items_center()
             .gap(px(6.0));
 
-        if self.pixel_art.enabled {
+        if false && self.pixel_art.enabled {
             let companion_canvas = crate::ui::pixel_art::render_pixel_canvas(
                 self.pixel_art.active_preset.clone(),
                 self.pixel_art_frame,
@@ -814,10 +735,7 @@ impl AtlasView {
             right_cluster = right_cluster.child(companion_capsule);
         }
 
-        right_cluster = right_cluster
-            .child(search_capsule)
-            .child(theme_btn)
-            .child(div().w(px(2.0)).flex_none());
+        let _ = (search_capsule, theme_btn);
 
         for (index, (icon_path, is_close)) in controls.into_iter().enumerate() {
             let button_theme = theme.clone();

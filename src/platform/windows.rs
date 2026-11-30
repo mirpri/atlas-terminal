@@ -32,6 +32,7 @@ const SC_MINIMIZE: usize = 0xF020;
 const SC_MAXIMIZE: usize = 0xF030;
 const SC_CLOSE: usize = 0xF060;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_SIZING: u32 = 0x0214;
 const WM_NCCALCSIZE: u32 = 0x0083;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
@@ -418,6 +419,89 @@ pub fn set_caption_rect(slot: usize, x: f32, y: f32, w: f32, h: f32) {
     CAPTION_RECTS[base + 3].store((y + h).to_bits(), Ordering::Relaxed);
 }
 
+/// Grid snapping for interactive resizes: the view publishes the cell size
+/// and the non-grid part of the window (logical px) on every terminal paint.
+static SNAP_ENABLED: AtomicBool = AtomicBool::new(false);
+static INITIAL_SNAPPED: AtomicBool = AtomicBool::new(false);
+static SNAP_METRICS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// Enable snapping only while a single terminal pane fills the window.
+pub fn set_grid_snap_enabled(enabled: bool) {
+    SNAP_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// `fixed_w`/`fixed_h`: window size minus the character grid, in logical px.
+pub fn set_grid_snap(cell_w: f32, cell_h: f32, fixed_w: f32, fixed_h: f32) {
+    SNAP_METRICS[0].store(cell_w.to_bits(), Ordering::Relaxed);
+    SNAP_METRICS[1].store(cell_h.to_bits(), Ordering::Relaxed);
+    SNAP_METRICS[2].store(fixed_w.to_bits(), Ordering::Relaxed);
+    SNAP_METRICS[3].store(fixed_h.to_bits(), Ordering::Relaxed);
+
+    if !INITIAL_SNAPPED.load(Ordering::Relaxed) && SNAP_ENABLED.load(Ordering::Relaxed) && cell_w >= 1.0 && cell_h >= 1.0 {
+        let raw = MAIN_HWND.load(Ordering::SeqCst);
+        if raw != 0 {
+            INITIAL_SNAPPED.store(true, Ordering::Relaxed);
+            let hwnd = raw as Hwnd;
+            if unsafe { IsZoomed(hwnd) } == 0 {
+                let mut rect = Rect::default();
+                if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                    let dpi = unsafe { GetDpiForWindow(hwnd) };
+                    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+                    let (cw, ch, fw, fh) = (cell_w * scale, cell_h * scale, fixed_w * scale, fixed_h * scale);
+                    let w = (rect.right - rect.left) as f32;
+                    let h = (rect.bottom - rect.top) as f32;
+                    let new_w = (fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32;
+                    let new_h = (fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32;
+                    if new_w != (rect.right - rect.left) || new_h != (rect.bottom - rect.top) {
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                core::ptr::null_mut(),
+                                0,
+                                0,
+                                new_w,
+                                new_h,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adjust a proposed WM_SIZING rect so the terminal grid fits whole cells.
+fn snap_sizing_rect(hwnd: Hwnd, edge: usize, rect: &mut Rect) {
+    if !SNAP_ENABLED.load(Ordering::Relaxed) || unsafe { IsZoomed(hwnd) } != 0 {
+        return;
+    }
+    let m = |i: usize| f32::from_bits(SNAP_METRICS[i].load(Ordering::Relaxed));
+    let (cw, ch, fw, fh) = (m(0), m(1), m(2), m(3));
+    if cw < 1.0 || ch < 1.0 {
+        return;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    let (cw, ch, fw, fh) = (cw * scale, ch * scale, fw * scale, fh * scale);
+    let w = (rect.right - rect.left) as f32;
+    let h = (rect.bottom - rect.top) as f32;
+    let new_w = (fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32;
+    let new_h = (fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32;
+    // Edges: 1 left, 2 right, 3 top, 4 top-left, 5 top-right, 6 bottom,
+    // 7 bottom-left, 8 bottom-right. Keep the opposite edge fixed.
+    if matches!(edge, 1 | 4 | 7) {
+        rect.left = rect.right - new_w;
+    } else if matches!(edge, 2 | 5 | 8) {
+        rect.right = rect.left + new_w;
+    }
+    if matches!(edge, 3 | 4 | 5) {
+        rect.top = rect.bottom - new_h;
+    } else if matches!(edge, 6 | 7 | 8) {
+        rect.bottom = rect.top + new_h;
+    }
+}
+
 static IS_BORDERLESS: AtomicBool = AtomicBool::new(false);
 static ISLAND_VISIBLE: AtomicBool = AtomicBool::new(false);
 
@@ -604,6 +688,19 @@ unsafe extern "system" fn window_proc(
                 }
             }
             result
+        }
+        WM_SIZING => {
+            let rect = lparam as *mut Rect;
+            if !rect.is_null() {
+                snap_sizing_rect(hwnd, wparam as usize, unsafe { &mut *rect });
+                return 1;
+            }
+            let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
+            if prev == 0 {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            } else {
+                unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+            }
         }
         WM_NCCALCSIZE => {
             // Full client area coverage: 100% of window rect is client area so

@@ -473,6 +473,17 @@ fn detect_shells() -> Vec<DiscoveredShell> {
         });
     }
 
+    // 5. Nushell
+    if let Some(path) = find_tool_in_system("nu") {
+        shells.push(DiscoveredShell {
+            id: "nu".to_string(),
+            title: "Nushell".to_string(),
+            path,
+            icon: icons::TERMINAL.to_string(),
+            is_default: false,
+        });
+    }
+
     shells
 }
 

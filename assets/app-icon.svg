@@ -1,11 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 400 400">
 <defs>
-<linearGradient id="tpaper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFDF8"/><stop offset="1" stop-color="#EFE8DA"/></linearGradient>
-<linearGradient id="tink" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2A2A33"/><stop offset="1" stop-color="#0E0E12"/></linearGradient>
-<linearGradient id="thot" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#FF9A3D"/><stop offset="1" stop-color="#FF4F7B"/></linearGradient>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#23242E"/><stop offset="1" stop-color="#0C0C11"/></linearGradient>
+<linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/><stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.04"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.08"/></linearGradient>
+<linearGradient id="hot" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#FF9A3D"/><stop offset="1" stop-color="#FF4F7B"/></linearGradient>
+<linearGradient id="chev" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#C9CAD6"/></linearGradient>
 </defs>
-<rect width="400" height="400" rx="92" fill="url(#tpaper)"/>
-<path d="M84 190 C 112 118, 168 118, 200 172 S 288 226, 316 154" fill="none" stroke="#000000" stroke-opacity="0.12" stroke-width="64" stroke-linecap="round" transform="translate(0 10)"/>
-<path d="M84 190 C 112 118, 168 118, 200 172 S 288 226, 316 154" fill="none" stroke="url(#tink)" stroke-width="64" stroke-linecap="round"/>
-<rect x="136" y="278" width="128" height="30" rx="15" fill="url(#thot)"/>
+<rect width="400" height="400" rx="92" fill="url(#bg)"/>
+<rect x="1.5" y="1.5" width="397" height="397" rx="90.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
+<g transform="translate(202 200) scale(1.22) translate(-202 -200)"><path d="M122 134 L190 200 L122 266" fill="none" stroke="url(#chev)" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="216" y="250" width="86" height="34" rx="17" fill="url(#hot)"/></g>
 </svg>
+

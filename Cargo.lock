@@ -441,6 +441,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "base64",
+ "flate2",
  "gpui",
  "image",
  "portable-pty",

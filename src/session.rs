@@ -15,7 +15,8 @@ use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
 use smol::channel::{bounded, Receiver, Sender};
 
-use crate::image_osc::{compute_image_grid_size, Osc1337Scanner, OscScannerEvent};
+use std::collections::HashMap;
+use crate::image_osc::{compute_image_grid_size, compute_kitty_grid_size, KittyAction, KittyImageData, Osc1337Scanner, OscScannerEvent};
 
 /// An inline graphic placed on the terminal grid.
 #[derive(Clone)]
@@ -28,6 +29,8 @@ pub struct PlacedImage {
     pub cols: usize,
     pub rows: usize,
     pub is_alt_screen: bool,
+    pub kitty_id: Option<u32>,
+    pub placement_id: Option<u32>,
 }
 
 /// Screen layout metrics for the floating scrollbar indicator.
@@ -99,6 +102,8 @@ pub enum Profile {
     WslDistro(String),
     /// Git for Windows bash.
     GitBash,
+    /// Nushell (`nu.exe`).
+    Nu,
     /// OpenCode CLI session.
     OpenCode,
     /// Claude Code CLI session.
@@ -117,6 +122,7 @@ impl Profile {
             Profile::Cmd => "cmd",
             Profile::Wsl | Profile::WslDistro(_) => "wsl",
             Profile::GitBash => "gitbash",
+            Profile::Nu => "nu",
             Profile::OpenCode => "opencode",
             Profile::Claude => "claude",
             Profile::Antigravity => "antigravity",
@@ -132,6 +138,7 @@ impl Profile {
             Profile::Wsl => "wsl".to_string(),
             Profile::WslDistro(distro) => format!("wsl:{distro}"),
             Profile::GitBash => "gitbash".to_string(),
+            Profile::Nu => "nu".to_string(),
             Profile::OpenCode => "opencode".to_string(),
             Profile::Claude => "claude".to_string(),
             Profile::Antigravity => "antigravity".to_string(),
@@ -148,6 +155,7 @@ impl Profile {
             "cmd" | "command prompt" => Profile::Cmd,
             "wsl" => Profile::Wsl,
             "gitbash" | "git bash" | "bash" => Profile::GitBash,
+            "nu" | "nushell" => Profile::Nu,
             "opencode" => Profile::OpenCode,
             "claude" | "claude code" => Profile::Claude,
             "agy" | "antigravity" => Profile::Antigravity,
@@ -371,6 +379,8 @@ pub struct Session {
     /// Pending HUD notifications parsed from OSC 1338 stream sequences.
     pub hud_notifications: Vec<String>,
     next_image_id: usize,
+    kitty_images: HashMap<u32, KittyImageData>,
+    next_kitty_id: u32,
     osc_scanner: Osc1337Scanner,
     writer: Option<Box<dyn Write + Send>>,
     master: Box<dyn MasterPty>,
@@ -427,6 +437,14 @@ impl Session {
             // for Windows. Resolve Git's own bash explicitly so the Git Bash
             // profile cannot silently open a WSL distro.
             Profile::GitBash => crate::discovery::git_bash_candidates(),
+            Profile::Nu => {
+                let mut v = Vec::new();
+                if let Some(path) = crate::discovery::find_tool_in_system("nu") {
+                    v.push(path);
+                }
+                v.push("nu.exe".into());
+                v
+            }
             Profile::OpenCode => {
                 let mut v = Vec::new();
                 if let Some(ref path) = opencode_path {
@@ -562,6 +580,7 @@ impl Session {
                     );
                 }
                 Profile::Cmd => {}
+                Profile::Nu => {}
                 Profile::Wsl => {}
                 Profile::WslDistro(distro) => {
                     cmd.arg("-d");
@@ -688,6 +707,7 @@ impl Session {
 
         let (tx, rx) = bounded::<SessionMsg>(512);
         let proxy = EventProxy { tx: tx.clone() };
+        let tx_exit = tx.clone();
         let term = Term::new(
             Config {
                 scrolling_history: scrollback_lines,
@@ -721,6 +741,34 @@ impl Session {
                 let _ = tx.send_blocking(SessionMsg::Event(Event::Exit));
             })?;
 
+        // ConPTY often keeps the output pipe open after the shell exits (the
+        // reader above never sees EOF), so also wait on the shell process
+        // itself and report its exit.
+        #[cfg(windows)]
+        if let Some(p) = pid {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+                fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
+                fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = std::thread::Builder::new()
+                .name("atlas-pty-wait".into())
+                .spawn(move || {
+                    const SYNCHRONIZE: u32 = 0x0010_0000;
+                    const INFINITE: u32 = 0xFFFF_FFFF;
+                    unsafe {
+                        let handle = OpenProcess(SYNCHRONIZE, 0, p);
+                        if handle.is_null() {
+                            return;
+                        }
+                        WaitForSingleObject(handle, INFINITE);
+                        CloseHandle(handle);
+                    }
+                    let _ = tx_exit.send_blocking(SessionMsg::Event(Event::Exit));
+                });
+        }
+
         #[cfg(windows)]
         let _job = JobObject::new().map(|job| {
             if let Some(p) = pid {
@@ -748,6 +796,8 @@ impl Session {
                 placed_images: Vec::new(),
                 hud_notifications: Vec::new(),
                 next_image_id: 1,
+                kitty_images: HashMap::new(),
+                next_kitty_id: 1,
                 osc_scanner: Osc1337Scanner::new(),
                 writer: Some(writer),
                 master,
@@ -783,6 +833,28 @@ impl Session {
                     if was_alt_screen && !is_alt_screen {
                         // Exited alternate screen: purge images placed in alternate screen
                         self.placed_images.retain(|img| !img.is_alt_screen);
+                    } else if is_alt_screen && !self.placed_images.is_empty() {
+                        // Drop alt-screen images whose cells were overwritten with text (e.g. yazi switching to folder/text preview).
+                        let grid = self.term.grid();
+                        self.placed_images.retain(|img| {
+                            if !img.is_alt_screen {
+                                return true;
+                            }
+                            for r in 0..img.rows {
+                                let line_idx = img.anchor_line + r as i32;
+                                if line_idx < 0 || line_idx >= self.rows as i32 {
+                                    continue;
+                                }
+                                let row = &grid[alacritty_terminal::index::Line(line_idx)];
+                                for c in img.col..(img.col + img.cols).min(self.cols) {
+                                    let ch = row[alacritty_terminal::index::Column(c)].c;
+                                    if ch != ' ' && ch != '\0' {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        });
                     }
                 }
                 OscScannerEvent::SideBySideCompensation => {
@@ -808,26 +880,26 @@ impl Session {
                         (cursor.point.column.0, cursor.point.line.0)
                     };
 
-                    // Robust column positioning:
-                    // If cursor_col is past half the screen or would cause the image to overflow
-                    // the screen's right edge, snap to column 0. Otherwise keep cursor_col (e.g. 1 for padding).
-                    let col = if cursor_col + img_cols > self.cols || cursor_col > self.cols / 2 {
-                        0
+                    let (col, anchor_line) = if is_alt_screen {
+                        let col = cursor_col;
+                        // Replace any previous alt-screen image overlapping this region.
+                        self.placed_images.retain(|img| {
+                            !(img.is_alt_screen
+                                && img.col < col + img_cols
+                                && img.col + img.cols > col)
+                        });
+                        (col, cursor_line)
                     } else {
-                        cursor_col
+                        let col = if cursor_col + img_cols > self.cols || cursor_col > self.cols / 2 {
+                            0
+                        } else {
+                            cursor_col
+                        };
+                        let history = self.term.history_size() as i32;
+                        let is_side_by_side = col <= 2 && img_cols * 2 <= self.cols;
+                        let v_pad = if is_side_by_side { 2 } else { 0 };
+                        (col, history + cursor_line + v_pad)
                     };
-
-                    let history = if is_alt_screen {
-                        0
-                    } else {
-                        self.term.history_size() as i32
-                    };
-                    // For side-by-side inline graphics (e.g. Fastfetch on the left with specs on the right),
-                    // apply 2 rows of vertical padding so the image sits in the vertical center ("f waset")
-                    // directly beneath the title and separator, rather than being attached to the prompt line.
-                    let is_side_by_side = col <= 2 && img_cols * 2 <= self.cols;
-                    let v_pad = if is_side_by_side && !is_alt_screen { 2 } else { 0 };
-                    let anchor_line = history + cursor_line + v_pad;
 
                     let id = self.next_image_id;
                     self.next_image_id += 1;
@@ -840,7 +912,12 @@ impl Session {
                         cols: img_cols,
                         rows: img_rows,
                         is_alt_screen,
+                        kitty_id: None,
+                        placement_id: None,
                     });
+                }
+                OscScannerEvent::Kitty(kitty_action) => {
+                    self.handle_kitty_action(kitty_action);
                 }
             }
         }
@@ -853,9 +930,189 @@ impl Session {
             .retain(|img| img.is_alt_screen || img.anchor_line >= cur_history - limit);
         // Memory optimization: cap retained scrollback images to the 5 newest
         // to avoid uncompressed image texture memory accumulation.
-        if self.placed_images.len() > 5 {
-            let overflow = self.placed_images.len() - 5;
+        let scrollback_imgs = self.placed_images.iter().filter(|i| !i.is_alt_screen).count();
+        if scrollback_imgs > 5 {
+            let mut to_drop = scrollback_imgs - 5;
+            self.placed_images.retain(|i| {
+                if !i.is_alt_screen && to_drop > 0 {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if self.placed_images.len() > 32 {
+            let overflow = self.placed_images.len() - 32;
             self.placed_images.drain(0..overflow);
+        }
+    }
+
+    fn send_kitty_ok(&mut self, id: u32, number: u32, quiet: u8) {
+        if quiet != 0 {
+            return;
+        }
+        let reply = if id > 0 {
+            format!("\x1b_Gi={id};OK\x1b\\")
+        } else if number > 0 {
+            format!("\x1b_GI={number};OK\x1b\\")
+        } else {
+            return;
+        };
+        self.write_bytes(reply.as_bytes());
+    }
+
+    fn place_kitty_image(&mut self, params: &crate::image_osc::KittyParams, data: &KittyImageData) {
+        let is_alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let (img_cols, img_rows) = compute_kitty_grid_size(
+            data.pixel_width,
+            data.pixel_height,
+            params.cols,
+            params.rows,
+            self.cell_width,
+            self.cell_height,
+            self.cols,
+            self.rows,
+        );
+        let (cursor_col, cursor_line) = {
+            let cursor = self.term.renderable_content().cursor;
+            (cursor.point.column.0, cursor.point.line.0)
+        };
+        let history = if is_alt_screen { 0 } else { self.term.history_size() as i32 };
+        let anchor_line = history + cursor_line;
+        if params.image_id > 0 && params.placement_id > 0 {
+            self.placed_images.retain(|img| {
+                !(img.kitty_id == Some(params.image_id)
+                    && img.placement_id == Some(params.placement_id))
+            });
+        }
+        let id = self.next_image_id;
+        self.next_image_id += 1;
+        self.placed_images.push(PlacedImage {
+            id,
+            image: data.render_image.clone(),
+            anchor_line,
+            col: cursor_col,
+            cols: img_cols,
+            rows: img_rows,
+            is_alt_screen,
+            kitty_id: (params.image_id > 0).then_some(params.image_id),
+            placement_id: (params.placement_id > 0).then_some(params.placement_id),
+        });
+    }
+
+    fn handle_kitty_action(&mut self, action: KittyAction) {
+        match action {
+            KittyAction::Query { id, number, quiet } => {
+                if quiet == 0 {
+                    let reply = if id > 0 {
+                        format!("\x1b_Gi={id};OK\x1b\\")
+                    } else if number > 0 {
+                        format!("\x1b_GI={number};OK\x1b\\")
+                    } else {
+                        "\x1b_G;OK\x1b\\".to_string()
+                    };
+                    self.write_bytes(reply.as_bytes());
+                }
+            }
+            KittyAction::Transmit { params, image } => {
+                let id = if params.image_id > 0 {
+                    params.image_id
+                } else {
+                    let id = self.next_kitty_id;
+                    self.next_kitty_id = self.next_kitty_id.wrapping_add(1).max(1);
+                    id
+                };
+                self.kitty_images.insert(id, image);
+                if self.kitty_images.len() > 32 {
+                    if let Some(&old_id) = self.kitty_images.keys().find(|&&k| k != id) {
+                        self.kitty_images.remove(&old_id);
+                    }
+                }
+                self.send_kitty_ok(params.image_id, params.image_number, params.quiet);
+            }
+            KittyAction::TransmitAndDisplay { params, image } => {
+                if params.image_id > 0 {
+                    self.kitty_images.insert(params.image_id, image.clone());
+                }
+                self.place_kitty_image(&params, &image);
+                self.send_kitty_ok(params.image_id, params.image_number, params.quiet);
+            }
+            KittyAction::Put { params } => {
+                if let Some(data) = self.kitty_images.get(&params.image_id).cloned() {
+                    self.place_kitty_image(&params, &data);
+                    self.send_kitty_ok(params.image_id, params.image_number, params.quiet);
+                }
+            }
+            KittyAction::Delete { params } => {
+                let is_alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
+                let history = if is_alt_screen { 0 } else { self.term.history_size() as i32 };
+                let (cursor_col, cursor_line) = {
+                    let cursor = self.term.renderable_content().cursor;
+                    (cursor.point.column.0, cursor.point.line.0)
+                };
+                let d = params.delete;
+                let free_data = d.is_ascii_uppercase();
+                match d.to_ascii_lowercase() {
+                    'a' => {
+                        self.placed_images.retain(|img| img.is_alt_screen != is_alt_screen);
+                        if free_data {
+                            self.kitty_images.clear();
+                        }
+                    }
+                    'i' => {
+                        self.placed_images.retain(|img| {
+                            if img.kitty_id != Some(params.image_id) {
+                                return true;
+                            }
+                            if params.placement_id > 0 {
+                                img.placement_id != Some(params.placement_id)
+                            } else {
+                                false
+                            }
+                        });
+                        if free_data && params.placement_id == 0 {
+                            self.kitty_images.remove(&params.image_id);
+                        }
+                    }
+                    'c' => {
+                        let line = history + cursor_line;
+                        self.placed_images.retain(|img| {
+                            !(img.is_alt_screen == is_alt_screen
+                                && cursor_col >= img.col
+                                && cursor_col < img.col + img.cols
+                                && line >= img.anchor_line
+                                && line < img.anchor_line + img.rows as i32)
+                        });
+                    }
+                    'x' => {
+                        let col = params.x.saturating_sub(1) as usize;
+                        self.placed_images.retain(|img| {
+                            !(img.is_alt_screen == is_alt_screen
+                                && col >= img.col
+                                && col < img.col + img.cols)
+                        });
+                    }
+                    'y' => {
+                        let line = history + params.y.saturating_sub(1) as i32;
+                        self.placed_images.retain(|img| {
+                            !(img.is_alt_screen == is_alt_screen
+                                && line >= img.anchor_line
+                                && line < img.anchor_line + img.rows as i32)
+                        });
+                    }
+                    'r' => {
+                        let (lo, hi) = (params.x, params.y);
+                        self.placed_images.retain(|img| {
+                            !img.kitty_id.map(|id| id >= lo && id <= hi).unwrap_or(false)
+                        });
+                        if free_data {
+                            self.kitty_images.retain(|&id, _| id < lo || id > hi);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -963,6 +1220,21 @@ impl Session {
                 self.cols = cols;
                 self.rows = rows;
                 self.term.resize(TermSize { cols, rows });
+            }
+            // If scrollback contains only blank lines (e.g. ConPTY / initial resize), clear it.
+            let hist = self.term.history_size();
+            if hist > 0 && hist <= 32 {
+                let grid = self.term.grid();
+                let all_blank = (1..=hist).all(|h| {
+                    let row = &grid[alacritty_terminal::index::Line(-(h as i32))];
+                    (0..row.len()).all(|c| {
+                        let ch = row[alacritty_terminal::index::Column(c)].c;
+                        ch == ' ' || ch == '\0'
+                    })
+                });
+                if all_blank {
+                    self.term.grid_mut().clear_history();
+                }
             }
         }
         let p_width = (cols as f32 * cell_width).round() as u16;

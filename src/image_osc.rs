@@ -4,8 +4,10 @@
 //! VTE parser, decodes base64 payload into GPU-ready BGRA `gpui::RenderImage` textures,
 //! and passes all other terminal bytes through in exact order.
 
+use std::io::Read;
 use std::sync::Arc;
 use base64::prelude::*;
+use flate2::read::ZlibDecoder;
 
 /// Max base64 payload size capped at 32 MB to prevent memory exhaustion attacks.
 pub const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -53,11 +55,51 @@ pub struct DecodedImage {
     pub pixel_height: u32,
 }
 
+/// Decoded Kitty image ready for placement.
+#[derive(Clone)]
+pub struct KittyImageData {
+    pub render_image: Arc<gpui::RenderImage>,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+}
+
+/// Parsed Kitty Graphics Protocol parameters (`\x1b_G...`).
+#[derive(Debug, Clone, Default)]
+pub struct KittyParams {
+    pub action: Option<char>,
+    pub quiet: u8,
+    pub image_id: u32,
+    pub image_number: u32,
+    pub placement_id: u32,
+    pub format: u32,
+    pub medium: char,
+    pub compression: Option<char>,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub cols: Option<usize>,
+    pub rows: Option<usize>,
+    pub x: u32,
+    pub y: u32,
+    pub more: bool,
+    pub delete: char,
+    pub do_not_move_cursor: bool,
+}
+
+#[derive(Clone)]
+pub enum KittyAction {
+    Query { id: u32, number: u32, quiet: u8 },
+    Transmit { params: KittyParams, image: KittyImageData },
+    TransmitAndDisplay { params: KittyParams, image: KittyImageData },
+    Put { params: KittyParams },
+    Delete { params: KittyParams },
+}
+
 /// Chronologically ordered event yielded by the streaming scanner.
 #[derive(Clone)]
 pub enum OscScannerEvent {
     Bytes(Vec<u8>),
     Image(DecodedImage),
+    Kitty(KittyAction),
     SideBySideCompensation,
     HudNotification(String),
 }
@@ -74,6 +116,10 @@ enum ScannerState {
     DropUntilEnd,
     HudPayload,
     HudEscape,
+    Apc,
+    KittyParams,
+    KittyPayload,
+    KittyEscape,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,6 +188,7 @@ pub struct Osc1337Scanner {
     params_buf: Vec<u8>,
     payload_buf: Vec<u8>,
     post_image_buf: Vec<u8>,
+    kitty_chunk: Option<(KittyParams, Vec<u8>)>,
 }
 
 impl Default for Osc1337Scanner {
@@ -158,6 +205,7 @@ impl Osc1337Scanner {
             params_buf: Vec::with_capacity(256),
             payload_buf: Vec::with_capacity(8192),
             post_image_buf: Vec::with_capacity(32),
+            kitty_chunk: None,
         }
     }
 
@@ -183,6 +231,8 @@ impl Osc1337Scanner {
                     if byte == b']' {
                         self.state = ScannerState::Osc;
                         self.header_buf.clear();
+                    } else if byte == b'_' {
+                        self.state = ScannerState::Apc;
                     } else {
                         clean_bytes.push(0x1B);
                         if byte == 0x1B {
@@ -353,6 +403,66 @@ impl Osc1337Scanner {
                         }
                     }
                 }
+                ScannerState::Apc => {
+                    if byte == b'G' {
+                        if !clean_bytes.is_empty() {
+                            events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
+                        }
+                        self.params_buf.clear();
+                        self.payload_buf.clear();
+                        self.state = ScannerState::KittyParams;
+                    } else {
+                        clean_bytes.push(0x1B);
+                        clean_bytes.push(b'_');
+                        if byte == 0x1B {
+                            self.state = ScannerState::Escape;
+                        } else {
+                            clean_bytes.push(byte);
+                            self.state = ScannerState::Ground;
+                        }
+                    }
+                }
+                ScannerState::KittyParams => {
+                    if byte == b';' {
+                        self.payload_buf.clear();
+                        self.state = ScannerState::KittyPayload;
+                    } else if byte == 0x1B {
+                        self.state = ScannerState::KittyEscape;
+                    } else if byte == 0x07 {
+                        self.finalize_kitty(&mut events);
+                        self.state = ScannerState::Ground;
+                    } else if self.params_buf.len() >= 4096 {
+                        self.params_buf.clear();
+                        self.state = ScannerState::Ground;
+                    } else {
+                        self.params_buf.push(byte);
+                    }
+                }
+                ScannerState::KittyPayload => {
+                    if byte == 0x07 {
+                        self.finalize_kitty(&mut events);
+                        self.state = ScannerState::Ground;
+                    } else if byte == 0x1B {
+                        self.state = ScannerState::KittyEscape;
+                    } else if self.payload_buf.len() >= MAX_PAYLOAD_BYTES {
+                        self.params_buf.clear();
+                        self.payload_buf.clear();
+                        self.kitty_chunk = None;
+                        self.state = ScannerState::DropUntilEnd;
+                    } else if !byte.is_ascii_whitespace() {
+                        self.payload_buf.push(byte);
+                    }
+                }
+                ScannerState::KittyEscape => {
+                    if byte == b'\\' {
+                        self.finalize_kitty(&mut events);
+                        self.state = ScannerState::Ground;
+                    } else {
+                        self.params_buf.clear();
+                        self.payload_buf.clear();
+                        self.state = ScannerState::Ground;
+                    }
+                }
                 ScannerState::DropUntilEnd => {
                     if byte == 0x07 {
                         self.state = ScannerState::Ground;
@@ -411,6 +521,216 @@ impl Osc1337Scanner {
         self.payload_buf.clear();
         decoded
     }
+
+    fn finalize_kitty(&mut self, events: &mut Vec<OscScannerEvent>) {
+        let params_str = String::from_utf8_lossy(&self.params_buf);
+        let mut params = parse_kitty_params(&params_str);
+        let mut payload = std::mem::take(&mut self.payload_buf);
+        self.params_buf.clear();
+
+        if let Some((first_params, mut acc)) = self.kitty_chunk.take() {
+            if acc.len() + payload.len() <= MAX_PAYLOAD_BYTES {
+                acc.extend_from_slice(&payload);
+            }
+            if params.more {
+                self.kitty_chunk = Some((first_params, acc));
+                return;
+            }
+            params = first_params;
+            payload = acc;
+        } else if params.more {
+            self.kitty_chunk = Some((params, payload));
+            return;
+        }
+
+        let action = params.action.unwrap_or('T');
+        match action {
+            'q' => {
+                events.push(OscScannerEvent::Kitty(KittyAction::Query {
+                    id: params.image_id,
+                    number: params.image_number,
+                    quiet: params.quiet,
+                }));
+            }
+            'd' => {
+                events.push(OscScannerEvent::Kitty(KittyAction::Delete { params }));
+            }
+            'p' => {
+                events.push(OscScannerEvent::Kitty(KittyAction::Put { params }));
+            }
+            't' | 'T' => {
+                if let Some(image) = decode_kitty_image(&params, &payload) {
+                    let ev = if action == 't' {
+                        KittyAction::Transmit { params, image }
+                    } else {
+                        KittyAction::TransmitAndDisplay { params, image }
+                    };
+                    events.push(OscScannerEvent::Kitty(ev));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_kitty_params(s: &str) -> KittyParams {
+    let mut p = KittyParams {
+        format: 32,
+        medium: 'd',
+        delete: 'a',
+        ..Default::default()
+    };
+    for pair in s.split(',') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next().unwrap_or("").trim();
+        let val = parts.next().unwrap_or("").trim();
+        match key {
+            "a" => p.action = val.chars().next(),
+            "q" => p.quiet = val.parse().unwrap_or(0),
+            "i" => p.image_id = val.parse().unwrap_or(0),
+            "I" => p.image_number = val.parse().unwrap_or(0),
+            "p" => p.placement_id = val.parse().unwrap_or(0),
+            "f" => p.format = val.parse().unwrap_or(32),
+            "t" => p.medium = val.chars().next().unwrap_or('d'),
+            "o" => p.compression = val.chars().next(),
+            "s" => p.src_width = val.parse().unwrap_or(0),
+            "v" => p.src_height = val.parse().unwrap_or(0),
+            "c" => p.cols = val.parse().ok(),
+            "r" => p.rows = val.parse().ok(),
+            "x" => p.x = val.parse().unwrap_or(0),
+            "y" => p.y = val.parse().unwrap_or(0),
+            "m" => p.more = val == "1",
+            "d" => p.delete = val.chars().next().unwrap_or('a'),
+            "C" => p.do_not_move_cursor = val == "1",
+            _ => {}
+        }
+    }
+    p
+}
+
+fn decode_kitty_image(params: &KittyParams, b64_payload: &[u8]) -> Option<KittyImageData> {
+    let raw_bytes = match params.medium {
+        'd' => BASE64_STANDARD.decode(b64_payload).ok()?,
+        'f' | 't' => {
+            let path_bytes = BASE64_STANDARD.decode(b64_payload).ok()?;
+            let path_str = String::from_utf8(path_bytes).ok()?;
+            let data = std::fs::read(&path_str).ok()?;
+            if params.medium == 't' {
+                let _ = std::fs::remove_file(&path_str);
+            }
+            data
+        }
+        _ => return None,
+    };
+
+    let bytes = if params.compression == Some('z') {
+        let mut decoder = ZlibDecoder::new(&raw_bytes[..]);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).ok()?;
+        out
+    } else {
+        raw_bytes
+    };
+
+    match params.format {
+        100 => {
+            let dyn_img = image::load_from_memory(&bytes).ok()?;
+            let width = dyn_img.width();
+            let height = dyn_img.height();
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let mut rgba = dyn_img.to_rgba8();
+            for pixel in rgba.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            let frame = image::Frame::new(rgba);
+            Some(KittyImageData {
+                render_image: Arc::new(gpui::RenderImage::new(vec![frame])),
+                pixel_width: width,
+                pixel_height: height,
+            })
+        }
+        32 => {
+            let (w, h) = (params.src_width, params.src_height);
+            let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            if w == 0 || h == 0 || bytes.len() < expected {
+                return None;
+            }
+            let mut bgra = bytes[..expected].to_vec();
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let img_buf = image::RgbaImage::from_raw(w, h, bgra)?;
+            let frame = image::Frame::new(img_buf);
+            Some(KittyImageData {
+                render_image: Arc::new(gpui::RenderImage::new(vec![frame])),
+                pixel_width: w,
+                pixel_height: h,
+            })
+        }
+        24 => {
+            let (w, h) = (params.src_width, params.src_height);
+            let expected = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+            if w == 0 || h == 0 || bytes.len() < expected {
+                return None;
+            }
+            let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for px in bytes[..expected].chunks_exact(3) {
+                bgra.push(px[2]);
+                bgra.push(px[1]);
+                bgra.push(px[0]);
+                bgra.push(255);
+            }
+            let img_buf = image::RgbaImage::from_raw(w, h, bgra)?;
+            let frame = image::Frame::new(img_buf);
+            Some(KittyImageData {
+                render_image: Arc::new(gpui::RenderImage::new(vec![frame])),
+                pixel_width: w,
+                pixel_height: h,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn compute_kitty_grid_size(
+    img_pixel_w: u32,
+    img_pixel_h: u32,
+    cols_req: Option<usize>,
+    rows_req: Option<usize>,
+    cell_w: f32,
+    cell_h: f32,
+    grid_cols: usize,
+    grid_rows: usize,
+) -> (usize, usize) {
+    let cell_w = cell_w.max(1.0);
+    let cell_h = cell_h.max(1.0);
+    let img_w = img_pixel_w.max(1) as f32;
+    let img_h = img_pixel_h.max(1) as f32;
+    let aspect = img_w / img_h;
+    let (c, r) = match (cols_req, rows_req) {
+        (Some(c), Some(r)) => (c.max(1), r.max(1)),
+        (Some(c), None) => {
+            let c = c.max(1);
+            let r = ((c as f32 * cell_w) / aspect / cell_h).ceil().max(1.0) as usize;
+            (c, r)
+        }
+        (None, Some(r)) => {
+            let r = r.max(1);
+            let c = ((r as f32 * cell_h) * aspect / cell_w).ceil().max(1.0) as usize;
+            (c, r)
+        }
+        (None, None) => (
+            (img_w / cell_w).ceil().max(1.0) as usize,
+            (img_h / cell_h).ceil().max(1.0) as usize,
+        ),
+    };
+    (c.min(grid_cols.max(1)), r.min(grid_rows.max(1)))
 }
 
 /// Parse parameter key=value list from OSC 1337 File=...

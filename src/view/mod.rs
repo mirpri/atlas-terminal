@@ -199,6 +199,8 @@ pub struct AtlasView {
     pub(crate) settings_search_active: bool,
     pub(crate) recording_shortcut: Option<String>,
     pub(crate) font_family: String,
+    pub(crate) available_fonts: Vec<String>,
+    pub(crate) fonts_scanned: bool,
     pub(crate) line_height: f32,
     pub(crate) corner_radius: f32,
     pub(crate) opacity: f32,
@@ -244,6 +246,10 @@ pub(crate) fn resolve_terminal_font(family: &str) -> gpui::Font {
     ];
     fallbacks.retain(|f| !f.eq_ignore_ascii_case(family));
     font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+    font.features = gpui::FontFeatures(std::sync::Arc::new(vec![
+        ("calt".to_string(), 1),
+        ("liga".to_string(), 1),
+    ]));
     font
 }
 
@@ -412,6 +418,8 @@ impl AtlasView {
             settings_search_active: false,
             recording_shortcut: None,
             font_family,
+            available_fonts: vec!["Cascadia Code".into(), "Cascadia Mono".into(), "JetBrains Mono".into(), "Fira Code".into(), "Consolas".into()],
+            fonts_scanned: false,
             line_height,
             corner_radius,
             opacity,
@@ -488,13 +496,9 @@ impl AtlasView {
         window.on_window_should_close(cx, move |_window, cx| {
             let mut allow = true;
             if let Some(handle) = view_handle.upgrade() {
-                let _ = handle.update(cx, |view, cx| {
+                let _ = handle.update(cx, |view, _cx| {
                     if view.pending_close_window {
                         allow = false;
-                    } else if view.app_settings.confirm_close_process && view.has_live_processes() {
-                        view.pending_close_window = true;
-                        allow = false;
-                        cx.notify();
                     } else {
                         view.save_session();
                     }
@@ -1073,6 +1077,39 @@ impl Render for AtlasView {
             self.update_panel_closing = false;
         }
         let theme = self.theme.clone();
+        if !self.fonts_scanned {
+            self.fonts_scanned = true;
+            let all = window.text_system().all_font_names();
+            let mut list: Vec<String> = all
+                .into_iter()
+                .filter(|n| {
+                    let l = n.to_ascii_lowercase();
+                    l.contains("mono")
+                        || l.contains("code")
+                        || l.contains("console")
+                        || l.contains("consolas")
+                        || l.contains("courier")
+                        || l.contains("cascadia")
+                        || l.contains("jetbrains")
+                        || l.contains("fira")
+                        || l.contains("hack")
+                        || l.contains("iosevka")
+                        || l.contains("maple")
+                        || l.contains("sarasa")
+                        || l.contains("meslo")
+                        || l.contains(" nf")
+                        || l.contains("nerd")
+                })
+                .collect();
+            list.sort_by_key(|a| a.to_ascii_lowercase());
+            list.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            if !list.iter().any(|f| f.eq_ignore_ascii_case(&self.font_family)) {
+                list.insert(0, self.font_family.clone());
+            }
+            if !list.is_empty() {
+                self.available_fonts = list;
+            }
+        }
         let zoomed = crate::rounded_corners::is_zoomed();
 
         // Track and persist resized window dimensions when floating (not zoomed/maximized)
@@ -1157,7 +1194,12 @@ impl Render for AtlasView {
             (tb.panel_bg, term_base, tb.panel_bg)
         };
 
-        let bar = self.render_top_bar(&theme, is_sidebar_visible, chrome_bg, zoomed, cx);
+        crate::rounded_corners::set_grid_snap_enabled(
+            !self.settings_open
+                && !self.whats_new_open
+                && self.tabs.get(self.active).map(|t| t.panes.len() == 1).unwrap_or(false),
+        );
+        let bar = self.render_top_bar(&theme, is_sidebar_visible, chrome_bg, sheet_bg, zoomed, cx);
 
         // Active terminal color overrides (OSC 11 etc.) define the sheet surface.
         let _over = self

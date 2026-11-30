@@ -70,8 +70,8 @@ struct Row {
 }
 
 impl TerminalElement {
-    pub const PAD_X: f32 = 10.0;
-    pub const PAD_Y: f32 = 10.0;
+    pub const PAD_X: f32 = 0.0;
+    pub const PAD_Y: f32 = 0.0;
 }
 
 impl IntoElement for TerminalElement {
@@ -206,6 +206,15 @@ impl Element for TerminalElement {
         let cols = (avail_w / cell_width).floor().max(1.0) as usize;
         let avail_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(cell_height);
         let max_rows = (avail_h / cell_height).floor().max(1.0) as usize;
+        {
+            let viewport = window.viewport_size();
+            crate::rounded_corners::set_grid_snap(
+                cell_width,
+                cell_height,
+                f32::from(viewport.width) - f32::from(bounds.size.width) + pad_x * 2.0,
+                f32::from(viewport.height) - f32::from(bounds.size.height) + pad_y * 2.0,
+            );
+        }
 
         // Integer pixel snapping: rounded cell sizes + whole-pixel origin with padding
         let left = (f32::from(bounds.left()) + pad_x).round();
@@ -897,6 +906,28 @@ impl Element for TerminalElement {
                 } else {
                     0.0
                 };
+                if matches!(segment.text, "\u{e0b4}" | "\u{e0b6}") {
+                    let px0 = segment.x0;
+                    let px1 = segment.x0 + cell_width;
+                    let py0 = y0 + dy;
+                    let py1 = py0 + cell_height;
+                    let pym = (py0 + py1) * 0.5;
+                    let mut b = PathBuilder::fill();
+                    if segment.text == "\u{e0b6}" {
+                        b.move_to(point(px(px1), px(py0)));
+                        b.curve_to(point(px(px0), px(pym)), point(px(px0), px(py0)));
+                        b.curve_to(point(px(px1), px(py1)), point(px(px0), px(py1)));
+                    } else {
+                        b.move_to(point(px(px0), px(py0)));
+                        b.curve_to(point(px(px1), px(pym)), point(px(px1), px(py0)));
+                        b.curve_to(point(px(px0), px(py1)), point(px(px1), px(py1)));
+                    }
+                    b.close();
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, segment.style.fg);
+                    }
+                    continue;
+                }
                 if segment.style.class == CharClass::Block {
                     if let Some(ch) = segment.text.chars().next() {
                         match render_procedural(
@@ -951,8 +982,10 @@ impl Element for TerminalElement {
                 // accumulate drift off the grid. Segments with wide glyphs
                 // (CJK, emoji) or combining marks flow naturally — thei
                 // start is already pinned to the exact column.
+                // Keep per-cell snapping for icons/blocks, but let normal text
+                // shape freely so programming ligatures (`->`, `=>`, `===`) work.
                 let glyphs = segment.text.chars().count();
-                let force = if glyphs == segment.cells {
+                let force = if segment.style.class != CharClass::Text && glyphs == segment.cells {
                     Some(px(cell_width))
                 } else {
                     None

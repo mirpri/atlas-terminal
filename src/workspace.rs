@@ -450,6 +450,7 @@ pub fn profile_title(profile: &Profile) -> String {
             .unwrap_or_else(|| "WSL".to_string()),
         Profile::WslDistro(name) => crate::wsl::title_for_name(name),
         Profile::GitBash => "Git Bash".to_string(),
+        Profile::Nu => "Nushell".to_string(),
         Profile::OpenCode => "OpenCode".to_string(),
         Profile::Claude => "Claude Code".to_string(),
         Profile::Antigravity => "Antigravity".to_string(),

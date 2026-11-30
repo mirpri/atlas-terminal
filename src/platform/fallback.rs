@@ -15,3 +15,5 @@ pub fn set_caption_rect(_slot: usize, _x: f32, _y: f32, _w: f32, _h: f32) {}
 pub fn set_borderless_mode(_borderless: bool, _island_visible: bool) {}
 pub fn set_window_title(_title: &str) {}
 pub fn send_desktop_notification(_title: &str, _message: &str) {}
+pub fn set_grid_snap_enabled(_enabled: bool) {}
+pub fn set_grid_snap(_cw: f32, _ch: f32, _fw: f32, _fh: f32) {}
