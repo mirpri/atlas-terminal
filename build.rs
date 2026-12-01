@@ -48,6 +48,12 @@ fn main() {
         return;
     }
 
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Windows can mistake a manifest-less update helper for an elevated installer.
+        println!("cargo:rustc-link-arg-bin=atlas-update=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=atlas-update=/MANIFESTUAC:level='asInvoker' uiAccess='false'");
+    }
+
     let (compiler, is_windres) = if let Some(rc) = find_rc() {
         (rc, false)
     } else if let Some(windres) = find_windres() {

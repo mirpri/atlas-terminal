@@ -230,10 +230,8 @@ impl AtlasView {
         self.app_settings.cursor_blink = self.cursor_blink;
         self.app_settings.auto_check_updates = self.updater_settings.auto_check_updates;
         self.app_settings.update_check_interval_mins = self.updater_settings.update_check_interval_mins;
-        self.app_settings.update_channel = self.updater_settings.channel.as_str().to_string();
         self.app_settings.last_check_time = self.updater_settings.last_check_time;
-        self.app_settings.etag = self.updater_settings.etag.clone();
-        self.app_settings.last_seen_version = self.updater_settings.last_seen_version.clone();
+        self.app_settings.update_check_cache = self.updater_settings.up_to_date_cache.clone();
         self.app_settings.skipped_version = self.updater_settings.skipped_version.clone();
 
         let (_, is_dark) = self.registry.resolve(self.theme_id, &self.theme_mode);
@@ -280,7 +278,6 @@ impl AtlasView {
         crate::rounded_corners::set_opacity(self.opacity);
         self.updater_settings.auto_check_updates = loaded.auto_check_updates;
         self.updater_settings.update_check_interval_mins = loaded.update_check_interval_mins;
-        self.updater_settings.channel = crate::updater::UpdateChannel::Stable;
         if !loaded.default_shell.is_empty() {
             self.user_profile.default_shell = loaded.default_shell.clone();
         }

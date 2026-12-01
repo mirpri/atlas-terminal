@@ -52,7 +52,7 @@ pub enum UpdateDownloadState {
         total_bytes: u64,
         percent: f32,
     },
-    Verifying {
+    Applying {
         version: String,
     },
     ReadyToRestart {
@@ -397,10 +397,8 @@ impl AtlasView {
             updater_settings: UpdaterSettings {
                 auto_check_updates: app_settings.auto_check_updates,
                 update_check_interval_mins: app_settings.update_check_interval_mins,
-                channel: updater::UpdateChannel::Stable,
                 last_check_time: app_settings.last_check_time,
-                etag: app_settings.etag.clone(),
-                last_seen_version: app_settings.last_seen_version.clone(),
+                up_to_date_cache: app_settings.update_check_cache.clone(),
                 skipped_version: app_settings.skipped_version.clone(),
             },
             is_checking_updates: false,
@@ -1694,11 +1692,7 @@ impl Render for AtlasView {
         }
 
         if let Some((ref msg, is_ok, inst)) = self.update_toast {
-            let is_busy_updater = matches!(
-                self.update_download_state,
-                UpdateDownloadState::ReadyToRestart { .. } | UpdateDownloadState::Downloading { .. }
-            );
-            if is_busy_updater || inst.elapsed() < std::time::Duration::from_millis(4200) {
+            if self.update_status_is_persistent() || inst.elapsed() < std::time::Duration::from_millis(4200) {
                 root = root.child(self.render_update_toast(msg, is_ok, &theme, cx));
             }
         }

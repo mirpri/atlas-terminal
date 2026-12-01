@@ -6,7 +6,9 @@
     UpgradeCode="B4C26E92-3B47-4E28-86F0-55E04F2F125E"
     Scope="perUser">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Atlas+ is already installed." />
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of Atlas+ is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Icon Id="AppIcon" SourceFile="assets\atlas.ico" />
@@ -41,6 +43,9 @@
       </Component>
       <Component Id="CliExecutable" Guid="*">
         <File Id="AtlasCliExe" Source="$(var.BinDir)\atlas.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="UpdateExecutable" Guid="*">
+        <File Id="AtlasUpdateExe" Source="$(var.BinDir)\atlas-update.exe" KeyPath="yes" />
       </Component>
       <Component Id="ExplorerContextMenu" Guid="*">
         <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\AtlasTerminal" ForceDeleteOnUninstall="yes">

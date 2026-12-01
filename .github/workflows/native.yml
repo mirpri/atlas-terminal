@@ -59,13 +59,13 @@ jobs:
       - name: Run unit tests (x64)
         if: matrix.arch == 'x64'
         shell: pwsh
-        run: cargo test --bin atlas-terminal --target ${{ matrix.target }}
+        run: cargo test --bins --locked --target ${{ matrix.target }}
 
       - name: Build release binaries (${{ matrix.arch }})
         shell: pwsh
         env:
           RUSTFLAGS: "-C debuginfo=0"
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build MSI Installer (${{ matrix.arch }})
         shell: pwsh
@@ -147,7 +147,7 @@ jobs:
           $tag = "v$version"
           $existing = gh release view $tag --json id 2>$null
           if ($LASTEXITCODE -ne 0 -or -not $existing) {
-            gh release create $tag --draft --target $env:GITHUB_SHA --title "Atlas+ $tag" --generate-notes
+            gh release create $tag --draft --verify-tag --title "Atlas+ $tag" --generate-notes
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed for $tag" }
           }
           foreach ($f in $files) { Upload-Asset $tag $f }

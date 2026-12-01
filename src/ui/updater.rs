@@ -191,13 +191,13 @@ impl AtlasView {
                 panel = panel.child(body).child(actions);
             }
 
-            UpdateDownloadState::Verifying { version } => {
+            UpdateDownloadState::Applying { version } => {
                 let ver_str = version.clone();
                 let status_title = div()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg)
-                    .child(format!("Verifying v{ver_str}…"));
+                    .child(format!("Preparing to install v{ver_str}…"));
 
                 let progress_bar = div()
                     .w_full()
@@ -212,7 +212,7 @@ impl AtlasView {
                 let desc = div()
                     .text_size(px(11.5))
                     .text_color(theme.chrome_fg)
-                    .child("Checking cryptographic checksum signature…");
+                    .child("Atlas+ will close during installation.");
 
                 let body = div()
                     .flex()
@@ -393,7 +393,7 @@ impl AtlasView {
                             .text_color(rgb(0xFFFFFF))
                             .child("Retry Download")
                             .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                                if view.available_update.as_ref().and_then(|u| u.installer_url.as_ref()).is_none() {
+                                if view.available_update.is_none() {
                                     view.check_updates_manual(cx);
                                 } else {
                                     view.start_download_update(cx);
@@ -429,9 +429,7 @@ impl AtlasView {
                                 .child("Available"),
                         );
 
-                    if let Some(bytes) = update.download_size() {
-                        let kind = if update.is_incremental() { "Delta" } else { "Full" };
-                        ver_row = ver_row.child(
+                    ver_row = ver_row.child(
                             div()
                                 .px(px(8.0))
                                 .py(px(2.5))
@@ -441,9 +439,8 @@ impl AtlasView {
                                 .border_color(theme.hairline)
                                 .text_size(px(12.0))
                                 .text_color(theme.chrome_fg)
-                                .child(format!("{kind} · {}", format_bytes(bytes))),
-                        );
-                    }
+                                .child(format_bytes(update.download_size())),
+                    );
 
                     let title_line = div()
                         .text_size(px(13.5))
@@ -535,11 +532,7 @@ impl AtlasView {
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xFFFFFF))
-                                        .child(if update.is_incremental() {
-                                             "Download Delta"
-                                         } else {
-                                             "Download & Update"
-                                         })
+                                        .child("Download & Update")
                                         .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                                             view.start_download_update(cx);
                                         })),

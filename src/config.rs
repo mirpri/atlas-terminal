@@ -357,8 +357,6 @@ pub struct AppSettingsFile {
         deserialize_with = "crate::updater::deserialize_interval_mins"
     )]
     pub update_check_interval_mins: u32,
-    #[serde(default = "default_update_channel")]
-    pub update_channel: String,
     #[serde(default = "default_window_width")]
     pub window_width: f32,
     #[serde(default = "default_window_height")]
@@ -376,9 +374,7 @@ pub struct AppSettingsFile {
     #[serde(default)]
     pub last_check_time: Option<u64>,
     #[serde(default)]
-    pub etag: Option<String>,
-    #[serde(default)]
-    pub last_seen_version: Option<String>,
+    pub update_check_cache: Option<crate::updater::UpToDateCache>,
     #[serde(default)]
     pub skipped_version: Option<String>,
     #[serde(default)]
@@ -454,9 +450,6 @@ fn default_startup_mode() -> String {
 fn default_auto_check() -> bool {
     true
 }
-fn default_update_channel() -> String {
-    "stable".to_string()
-}
 fn default_editor() -> String {
     crate::editor::SYSTEM.into()
 }
@@ -526,7 +519,6 @@ impl Default for AppSettingsFile {
             notify_threshold_secs: default_notify_threshold_secs(),
             auto_check_updates: default_auto_check(),
             update_check_interval_mins: crate::updater::default_interval_mins(),
-            update_channel: default_update_channel(),
             window_width: default_window_width(),
             window_height: default_window_height(),
             scroll_speed: default_scroll_speed(),
@@ -535,8 +527,7 @@ impl Default for AppSettingsFile {
             show_startup_banner: default_show_startup_banner(),
             last_settings_tab: default_last_settings_tab(),
             last_check_time: None,
-            etag: None,
-            last_seen_version: None,
+            update_check_cache: None,
             skipped_version: None,
             last_version_run: None,
         }

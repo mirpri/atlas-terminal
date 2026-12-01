@@ -1,4 +1,4 @@
-//! Startup and manual update checks, delta downloading, and restart management.
+//! Startup and manual update checks, MSI downloading, and restart management.
 
 use std::time::Duration;
 
@@ -27,14 +27,13 @@ impl AtlasView {
     pub(crate) fn show_update_toast(&mut self, message: String, is_ok: bool, cx: &mut Context<Self>) {
         self.update_toast = Some((message, is_ok, std::time::Instant::now()));
         cx.notify();
-        // If an update is ready to restart or actively downloading, keep it visible in the Dynamic Island
-        if matches!(self.update_download_state, UpdateDownloadState::ReadyToRestart { .. } | UpdateDownloadState::Downloading { .. }) {
+        if self.update_status_is_persistent() {
             return;
         }
         cx.spawn(async move |this, cx| {
             smol::Timer::after(Duration::from_millis(4200)).await;
             let _ = this.update(cx, |view, cx| {
-                if matches!(view.update_download_state, UpdateDownloadState::ReadyToRestart { .. } | UpdateDownloadState::Downloading { .. }) {
+                if view.update_status_is_persistent() {
                     return;
                 }
                 if let Some((_, _, inst)) = view.update_toast {
@@ -48,6 +47,15 @@ impl AtlasView {
         .detach();
     }
 
+    pub(super) fn update_status_is_persistent(&self) -> bool {
+        matches!(
+            self.update_download_state,
+            UpdateDownloadState::Downloading { .. }
+                | UpdateDownloadState::ReadyToRestart { .. }
+                | UpdateDownloadState::Applying { .. }
+        )
+    }
+
     pub(crate) fn render_update_toast(
         &self,
         message: &str,
@@ -56,23 +64,25 @@ impl AtlasView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text_color = theme.chrome_fg_active;
+        let dismiss_hover = theme.card_hover;
         let is_ready = matches!(self.update_download_state, UpdateDownloadState::ReadyToRestart { .. });
         let is_downloading = matches!(self.update_download_state, UpdateDownloadState::Downloading { .. });
+        let is_applying = matches!(self.update_download_state, UpdateDownloadState::Applying { .. });
 
         let (border_color, icon_path, icon_color) = if is_ready {
-            (rgba(0x22C55ECC), icons::CHECK, rgb(0x22C55E))
+            (rgba(0x22C55E66), icons::CHECK, rgb(0x22C55E))
         } else if is_downloading {
             (Rgba { a: 0.65, ..theme.accent }, icons::CLOUD_DOWNLOAD, theme.accent)
+        } else if is_applying {
+            (theme.elevated_border, icons::REFRESH, theme.accent)
+        } else if !is_ok {
+            (rgba(0xE6A70088), icons::CLOSE, rgb(0xE6A700))
         } else if self.available_update.is_some() {
             (Rgba { a: 0.45, ..theme.accent }, icons::SPARKLE, theme.accent)
-        } else if is_ok {
-            if message.starts_with("Checking") {
-                (theme.elevated_border, icons::REFRESH, theme.accent)
-            } else {
-                (theme.elevated_border, icons::CHECK, theme.accent)
-            }
+        } else if message.starts_with("Checking") {
+            (theme.elevated_border, icons::REFRESH, theme.accent)
         } else {
-            (rgba(0xE6A70088), icons::CLOSE, rgb(0xE6A700))
+            (theme.elevated_border, icons::CHECK, theme.accent)
         };
 
         let zoomed = crate::rounded_corners::is_zoomed();
@@ -83,9 +93,10 @@ impl AtlasView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .px(px(16.0))
-            .py(px(7.0))
+            .min_w(px(0.0))
+            .h(px(36.0))
+            .gap(px(8.0))
+            .px(px(10.0))
             .rounded_full()
             .bg(theme.elevated_bg)
             .border_1()
@@ -94,11 +105,13 @@ impl AtlasView {
             .cursor_default()
             .child(
                 icons::icon(icon_path)
-                    .size(px(15.0))
+                    .size(px(14.0))
                     .text_color(icon_color),
             )
             .child(
                 div()
+                    .min_w(px(0.0))
+                    .truncate()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(text_color)
@@ -109,8 +122,12 @@ impl AtlasView {
             pill = pill.child(
                 div()
                     .id(ElementId::named_usize("island-restart-action", 0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(24.0))
                     .px(px(10.0))
-                    .py(px(3.0))
                     .rounded_full()
                     .bg(rgb(0x107C41))
                     .text_color(rgb(0xFFFFFF))
@@ -118,14 +135,8 @@ impl AtlasView {
                     .font_weight(FontWeight::BOLD)
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(icons::icon(icons::REFRESH).size(px(12.0)).text_color(rgb(0xFFFFFF)))
-                            .child("Restart & Apply"),
-                    )
+                    .child(icons::icon(icons::REFRESH).size(px(12.0)).text_color(rgb(0xFFFFFF)))
+                    .child("Restart & Apply")
                     .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                         view.apply_update_and_restart(cx);
                     })),
@@ -135,8 +146,12 @@ impl AtlasView {
                 pill = pill.child(
                     div()
                         .id(ElementId::named_usize("island-download-progress", 0))
-                        .px(px(9.0))
-                        .py(px(2.5))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(44.0))
+                        .h(px(24.0))
                         .rounded_full()
                         .bg(Rgba { a: 0.20, ..theme.accent })
                         .text_color(theme.accent)
@@ -145,12 +160,15 @@ impl AtlasView {
                         .child(format!("{:.0}%", percent * 100.0)),
                 );
             }
-        } else if self.available_update.is_some() {
+        } else if !is_applying && self.available_update.is_some() {
             pill = pill.child(
                 div()
                     .id(ElementId::named_usize("island-download-action", 0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(24.0))
                     .px(px(10.0))
-                    .py(px(3.0))
                     .rounded_full()
                     .bg(theme.accent)
                     .text_color(theme.elevated_bg)
@@ -168,23 +186,27 @@ impl AtlasView {
         pill = pill.child(
             div()
                 .id(ElementId::named_usize("island-dismiss-btn", 0))
-                .pl(px(4.0))
-                .text_color(theme.faint_fg)
-                .hover(|s| s.text_color(theme.fg))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.0))
+                .rounded_full()
+                .hover(move |s| s.bg(dismiss_hover))
                 .cursor_pointer()
                 .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                     view.update_toast = None;
                     cx.notify();
                 }))
-                .child(icons::icon(icons::CLOSE).size(px(11.0))),
+                .child(icons::icon(icons::CLOSE).size(px(12.0)).text_color(theme.chrome_fg)),
         );
 
         div()
             .id(ElementId::named_usize("update-toast-container", 0))
             .absolute()
             .top(toast_top)
-            .left_0()
-            .right_0()
+            .left(px(12.0))
+            .right(px(12.0))
             .flex()
             .flex_row()
             .justify_center()
@@ -195,7 +217,7 @@ impl AtlasView {
 
     /// Manual update check triggered by button in top bar or Settings.
     pub(crate) fn check_updates_manual(&mut self, cx: &mut Context<Self>) {
-        if self.is_checking_updates {
+        if self.is_checking_updates || matches!(self.update_download_state, UpdateDownloadState::Applying { .. }) {
             return;
         }
 
@@ -224,17 +246,16 @@ impl AtlasView {
         cx.notify();
 
         let current_version = env!("CARGO_PKG_VERSION").to_string();
-        let current_commit = option_env!("ATLAS_BUILD_COMMIT").unwrap_or("").to_string();
         let etag = if is_manual {
             None
         } else {
-            self.updater_settings.etag.clone()
+            self.updater_settings.up_to_date_cache.as_ref()
+                .and_then(|cache| cache.etag_for(&current_version)).map(str::to_owned)
         };
-        let channel = self.updater_settings.channel;
 
         cx.spawn(async move |this, cx| {
             let result = smol::unblock(move || {
-                updater::check_for_updates(&current_version, &current_commit, etag.as_deref(), channel)
+                updater::check_for_updates(&current_version, etag.as_deref())
             })
             .await;
 
@@ -253,6 +274,9 @@ impl AtlasView {
         cx: &mut Context<Self>,
     ) {
         self.is_checking_updates = false;
+        if matches!(self.update_download_state, UpdateDownloadState::Applying { .. }) {
+            return;
+        }
         let now_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -261,9 +285,7 @@ impl AtlasView {
         match result {
             updater::UpdateCheckResult::UpdateAvailable(info) => {
                 self.updater_settings.last_check_time = Some(now_epoch);
-                if let Some(ref e) = info.etag {
-                    self.updater_settings.etag = Some(e.clone());
-                }
+                self.updater_settings.up_to_date_cache = None;
 
                 let is_skipped = self
                     .updater_settings
@@ -278,35 +300,23 @@ impl AtlasView {
                         self.show_update_toast(msg, true, cx);
                     }
                 } else {
+                    if self.available_update.as_ref().is_some_and(|current| !current.same_installer(&info)) {
+                        self.cancel_download_update(cx);
+                    }
                     self.available_update = Some(info.clone());
-                    self.updater_settings.last_seen_version = Some(info.version.clone());
                     let msg = format!("Atlas Terminal v{} is available!", info.version);
                     self.manual_status_message = Some(msg.clone());
                     self.show_update_toast(msg, true, cx);
                 }
                 self.sync_and_save_settings();
             }
-            updater::UpdateCheckResult::NotModified { etag, .. } => {
+            updater::UpdateCheckResult::UpToDate { cache } => {
                 self.updater_settings.last_check_time = Some(now_epoch);
-                if let Some(e) = etag {
-                    self.updater_settings.etag = Some(e);
-                }
-                if is_manual {
-                    let msg = format!("Atlas Terminal is up to date (v{})", env!("CARGO_PKG_VERSION"));
-                    self.manual_status_message = Some(msg.clone());
-                    self.show_update_toast(msg, true, cx);
-                }
-                self.sync_and_save_settings();
-            }
-            updater::UpdateCheckResult::UpToDate { etag, .. } => {
-                self.updater_settings.last_check_time = Some(now_epoch);
-                if let Some(e) = etag {
-                    self.updater_settings.etag = Some(e);
-                }
+                self.updater_settings.up_to_date_cache = cache;
+                self.cancel_download_update(cx);
                 self.available_update = None;
                 self.update_panel_open = false;
                 self.update_panel_closing = false;
-                self.update_download_state = UpdateDownloadState::Idle;
                 if is_manual {
                     let msg = format!("Atlas Terminal is up to date (v{})", env!("CARGO_PKG_VERSION"));
                     self.manual_status_message = Some(msg.clone());
@@ -384,7 +394,7 @@ impl AtlasView {
             return;
         };
 
-        if matches!(self.update_download_state, UpdateDownloadState::Downloading { .. }) {
+        if matches!(self.update_download_state, UpdateDownloadState::Downloading { .. } | UpdateDownloadState::Applying { .. }) {
             return;
         }
 
@@ -393,7 +403,7 @@ impl AtlasView {
         self.update_download_state = UpdateDownloadState::Downloading {
             version: info.version.clone(),
             received_bytes: 0,
-            total_bytes: info.download_size().unwrap_or(0),
+            total_bytes: info.download_size(),
             percent: 0.0,
         };
         self.show_update_toast(format!("Downloading Atlas v{}…", info.version), true, cx);
@@ -404,9 +414,9 @@ impl AtlasView {
             smol::channel::bounded::<Result<updater::PreparedUpdate, String>>(1);
         let result_token = cancel_token.clone();
         let progress_token = cancel_token.clone();
+        let version = info.version.clone();
 
         std::thread::spawn(move || {
-            // Delta-first with automatic full-installer fallback.
             let res = updater::prepare_update(&info, cancel_token, move |prog| {
                 let _ = progress_tx.send_blocking(prog);
             });
@@ -447,18 +457,14 @@ impl AtlasView {
                         return;
                     }
                     view.update_cancel_token = None;
-                    let ver = view
-                        .available_update
-                        .as_ref()
-                        .map(|u| u.version.clone())
-                        .unwrap_or_default();
+                    let ver = version;
                     match res {
                         Ok(prepared) => {
                             view.update_download_state = UpdateDownloadState::ReadyToRestart {
                                 version: ver.clone(),
                                 prepared,
                             };
-                            let msg = format!("Atlas Terminal v{} is ready!", ver);
+                            let msg = format!("v{ver} is ready to install");
                             view.show_update_toast(msg, true, cx);
                         }
                         Err(err) => {
@@ -491,17 +497,24 @@ impl AtlasView {
             return;
         };
 
-        self.updater_settings.etag = None;
-        self.available_update = None;
-        self.update_panel_open = false;
+        self.updater_settings.up_to_date_cache = None;
         self.sync_and_save_settings();
+        self.update_download_state = UpdateDownloadState::Applying { version: ver.clone() };
+        self.show_update_toast(format!("Preparing to install v{ver}…"), true, cx);
 
-        if let Err(e) = updater::apply_update_and_restart(&prepared) {
-            self.update_download_state = UpdateDownloadState::Failed {
-                version: ver,
-                error: e,
-            };
-            cx.notify();
-        }
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || updater::launch_update_helper(&prepared)).await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(()) => {
+                    view.save_session();
+                    cx.quit();
+                }
+                Err(error) => {
+                    let message = format!("Update failed: {error}");
+                    view.update_download_state = UpdateDownloadState::Failed { version: ver, error };
+                    view.show_update_toast(message, false, cx);
+                }
+            });
+        }).detach();
     }
 }

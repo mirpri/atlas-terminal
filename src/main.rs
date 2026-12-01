@@ -185,18 +185,10 @@ pub(crate) use platform::rounded_corners;
 fn main() {
     session::init_process_job_object();
 
-    // Hidden CI/test helper: apply a zstd delta and exit without starting GPUI.
-    if let Some(code) = updater::run_patch_cli() {
-        std::process::exit(code);
-    }
-
     // Atlas Satellites: subterminal tools dispatcher (atlas -v, atlas port, atlas img, etc.)
     if tools::maybe_handle_cli() {
         std::process::exit(0);
     }
-
-    // Drop leftover staged/rollback update executables from a previous update.
-    updater::cleanup_update_backup();
 
     #[cfg(windows)]
     unsafe {
