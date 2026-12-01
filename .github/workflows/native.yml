@@ -97,6 +97,7 @@ jobs:
 
           wix build "installer\atlas-terminal.wxs" `
             -arch ${{ matrix.wix_arch }} `
+            -pdbtype none `
             -d "Version=$version" `
             -d "BinDir=$binDir" `
             -o $msiPath
@@ -108,7 +109,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: atlas-terminal-dist-${{ matrix.arch }}
-          path: dist/*
+          path: dist/*.msi
 
   publish:
     needs: build
@@ -147,7 +148,7 @@ jobs:
             throw "Failed to upload $filePath to $tag"
           }
 
-          $files = Get-ChildItem "dist\*" -File | ForEach-Object { $_.FullName }
+          $files = Get-ChildItem "dist\*.msi" -File | ForEach-Object { $_.FullName }
           if (-not $files) { throw "No MSI artifacts found in dist/" }
 
           if ($isStable) {
@@ -168,6 +169,10 @@ jobs:
               gh release create $previewTag --prerelease --target $env:GITHUB_SHA --title "Atlas+ (Rolling Preview)" --notes "Automated build from commit $shortSha on branch $env:GITHUB_REF_NAME."
               if ($LASTEXITCODE -ne 0) { throw "gh release create failed for $previewTag" }
             } else {
+              $oldAssets = gh release view $previewTag --json assets --jq '.assets[].name' 2>$null
+              foreach ($asset in $oldAssets) {
+                if ($asset) { gh release delete-asset $previewTag $asset -y }
+              }
               gh release edit $previewTag --target $env:GITHUB_SHA --title "Atlas+ (Rolling Preview)" --notes "Automated build from commit $shortSha on branch $env:GITHUB_REF_NAME." --prerelease
             }
             foreach ($f in $files) { Upload-Asset $previewTag $f }
