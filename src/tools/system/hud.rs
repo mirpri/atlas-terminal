@@ -1,5 +1,5 @@
 //! `atlas hud`: Dynamic Island controller CLI.
-//! Transmits HUD notifications, progress bars, and border pulses via Atlas OSC sequences.
+//! Transmits HUD notifications, progress updates, and status pulses via Atlas OSC sequences.
 
 use std::io::Write;
 
@@ -92,7 +92,7 @@ pub fn run(args: &[String]) {
                 "action": "pulse",
             });
             emit_osc_hud(&payload.to_string());
-            println!("\x1b[1;32m✓\x1b[0m Dynamic Island glowing border pulse triggered.");
+            println!("\x1b[1;32m✓\x1b[0m Status pulse sent.");
         }
         unknown => {
             eprintln!("\x1b[1;31mUnknown hud action:\x1b[0m '{}'", unknown);

@@ -51,20 +51,23 @@ pub const ACTION_SCROLL_PAGE_DOWN: &str = "scroll_page_down";
 pub const ACTION_SCROLL_TO_TOP: &str = "scroll_to_top";
 pub const ACTION_SCROLL_TO_BOTTOM: &str = "scroll_to_bottom";
 pub const ACTION_OPEN_URL_PICKER: &str = "open_url_picker";
-pub const ACTION_TOGGLE_THEME: &str = "toggle_theme";
 pub const ACTION_NEXT_THEME: &str = "next_theme";
 pub const ACTION_PREV_THEME: &str = "prev_theme";
 pub const ACTION_TOGGLE_DARK_LIGHT: &str = "toggle_dark_light";
 pub const ACTION_TOGGLE_MAXIMIZE: &str = "toggle_maximize";
 pub const ACTION_FIND: &str = "find";
 pub const ACTION_TOGGLE_SIDEBAR: &str = "toggle_sidebar";
+pub const ACTION_SHOW_TOP_BAR: &str = "show_top_bar";
 pub const ACTION_PROFILE_MENU: &str = "profile_menu";
-pub const ACTION_NEW_TAB_WSL: &str = "new_tab_wsl";
-pub const ACTION_NEW_TAB_POWERSHELL: &str = "new_tab_powershell";
-pub const ACTION_NEW_TAB_CMD: &str = "new_tab_cmd";
-pub const ACTION_NEW_TAB_GITBASH: &str = "new_tab_gitbash";
-pub const ACTION_NEW_TAB_OPENCODE: &str = "new_tab_opencode";
-pub const ACTION_NEW_TAB_ANTIGRAVITY: &str = "new_tab_antigravity";
+
+const SHORTCUT_SCHEMA: u32 = 3;
+
+pub(crate) fn shortcut_scopes_overlap(first: &str, second: &str) -> bool {
+    !matches!(
+        (first, second),
+        (ACTION_TOGGLE_SIDEBAR, ACTION_SHOW_TOP_BAR) | (ACTION_SHOW_TOP_BAR, ACTION_TOGGLE_SIDEBAR)
+    )
+}
 
 pub fn action_display_name(action: &str) -> &'static str {
     match action {
@@ -98,16 +101,10 @@ pub fn action_display_name(action: &str) -> &'static str {
         ACTION_NEXT_THEME => "Next Theme Preset",
         ACTION_PREV_THEME => "Previous Theme Preset",
         ACTION_TOGGLE_DARK_LIGHT => "Toggle Dark / Light Mode",
-        ACTION_TOGGLE_THEME => "Toggle Dark / Light Mode",
         ACTION_TOGGLE_MAXIMIZE => "Toggle Pane Zoom / Maximize",
-        ACTION_TOGGLE_SIDEBAR => "Toggle Sidebar / Tab Bar",
+        ACTION_TOGGLE_SIDEBAR => "Toggle Sidebar",
+        ACTION_SHOW_TOP_BAR => "Show Top Bar (Borderless)",
         ACTION_PROFILE_MENU => "Open Shell / Profile Menu",
-        ACTION_NEW_TAB_WSL => "New WSL (Linux) Tab",
-        ACTION_NEW_TAB_POWERSHELL => "New PowerShell Tab",
-        ACTION_NEW_TAB_CMD => "New Command Prompt Tab",
-        ACTION_NEW_TAB_GITBASH => "New Git Bash Tab",
-        ACTION_NEW_TAB_OPENCODE => "New OpenCode Tab",
-        ACTION_NEW_TAB_ANTIGRAVITY => "New Antigravity Tab",
         _ => "Custom Action",
     }
 }
@@ -143,18 +140,38 @@ pub fn default_shortcuts() -> HashMap<String, String> {
     m.insert(ACTION_NEXT_THEME.to_string(), "alt+t".to_string());
     m.insert(ACTION_PREV_THEME.to_string(), "alt+shift+t".to_string());
     m.insert(ACTION_TOGGLE_DARK_LIGHT.to_string(), "ctrl+shift+l".to_string());
-    m.insert(ACTION_TOGGLE_THEME.to_string(), "ctrl+shift+l".to_string());
     m.insert(ACTION_TOGGLE_MAXIMIZE.to_string(), "alt+z".to_string());
     m.insert(ACTION_FIND.to_string(), "ctrl+f".to_string());
     m.insert(ACTION_TOGGLE_SIDEBAR.to_string(), "ctrl+b".to_string());
+    m.insert(ACTION_SHOW_TOP_BAR.to_string(), "ctrl+b".to_string());
     m.insert(ACTION_PROFILE_MENU.to_string(), "ctrl+shift+p".to_string());
-    m.insert(ACTION_NEW_TAB_POWERSHELL.to_string(), "ctrl+shift+1".to_string());
-    m.insert(ACTION_NEW_TAB_WSL.to_string(), "ctrl+shift+2".to_string());
-    m.insert(ACTION_NEW_TAB_CMD.to_string(), "ctrl+shift+3".to_string());
-    m.insert(ACTION_NEW_TAB_GITBASH.to_string(), "ctrl+shift+4".to_string());
-    m.insert(ACTION_NEW_TAB_OPENCODE.to_string(), "ctrl+shift+5".to_string());
-    m.insert(ACTION_NEW_TAB_ANTIGRAVITY.to_string(), "ctrl+shift+6".to_string());
     m
+}
+
+fn normalize_shortcuts(shortcuts: &mut HashMap<String, String>, schema: u32) {
+    let defaults = default_shortcuts();
+    if schema == 2
+        && let Some(chord) = shortcuts.get_mut(ACTION_SHOW_TOP_BAR)
+        && chord == "ctrl+shift+b"
+    {
+        chord.clone_from(&defaults[ACTION_SHOW_TOP_BAR]);
+    }
+    if let Some(legacy_chord) = shortcuts.remove("toggle_theme") {
+        shortcuts.entry(ACTION_TOGGLE_DARK_LIGHT.to_string()).or_insert(legacy_chord);
+    }
+    for retired in [
+        "new_tab_powershell",
+        "new_tab_wsl",
+        "new_tab_cmd",
+        "new_tab_gitbash",
+        "new_tab_opencode",
+        "new_tab_antigravity",
+    ] {
+        shortcuts.remove(retired);
+    }
+    for (action, chord) in defaults {
+        shortcuts.entry(action).or_insert(chord);
+    }
 }
 
 pub fn format_keystroke_chord(ks: &Keystroke) -> Option<String> {
@@ -502,7 +519,7 @@ impl Default for AppSettingsFile {
             letter_animations: default_true(),
             tab_bar_position: default_tab_bar_position(),
             tiling_gap: default_tiling_gap(),
-            shortcut_schema: 2,
+            shortcut_schema: SHORTCUT_SCHEMA,
             shortcuts: default_shortcuts(),
             default_shell: default_shell(),
             scan_profiles_on_startup: true,
@@ -553,13 +570,11 @@ pub fn load_app_settings() -> AppSettingsFile {
             }
             if s.shortcut_schema < 2 {
                 s.shortcuts = default_shortcuts();
-                s.shortcut_schema = 2;
+                s.shortcut_schema = SHORTCUT_SCHEMA;
                 save_app_settings(&s);
             } else {
-                let defaults = default_shortcuts();
-                for (action, chord) in defaults {
-                    s.shortcuts.entry(action).or_insert(chord);
-                }
+                normalize_shortcuts(&mut s.shortcuts, s.shortcut_schema);
+                s.shortcut_schema = s.shortcut_schema.max(SHORTCUT_SCHEMA);
             }
             return s;
         }
@@ -613,6 +628,56 @@ mod tests {
         assert!(!action_display_name(ACTION_NEXT_THEME).is_empty());
         assert!(!action_display_name(ACTION_PREV_THEME).is_empty());
         assert!(!action_display_name(ACTION_TOGGLE_DARK_LIGHT).is_empty());
+    }
+
+    #[test]
+    fn retired_shortcuts_are_removed_and_the_current_theme_binding_is_kept() {
+        let mut shortcuts = HashMap::from([
+            (ACTION_TOGGLE_DARK_LIGHT.to_string(), "alt+shift+l".to_string()),
+            ("toggle_theme".to_string(), "ctrl+shift+l".to_string()),
+            ("new_tab_opencode".to_string(), "ctrl+k".to_string()),
+        ]);
+
+        normalize_shortcuts(&mut shortcuts, 2);
+
+        assert_eq!(shortcuts[ACTION_TOGGLE_DARK_LIGHT], "alt+shift+l");
+        assert_eq!(shortcuts[ACTION_PALETTE], "ctrl+k");
+        assert!(!shortcuts.contains_key("toggle_theme"));
+        assert!(!shortcuts.contains_key("new_tab_opencode"));
+    }
+
+    #[test]
+    fn legacy_theme_shortcut_is_used_when_the_current_binding_is_missing() {
+        let mut shortcuts = HashMap::from([("toggle_theme".to_string(), "alt+shift+l".to_string())]);
+
+        normalize_shortcuts(&mut shortcuts, 2);
+
+        assert_eq!(shortcuts[ACTION_TOGGLE_DARK_LIGHT], "alt+shift+l");
+        assert!(!shortcuts.contains_key("toggle_theme"));
+    }
+
+    #[test]
+    fn sidebar_and_borderless_share_the_default_chord_in_separate_layouts() {
+        let shortcuts = default_shortcuts();
+        assert_eq!(shortcuts[ACTION_SHOW_TOP_BAR], "ctrl+b");
+        assert_eq!(shortcuts[ACTION_TOGGLE_SIDEBAR], "ctrl+b");
+        assert!(!shortcut_scopes_overlap(ACTION_SHOW_TOP_BAR, ACTION_TOGGLE_SIDEBAR));
+        assert!(!shortcut_scopes_overlap(ACTION_TOGGLE_SIDEBAR, ACTION_SHOW_TOP_BAR));
+        assert!(shortcut_scopes_overlap(ACTION_SHOW_TOP_BAR, ACTION_NEW_TAB));
+    }
+
+    #[test]
+    fn previous_top_bar_default_upgrades_without_overwriting_custom_chords() {
+        for (schema, before, expected) in [
+            (2, "ctrl+shift+b", "ctrl+b"),
+            (2, "alt+b", "alt+b"),
+            (2, "", ""),
+            (SHORTCUT_SCHEMA, "ctrl+shift+b", "ctrl+shift+b"),
+        ] {
+            let mut shortcuts = HashMap::from([(ACTION_SHOW_TOP_BAR.to_string(), before.to_string())]);
+            normalize_shortcuts(&mut shortcuts, schema);
+            assert_eq!(shortcuts[ACTION_SHOW_TOP_BAR], expected);
+        }
     }
 
     #[test]

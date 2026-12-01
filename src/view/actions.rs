@@ -19,9 +19,10 @@ use gpui::{
 use crate::session::{Profile, Session, SessionMsg};
 use crate::theme::Theme;
 use crate::ui::animation::OVERLAY_OUT_MS;
-use crate::workspace::{home_dir, profile_title, CursorMotionState, Pane, SplitAxis, Tab};
+use crate::workspace::{home_dir, profile_title, CursorMotionState, Pane, SplitAxis, Tab, TabMotion};
 
 use super::AtlasView;
+use super::tabs::TabKey;
 
 impl AtlasView {
     /// Grid size to spawn a new PTY at: the active pane's current grid when
@@ -40,7 +41,13 @@ impl AtlasView {
                 let cell_w = 7.8f32;
                 let effective_font = self.tab_font_size(self.active);
                 let cell_h = (effective_font * self.line_height).round().max(1.0);
-                let top_chrome = if self.app_settings.tab_bar_position == "top" { 40.0 } else { 28.0 };
+                let top_chrome = if self.top_bar_visible() {
+                    super::tab_bar::TOP_BAR_HEIGHT
+                } else if self.app_settings.tab_bar_position == "sidebar" {
+                    28.0
+                } else {
+                    0.0
+                };
                 let cols = (self.app_settings.window_width / cell_w).floor().max(80.0) as usize;
                 let rows = ((self.app_settings.window_height - top_chrome) / cell_h).floor().max(24.0) as usize;
                 (cols, rows)
@@ -83,10 +90,6 @@ impl AtlasView {
         let epoch = self.next_epoch;
         self.next_id += 1;
         self.next_epoch += 1;
-
-        // A fresh terminal should be visible, not hidden behind settings.
-        let settings_were_open = self.settings_open;
-        self.settings_open = false;
 
         let spawn_cwd = cwd_override.or_else(|| {
             let start_current = self.app_settings.start_directory.eq_ignore_ascii_case("current");
@@ -140,13 +143,10 @@ impl AtlasView {
                     axis: SplitAxis::Columns,
                     tile_tree: crate::tiling::TileTree::new(0),
                     maximized: false,
-                    closing: false,
-                    close_progress: 0.0,
-                    close_hover_progress: 0.0,
+                    motion: TabMotion::default(),
                     font_size: None,
                 });
-                self.active = self.tabs.len() - 1;
-                self.trigger_island_hud(cx);
+                self.activate_tab(TabKey::Terminal(id), cx);
                 self.save_session();
                 Self::watch(epoch, session, rx, cx);
                 crate::log_line(&format!("tab {id}: shell spawned"));
@@ -155,7 +155,6 @@ impl AtlasView {
                 eprintln!("atlas-native: failed to spawn shell: {err:#}");
                 crate::log_line(&format!("tab {id}: spawn failed: {err:#}"));
                 if matches!(profile, Profile::Neovim(_)) {
-                    self.settings_open = settings_were_open;
                     self.show_update_toast(format!("Could not open Neovim. {err}"), false, cx);
                 }
             }
@@ -191,79 +190,26 @@ impl AtlasView {
     }
 
     pub(crate) fn close_tab_now(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
+        let Some(tab) = self.tabs.get(index) else { return };
+        if tab.motion.closing {
             return;
         }
-        let open_count = self.tabs.iter().filter(|t| !t.closing).count();
-        if open_count <= 1 {
-            let removed = self.tabs.remove(index);
+        let key = TabKey::Terminal(tab.id);
+        self.hover_tab = None;
+        let Some(next) = self.neighbor_after_close(key) else {
+            let removed = self.remove_terminal_tab(index);
             for pane in removed.panes {
                 pane.session.borrow_mut().kill();
             }
             crate::session::trim_working_set();
-            self.hover_tab = None;
-            if self.tabs.is_empty() {
-                // Closing the last tab closes the window.
-                self.save_session();
-                cx.quit();
-                return;
-            }
-            if index < self.active {
-                self.active = self.active.saturating_sub(1);
-            }
-            if self.active >= self.tabs.len() {
-                self.active = self.tabs.len() - 1;
-            }
             self.save_session();
-            cx.notify();
+            cx.quit();
             return;
+        };
+        self.tabs[index].motion.closing = true;
+        if self.selected_tab() == Some(key) {
+            self.activate_tab(next, cx);
         }
-
-        // Animate smooth width and opacity collapse
-        if let Some(tab) = self.tabs.get_mut(index) {
-            tab.closing = true;
-            self.hover_tab = None;
-        }
-        if index == self.active {
-            // Prefer the adjacent tab to the right; if closing the rightmost tab, choose the adjacent tab to the left.
-            let next_to_right = self
-                .tabs
-                .iter()
-                .enumerate()
-                .skip(index + 1)
-                .find(|(_, t)| !t.closing)
-                .map(|(i, _)| i);
-            let prev_to_left = self
-                .tabs
-                .iter()
-                .enumerate()
-                .take(index)
-                .rfind(|(_, t)| !t.closing)
-                .map(|(i, _)| i);
-
-            if let Some(next_active) = next_to_right.or(prev_to_left) {
-                self.active = next_active;
-            }
-        }
-        self.save_session();
-        cx.notify();
-    }
-
-    /// Reorder tab from slot `from` to slot `to` smoothly via drag.
-    pub(crate) fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
-            return;
-        }
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        if self.active == from {
-            self.active = to;
-        } else if from < self.active && to >= self.active {
-            self.active = self.active.saturating_sub(1);
-        } else if from > self.active && to <= self.active {
-            self.active = (self.active + 1).min(self.tabs.len() - 1);
-        }
-        self.tab_drag_origin = Some(to);
         self.save_session();
         cx.notify();
     }
@@ -394,7 +340,6 @@ impl AtlasView {
                 self.save_session();
                 Self::watch(epoch, session, rx, cx);
                 crate::log_line(&format!("pane split: shell spawned (epoch {epoch})"));
-                self.trigger_island_hud(cx);
             }
             Err(err) => {
                 eprintln!("atlas-native: failed to split pane: {err:#}");
@@ -419,6 +364,10 @@ impl AtlasView {
 
     /// Close the active pane; the tab itself goes when its last pane does.
     pub(crate) fn close_pane(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_workspace_tab(TabKey::Settings, cx);
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -435,19 +384,16 @@ impl AtlasView {
     /// A shell process exited on its own (e.g. `exit`): close its pane, then
     /// its tab, then the window once nothing is left.
     pub(crate) fn close_exited_pane(&mut self, tab_ix: usize, pane_ix: usize, cx: &mut Context<Self>) {
-        let open_tabs = self.tabs.iter().filter(|t| !t.closing).count();
         let Some(tab) = self.tabs.get(tab_ix) else {
             return;
         };
         // Both the PTY reader and the process waiter report the exit.
-        if tab.closing || tab.panes.get(pane_ix).map(|p| p.closing).unwrap_or(true) {
+        if tab.motion.closing || tab.panes.get(pane_ix).map(|p| p.closing).unwrap_or(true) {
             return;
         }
         let open_panes = tab.panes.iter().filter(|p| !p.closing).count();
         if open_panes > 1 {
             self.close_pane_at(tab_ix, pane_ix, cx);
-        } else if open_tabs > 1 {
-            self.close_tab_now(tab_ix, cx);
         } else {
             self.close_tab_now(tab_ix, cx);
         }
@@ -487,7 +433,6 @@ impl AtlasView {
                 tab.active_pane = next_active;
             }
         }
-        self.trigger_island_hud(cx);
         self.save_session();
         cx.notify();
     }
@@ -501,7 +446,6 @@ impl AtlasView {
                     SplitAxis::Columns => SplitAxis::Rows,
                     SplitAxis::Rows => SplitAxis::Columns,
                 };
-                self.trigger_island_hud(cx);
                 cx.notify();
             }
         }
@@ -555,9 +499,7 @@ impl AtlasView {
                                     let status = val["status"].as_str().unwrap_or("info");
                                     let action = val["action"].as_str().unwrap_or("notify");
                                     let is_ok = status != "error";
-                                    if action == "pulse" {
-                                        view.trigger_island_hud(cx);
-                                    } else if action == "progress" {
+                                    if action == "progress" {
                                         let percent = val["percent"].as_i64().unwrap_or(100);
                                         let label = val["label"].as_str().unwrap_or("");
                                         let display = if label.is_empty() {
@@ -566,7 +508,6 @@ impl AtlasView {
                                             format!("{label}: {percent}%")
                                         };
                                         view.show_update_toast(display, is_ok, cx);
-                                        view.trigger_island_hud(cx);
                                     } else {
                                         let display = if msg.is_empty() {
                                             title.to_string()
@@ -574,7 +515,6 @@ impl AtlasView {
                                             format!("{title}: {msg}")
                                         };
                                         view.show_update_toast(display, is_ok, cx);
-                                        view.trigger_island_hud(cx);
                                     }
                                 }
                             }
@@ -728,9 +668,6 @@ impl AtlasView {
                 self.refresh_launch_menu();
             }
             self.profile_menu = !self.profile_menu;
-            if self.profile_menu {
-                self.settings_open = false;
-            }
         }
         cx.notify();
     }
@@ -805,32 +742,6 @@ impl AtlasView {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.cycle_sidebar_mode(cx);
-    }
-
-    pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = !self.settings_open;
-        if self.settings_open {
-            self.about_open = false;
-            self.settings_tab_open = true;
-            self.settings_scrollbar_opacity = 1.0;
-            self.settings_last_scroll_time = std::time::Instant::now();
-            self.settings_nav_scroll = match self.settings_tab {
-                crate::config::SettingsTab::General | crate::config::SettingsTab::Profiles
-                | crate::config::SettingsTab::Appearance => 0.0,
-                crate::config::SettingsTab::Typography => 70.0,
-                crate::config::SettingsTab::Scrolling => 150.0,
-                crate::config::SettingsTab::Window => 230.0,
-                crate::config::SettingsTab::Tools => 300.0,
-                crate::config::SettingsTab::PixelArt => 370.0,
-                crate::config::SettingsTab::Shortcuts => 440.0,
-                crate::config::SettingsTab::Updates => 520.0,
-                crate::config::SettingsTab::About => 590.0,
-            };
-            window.focus(&self.settings_focus);
-        } else {
-            window.focus(&self.focus);
-        }
-        cx.notify();
     }
 
     /// Fade the profile (new-tab) menu out, then unmount it.
@@ -987,7 +898,7 @@ impl AtlasView {
         let tabs: Vec<crate::workspace::SavedTab> = self
             .tabs
             .iter()
-            .filter(|t| !t.closing)
+            .filter(|t| !t.motion.closing)
             .map(|t| {
                 let panes = t
                     .panes
@@ -1026,8 +937,9 @@ impl AtlasView {
             return;
         }
 
+        let active_tab = self.tabs.iter().take(self.active).filter(|tab| !tab.motion.closing).count();
         let saved = crate::workspace::SavedSession {
-            active_tab: self.active,
+            active_tab: active_tab.min(tabs.len() - 1),
             tabs,
         };
 
@@ -1125,9 +1037,7 @@ impl AtlasView {
                     axis,
                     tile_tree,
                     maximized: false,
-                    closing: false,
-                    close_progress: 0.0,
-                    close_hover_progress: 0.0,
+                    motion: TabMotion::default(),
                     font_size: None,
                 });
             }

@@ -6,7 +6,6 @@ use gpui::{
 use crate::icons;
 use crate::motion::Motion;
 use crate::theme::Theme;
-use crate::workspace::{format_tab_title, session_icon_for_pane};
 use super::AtlasView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,14 +121,12 @@ impl AtlasView {
                 .py(px(4.0))
                 .overflow_hidden();
 
-            for ix in 0..self.tabs.len() {
-                let active = ix == self.active && !self.settings_open && !self.about_open;
-                let tab = &self.tabs[ix];
-                let pane = tab.panes.get(tab.active_pane);
-                let icon = match pane {
-                    Some(pane) => session_icon_for_pane(pane),
-                    None => icons::TERMINAL,
-                };
+            let selected_tab = self.selected_tab();
+            for tab in self.tab_entries() {
+                let key = tab.key();
+                let active = selected_tab == Some(key);
+                let icon = tab.icon();
+                let motion = tab.motion();
 
                 let (card_bg, icon_color) = if active {
                     (sheet_bg, tb.accent)
@@ -138,10 +135,10 @@ impl AtlasView {
                 };
                 let tile_hover = if active { sheet_bg } else { tb.card_hover };
 
-                let is_hovered = self.hover_tab == Some(ix);
+                let is_hovered = self.hover_tab == Some(key);
 
                 let mut tile = div()
-                    .id(ElementId::named_usize("sidebar-compact-tab", ix))
+                    .id(ElementId::named_usize("sidebar-compact-tab", key.element_index()))
                     .relative()
                     .w(relative(1.0))
                     .h(px(36.0))
@@ -153,16 +150,10 @@ impl AtlasView {
                     .bg(card_bg)
                     .cursor_pointer()
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
-                        if !*hovered && view.hover_tab == Some(ix) {
-                            view.hover_tab = None;
-                            cx.notify();
-                        } else if *hovered && view.hover_tab != Some(ix) {
-                            view.hover_tab = Some(ix);
-                            cx.notify();
-                        }
+                        view.set_tab_hover(key, *hovered, cx);
                     }));
 
-                if !tab.closing {
+                if !motion.closing {
                     if !active {
                         tile = tile.hover(move |s| s.bg(tile_hover).text_color(tb.chrome_fg_active));
                     }
@@ -171,16 +162,12 @@ impl AtlasView {
                         .on_mouse_down(
                             MouseButton::Middle,
                             cx.listener(move |view, _: &MouseDownEvent, window, cx| {
-                                view.close_tab(ix, cx);
-                                window.focus(&view.focus);
+                                view.close_workspace_tab(key, cx);
+                                view.focus_main(window);
                             }),
                         )
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                            view.active = ix;
-                            view.settings_open = false;
-                            view.about_open = false;
-                            window.focus(&view.focus);
-                            cx.notify();
+                            view.select_tab(key, window, cx);
                         }));
                 }
 
@@ -191,10 +178,10 @@ impl AtlasView {
                 );
 
                 // Quick close button badge on hover
-                if is_hovered && !tab.closing {
+                if is_hovered && !motion.closing {
                     tile = tile.child(
                         div()
-                            .id(ElementId::named_usize("sidebar-compact-close-btn", ix))
+                            .id(ElementId::named_usize("sidebar-compact-close-btn", key.element_index()))
                             .absolute()
                             .top(px(2.0))
                             .right(px(4.0))
@@ -217,8 +204,9 @@ impl AtlasView {
                                     .text_color(tb.chrome_fg_active),
                             )
                             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                                view.close_tab(ix, cx);
-                                window.focus(&view.focus);
+                                cx.stop_propagation();
+                                view.close_workspace_tab(key, cx);
+                                view.focus_main(window);
                             })),
                     );
                 }
@@ -259,9 +247,7 @@ impl AtlasView {
                                 .text_color(if is_wn_active { tb.accent } else { chrome_ink }),
                         )
                         .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                            view.about_open = true;
-                            view.settings_open = false;
-                            cx.notify();
+                            view.open_about(cx);
                         })),
                 );
             }
@@ -285,7 +271,7 @@ impl AtlasView {
                             .text_color(if is_settings_active { tb.accent } else { chrome_ink }),
                     )
                     .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                        view.toggle_settings(window, cx);
+                        view.open_settings_tab(window, cx);
                     })),
             );
 
@@ -423,18 +409,13 @@ impl AtlasView {
             .overflow_hidden();
         let mut prev_active = true;
 
-        for ix in 0..self.tabs.len() {
-            let active = ix == self.active && !self.settings_open && !self.about_open;
-            let tab = &self.tabs[ix];
-            let pane = tab.panes.get(tab.active_pane);
-            let label = match pane {
-                Some(pane) => tab.custom_title.clone().unwrap_or_else(|| format_tab_title(pane)),
-                None => "Terminal".to_string(),
-            };
-            let icon = match pane {
-                Some(pane) => session_icon_for_pane(pane),
-                None => icons::TERMINAL,
-            };
+        let selected_tab = self.selected_tab();
+        for (ix, tab) in self.tab_entries().into_iter().enumerate() {
+            let key = tab.key();
+            let active = selected_tab == Some(key);
+            let label = tab.label();
+            let icon = tab.icon();
+            let motion = tab.motion();
 
             if ix > 0 {
                 let hide_sep = prev_active || active;
@@ -463,7 +444,7 @@ impl AtlasView {
             let pill_hover = if active { sheet_bg } else { tb.card_hover };
 
             let mut tab_row = div()
-                .id(ElementId::named_usize("sidebar-tab-row", ix))
+                .id(ElementId::named_usize("sidebar-tab-row", key.element_index()))
                 .h(px(32.0))
                 .w(relative(1.0))
                 .pl(px(10.0))
@@ -477,7 +458,7 @@ impl AtlasView {
                 .text_color(pill_fg)
                 .cursor_pointer();
 
-            let is_dragged = self.tab_is_dragging && self.tab_drag_origin == Some(ix);
+            let is_dragged = self.tab_is_dragging && self.tab_drag_origin == Some(key);
             if is_dragged {
                 tab_row = tab_row
                     .bg(tb.card_hover)
@@ -489,32 +470,19 @@ impl AtlasView {
                 tab_row = tab_row.cursor_pointer();
             }
 
-            if !tab.closing {
+            if !motion.closing {
                 if !active {
                     tab_row = tab_row.hover(move |s| s.bg(pill_hover).text_color(tb.chrome_fg_active));
                 }
                 tab_row = tab_row
                     .active(|s| s.opacity(0.82))
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
-                        if *hovered && view.tab_is_dragging {
-                            if let Some(source_ix) = view.tab_drag_origin {
-                                if source_ix != ix {
-                                    view.reorder_tab(source_ix, ix, cx);
-                                }
-                            }
-                        }
-                        if !*hovered && view.hover_tab == Some(ix) {
-                            view.hover_tab = None;
-                            cx.notify();
-                        } else if *hovered && view.hover_tab != Some(ix) {
-                            view.hover_tab = Some(ix);
-                            cx.notify();
-                        }
+                        view.set_tab_hover(key, *hovered, cx);
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &MouseDownEvent, _window, _cx| {
-                            view.tab_drag_candidate = Some((ix, f32::from(event.position.x), f32::from(event.position.y)));
+                            view.tab_drag_candidate = Some((key, f32::from(event.position.x), f32::from(event.position.y)));
                             view.tab_is_dragging = false;
                         }),
                     )
@@ -533,17 +501,13 @@ impl AtlasView {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |view, _: &MouseDownEvent, window, cx| {
-                            view.close_tab(ix, cx);
-                            window.focus(&view.focus);
+                            view.close_workspace_tab(key, cx);
+                            view.focus_main(window);
                         }),
                     )
                     .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                         if !view.tab_is_dragging {
-                            view.active = ix;
-                            view.settings_open = false;
-                            view.about_open = false;
-                            window.focus(&view.focus);
-                            cx.notify();
+                            view.select_tab(key, window, cx);
                         }
                     }));
             }
@@ -563,11 +527,11 @@ impl AtlasView {
                         .child(label),
                 );
 
-            if !tab.closing {
-                let close_alpha = if active { tab.close_hover_progress.clamp(0.6, 1.0) } else { tab.close_hover_progress.clamp(0.0, 1.0) };
+            if !motion.closing {
+                let close_alpha = if active { motion.close_hover_progress.clamp(0.6, 1.0) } else { motion.close_hover_progress.clamp(0.0, 1.0) };
                 tab_row = tab_row.child(
                     div()
-                        .id(ElementId::named_usize("sidebar-tab-close", ix))
+                        .id(ElementId::named_usize("sidebar-tab-close", key.element_index()))
                         .w(px(18.0))
                         .h(px(18.0))
                         .flex_none()
@@ -581,8 +545,8 @@ impl AtlasView {
                         .child(icons::icon(icons::CLOSE).size(px(11.0)).text_color(tb.faint_fg))
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
-                            view.close_tab(ix, cx);
-                            window.focus(&view.focus);
+                            view.close_workspace_tab(key, cx);
+                            view.focus_main(window);
                         })),
                 );
             }
@@ -590,7 +554,7 @@ impl AtlasView {
             let row_element = tab_row.uno_card_drag_vertical(
                 ElementId::named_usize(
                     if is_dragged { "sidebar-uno-drag" } else { "sidebar-uno-settle" },
-                    tab.id as usize,
+                    key.element_index(),
                 ),
                 is_dragged,
             ).into_any_element();
@@ -666,16 +630,11 @@ impl AtlasView {
                             )
                             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                view.about_tab_open = false;
-                                view.about_open = false;
-                                window.focus(&view.focus);
-                                cx.notify();
+                                view.close_about(window, cx);
                             })),
                     )
                     .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                        view.about_open = true;
-                        view.settings_open = false;
-                        cx.notify();
+                        view.open_about(cx);
                     })),
             );
         }
@@ -708,7 +667,7 @@ impl AtlasView {
                         .child("Settings"),
                 )
                 .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                    view.toggle_settings(window, cx);
+                    view.open_settings_tab(window, cx);
                 })),
         );
 

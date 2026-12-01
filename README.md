@@ -38,7 +38,7 @@ Get the latest stable release for Windows (x64 & ARM64):
 - **📑 Tabs, Splits & Sidebar Layouts**:
   - Horizontal splits (`Alt+D`) and vertical splits (`Alt+Enter`).
   - Maximize single panes (`Alt+Z`) to focus without losing your layout.
-  - Choose between a horizontal top bar, a vertical sidebar (`Ctrl+B`), or borderless mode.
+  - Choose between a horizontal top bar, a vertical sidebar (`Ctrl+B`), or borderless mode. In borderless mode, `Ctrl+Tab` shows the top bar temporarily.
 - **📜 Interactive Scrollbars**: Draggable Apple-style glass scrollbars with track click-paging and full keyboard navigation (`PageUp`, `PageDown`, `Home`, `End`) for both terminal panes and the Settings view.
 - **🖼️ Inline Graphics (iTerm2 OSC 1337)**: Full support for inline graphics and `fastfetch` system logos directly within your terminal scrollback without external tools.
 - **📐 Vector Box Drawing**: Hardware-accelerated vector paths for box-drawing characters and powerline symbols (`╭`, `╰`, `─`, `│`), eliminating 1px gaps and jagged prompt lines.
@@ -66,7 +66,7 @@ Get the latest stable release for Windows (x64 & ARM64):
 | `Alt+Z` | Maximize / Restore Active Split Pane |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
 | `Ctrl+1` … `Ctrl+9` | Direct Jump to Tab 1–9 |
-| `Ctrl+B` | Toggle Sidebar / Top Tab Bar |
+| `Ctrl+B` | Toggle Sidebar or Temporarily Show Top Bar in Borderless Mode |
 
 ### Navigation & Actions
 | Shortcut | Action |
@@ -80,7 +80,6 @@ Get the latest stable release for Windows (x64 & ARM64):
 | `Alt+T` | Cycle Theme Preset |
 | `Ctrl+Shift+L` | Toggle Dark / Light Theme Mode |
 | `F11` | Toggle Borderless Fullscreen |
-| `Ctrl+Shift+1` … `5` | Quick Launch PowerShell / WSL / CMD / Git Bash / OpenCode |
 
 ---
 

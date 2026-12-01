@@ -5,14 +5,14 @@ pub mod input;
 pub mod scroll;
 pub mod sidebar;
 pub mod tab_bar;
+mod tabs;
 pub mod tiling;
 pub mod update;
-pub mod window_frame;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Point;
@@ -22,7 +22,7 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context,
     ElementId, FocusHandle, Font, FontFallbacks, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Rgba, ScrollHandle,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Rgba, ScrollHandle,
     SharedString, Window, div, px, relative, rgb, rgba,
 };
 
@@ -41,6 +41,9 @@ use crate::workspace::{
     git_branch, git_cwd,
     Tab,
 };
+
+use self::tab_bar::BorderlessTopBar;
+use self::tabs::{SettingsWorkspaceTab, TabKey};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -108,8 +111,8 @@ pub struct AtlasView {
     pub(crate) settings_open: bool,
     /// What's New release highlights visibility (replaces the terminal sheet).
     pub(crate) about_open: bool,
-    /// Settings tab mounted on top bar (stays until closed).
-    pub(crate) settings_tab_open: bool,
+    settings_workspace_tab: Option<SettingsWorkspaceTab>,
+    focus_selected_tab_on_render: bool,
     /// What's New tab mounted on top bar (stays until closed).
     pub(crate) about_tab_open: bool,
     /// Workspace (new-tab profile) menu visibility.
@@ -164,17 +167,15 @@ pub struct AtlasView {
     pub(crate) settings_scrollbar_drag: Option<SettingsScrollbarDragState>,
     pub(crate) settings_scrollbar_opacity: f32,
     pub(crate) settings_last_scroll_time: std::time::Instant,
-    /// Dynamic Island HUD opacity (0.0 to 1.0) and hover state
-    pub(crate) island_hud_opacity: f32,
-    pub(crate) island_hud_hovered: bool,
-    pub(crate) last_island_hud_time: std::time::Instant,
+    borderless_top_bar: BorderlessTopBar,
+    completed_window_moves: u32,
     pub(crate) last_background_appearance: Option<gpui::WindowBackgroundAppearance>,
     /// Tab pill currently under the pointer: its hover-only close mark.
-    pub(crate) hover_tab: Option<usize>,
+    hover_tab: Option<TabKey>,
     /// Tab being dragged with the mouse to reorder slots.
-    pub(crate) tab_drag_origin: Option<usize>,
-    /// Mouse-down candidate for tab drag: (tab_index, mouse_x, mouse_y).
-    pub(crate) tab_drag_candidate: Option<(usize, f32, f32)>,
+    tab_drag_origin: Option<TabKey>,
+    /// Mouse-down candidate for tab drag: (tab, mouse_x, mouse_y).
+    tab_drag_candidate: Option<(TabKey, f32, f32)>,
     /// Whether mouse has exceeded the drag threshold distance (8px).
     pub(crate) tab_is_dragging: bool,
     /// Geometric chrome mark under the pointer (new-tab plus, pane actions).
@@ -222,7 +223,7 @@ pub struct AtlasView {
     pub(crate) settings_scroll_target: f32,
     pub(crate) settings_nav_scroll: f32,
     pub(crate) active_ghost_suggestion: std::cell::RefCell<Option<String>>,
-    pub(crate) hovered_link: Option<(usize, crate::url::DetectedUrl)>,
+    pub(crate) hovered_link: Option<(u64, crate::url::DetectedUrl)>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_expansion: f32,
     pub(crate) sidebar_mode: sidebar::SidebarMode,
@@ -349,7 +350,8 @@ impl AtlasView {
             registry,
             settings_open: false,
             about_open,
-            settings_tab_open: false,
+            settings_workspace_tab: None,
+            focus_selected_tab_on_render: false,
             about_tab_open: about_open,
             profile_menu: false,
             palette_open: false,
@@ -385,9 +387,8 @@ impl AtlasView {
             settings_scrollbar_drag: None,
             settings_scrollbar_opacity: 0.0,
             settings_last_scroll_time: std::time::Instant::now(),
-            island_hud_opacity: 0.0,
-            island_hud_hovered: false,
-            last_island_hud_time: std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap_or_else(std::time::Instant::now),
+            borderless_top_bar: BorderlessTopBar::Hidden,
+            completed_window_moves: 0,
             last_background_appearance: None,
             hover_tab: None,
             tab_drag_origin: None,
@@ -493,8 +494,15 @@ impl AtlasView {
                 initial_dir,
             );
             view.new_tab_with_cwd(default_shell_prof, startup_cwd, cx);
+            view.borderless_top_bar = BorderlessTopBar::Hidden;
         }
         window.focus(&view.focus);
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.clear_link_hover(cx);
+                view.dismiss_borderless_top_bar(cx);
+            }
+        }).detach();
 
         // Window close is interruptible while shells are still alive and the
         // user asked for confirmation. Confirming calls `remove_window()`,
@@ -517,7 +525,7 @@ impl AtlasView {
         // Motion & breathing ticker: drives continuous kinetic cursor gliding,
         // organic sinusoidal breathing, theme crossfading, palette gliding,
         // auto-hiding scrollbar transitions, settings kinetic scroll, and tab/pane collapses.
-        let motion_ticker = cx.spawn(async move |this, cx| {
+        let motion_ticker = cx.spawn_in(window, async move |this, cx| {
             let mut last_tick = std::time::Instant::now();
             let mut next_sleep_ms = 4u64;
             loop {
@@ -528,7 +536,7 @@ impl AtlasView {
                 let dt = (now - last_tick).as_secs_f32().min(0.05);
                 last_tick = now;
 
-                let alive = this.update(cx, |view, cx| {
+                let alive = this.update_in(cx, |view, window, cx| {
                     let mut needs_paint = false;
                     let mut active_motion = false;
 
@@ -674,71 +682,62 @@ impl AtlasView {
                         }
                     }
 
-                    // 4b. Dynamic Island HUD smooth fade: stays awake when hovered while already visible
-                    let island_idle = view.last_island_hud_time.elapsed().as_millis();
-                    let target_island = if (view.island_hud_hovered && view.island_hud_opacity > 0.5) || island_idle < 2500 {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let diff_island = target_island - view.island_hud_opacity;
-                    if diff_island.abs() > 0.005 {
-                        active_motion = true;
-                        let factor = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
-                        view.island_hud_opacity += diff_island * factor;
-                        needs_paint = true;
-                    } else if view.island_hud_opacity != target_island {
-                        view.island_hud_opacity = target_island;
-                        needs_paint = true;
-                    }
-
-
-                    // 4d. Tab close button smooth hover fade (constant tab width)
-                    for (t_ix, tab) in view.tabs.iter_mut().enumerate() {
-                        let is_hovered = view.hover_tab == Some(t_ix);
-                        let target = if is_hovered {
-                            1.0
-                        } else if t_ix == view.active {
-                            0.50
+                    let bar = view.borderless_top_bar;
+                    if bar != BorderlessTopBar::Hidden {
+                        let window_motion = crate::rounded_corners::window_move_resize();
+                        let window_drag = window_motion.active || window_motion.completed != view.completed_window_moves;
+                        view.completed_window_moves = window_motion.completed;
+                        let position = window.mouse_position();
+                        let hovered = window.is_window_hovered()
+                            && window.is_window_active()
+                            && (px(0.0)..window.viewport_size().width).contains(&position.x)
+                            && (px(0.0)..px(bar.height(now))).contains(&position.y);
+                        let next = if view.app_settings.tab_bar_position == "borderless" {
+                            bar.tick(now, hovered || view.profile_menu, window_drag)
                         } else {
-                            0.0
+                            BorderlessTopBar::Hidden
                         };
-                        let diff = target - tab.close_hover_progress;
-                        if diff.abs() > 0.005 {
-                            active_motion = true;
-                            let factor = (1.0 - (-18.0 * dt).exp()).clamp(0.0, 1.0);
-                            tab.close_hover_progress += diff * factor;
-                            needs_paint = true;
-                        } else if tab.close_hover_progress != target {
-                            tab.close_hover_progress = target;
-                            needs_paint = true;
+                        view.borderless_top_bar = next;
+
+                        let animating = matches!(
+                            next,
+                            BorderlessTopBar::SlidingIn { .. } | BorderlessTopBar::SlidingOut { .. }
+                        );
+                        if next == BorderlessTopBar::Hidden {
+                            view.clear_link_hover(cx);
                         }
+                        active_motion |= animating;
+                        needs_paint |= next != bar || animating;
                     }
 
-                    // 5. Smooth tab collapse on close
+
+                    // 5. Tab hover and close animations
+                    let selected = view.selected_tab();
                     let mut tabs_to_remove = Vec::new();
                     for (i, tab) in view.tabs.iter_mut().enumerate() {
-                        if tab.closing {
-                            active_motion = true;
-                            tab.close_progress = (tab.close_progress + dt * 8.0).min(1.0);
-                            needs_paint = true;
-                            if tab.close_progress >= 1.0 {
-                                tabs_to_remove.push(i);
-                            }
+                        let key = Some(TabKey::Terminal(tab.id));
+                        let changed = tab.motion.tick(dt, view.hover_tab == key, selected == key);
+                        active_motion |= changed;
+                        needs_paint |= changed;
+                        if tab.motion.closed() {
+                            tabs_to_remove.push(i);
+                        }
+                    }
+                    if let Some(tab) = &mut view.settings_workspace_tab {
+                        let key = Some(TabKey::Settings);
+                        let changed = tab.motion.tick(dt, view.hover_tab == key, selected == key);
+                        active_motion |= changed;
+                        needs_paint |= changed;
+                        if tab.motion.closed() {
+                            view.settings_workspace_tab = None;
                         }
                     }
                     for &i in tabs_to_remove.iter().rev() {
-                        let removed = view.tabs.remove(i);
+                        let removed = view.remove_terminal_tab(i);
                         for pane in removed.panes {
                             if !pane.exited {
                                 pane.session.borrow_mut().kill();
                             }
-                        }
-                        if i < view.active {
-                            view.active = view.active.saturating_sub(1);
-                        }
-                        if view.active >= view.tabs.len() && !view.tabs.is_empty() {
-                            view.active = view.tabs.len() - 1;
                         }
                     }
                     if !tabs_to_remove.is_empty() {
@@ -963,9 +962,17 @@ impl AtlasView {
     }
 
     pub(crate) fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.about_open;
         self.about_open = false;
         self.about_tab_open = false;
-        window.focus(&self.focus);
+        if was_active {
+            if self.tabs.is_empty() && self.settings_workspace_tab.is_some() {
+                self.activate_tab(TabKey::Settings, cx);
+            } else {
+                self.reveal_borderless_top_bar(cx);
+            }
+        }
+        self.focus_main(window);
         cx.notify();
     }
 
@@ -974,6 +981,8 @@ impl AtlasView {
         self.about_open = true;
         self.settings_open = false;
         self.palette_open = false;
+        self.focus_selected_tab_on_render = true;
+        self.reveal_borderless_top_bar(cx);
         cx.notify();
     }
 
@@ -985,12 +994,67 @@ impl AtlasView {
         self.tabs.get(tab_ix).and_then(|t| t.font_size).unwrap_or(self.font_size)
     }
 
-    pub(crate) fn trigger_island_hud(&mut self, cx: &mut Context<Self>) {
-        if self.app_settings.tab_bar_position != "borderless" {
-            return;
+    fn reveal_borderless_top_bar(&mut self, cx: &mut Context<Self>) {
+        if self.app_settings.tab_bar_position == "borderless" {
+            if self.borderless_top_bar == BorderlessTopBar::Hidden {
+                self.completed_window_moves = crate::rounded_corners::window_move_resize().completed;
+            }
+            self.borderless_top_bar = self.borderless_top_bar.reveal(Instant::now());
+            self.clear_link_hover(cx);
         }
-        self.last_island_hud_time = std::time::Instant::now();
-        cx.notify();
+    }
+
+    fn dismiss_borderless_top_bar(&mut self, cx: &mut Context<Self>) {
+        if self.borderless_top_bar_visible() {
+            let window_motion = crate::rounded_corners::window_move_resize();
+            if window_motion.active {
+                return;
+            }
+            self.completed_window_moves = window_motion.completed;
+            let next = self.borderless_top_bar.dismiss(Instant::now());
+            if next != self.borderless_top_bar {
+                self.borderless_top_bar = next;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn top_bar_visible(&self) -> bool {
+        self.app_settings.tab_bar_position == "top" || self.borderless_top_bar_visible()
+    }
+
+    fn borderless_top_bar_visible(&self) -> bool {
+        self.app_settings.tab_bar_position == "borderless"
+            && self.borderless_top_bar != BorderlessTopBar::Hidden
+    }
+
+    fn update_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some((tab, start_x, start_y)) = self.tab_drag_candidate {
+            let dx = f32::from(event.position.x) - start_x;
+            let dy = f32::from(event.position.y) - start_y;
+            if dx.hypot(dy) >= 8.0 && !self.tab_is_dragging {
+                self.tab_is_dragging = true;
+                self.tab_drag_origin = Some(tab);
+                cx.notify();
+            }
+        }
+    }
+
+    fn finish_pointer_drag(&mut self, cx: &mut Context<Self>) {
+        let had_drag = self.tab_drag_candidate.is_some()
+            || self.tab_is_dragging
+            || self.tab_drag_origin.is_some()
+            || self.scrollbar_drag.is_some()
+            || self.settings_scrollbar_drag.is_some();
+        self.tab_drag_candidate = None;
+        self.tab_is_dragging = false;
+        self.tab_drag_origin = None;
+        self.scrollbar_drag = None;
+        self.settings_scrollbar_drag = None;
+        self.active_split_resize = None;
+        if had_drag {
+            cx.notify();
+        }
     }
 
     pub(crate) fn check_settings_reload(&mut self, cx: &mut Context<Self>) {
@@ -1017,6 +1081,12 @@ impl AtlasView {
 
 impl Render for AtlasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_selected_tab_on_render) {
+            self.focus_main(window);
+        }
+        if !window.modifiers().control || !window.is_window_hovered() {
+            self.hovered_link = None;
+        }
         let is_active = crate::rounded_corners::is_active();
         if is_active && !self.window_was_active {
             self.check_settings_reload(cx);
@@ -1050,9 +1120,7 @@ impl Render for AtlasView {
         crate::rounded_corners::set_opacity(if should_blur { self.opacity } else { 1.0 });
         let is_translucent = should_blur;
 
-        let is_borderless = self.app_settings.tab_bar_position == "borderless";
-        let is_island_visible = is_borderless && self.island_hud_opacity > 0.005;
-        crate::rounded_corners::set_borderless_mode(is_borderless, is_island_visible);
+        crate::rounded_corners::begin_window_frame(self.app_settings.tab_bar_position == "borderless");
 
         // A dismissal that raced another state change must not stay armed.
         if !self.palette_open {
@@ -1188,8 +1256,6 @@ impl Render for AtlasView {
                 && !self.about_open
                 && self.tabs.get(self.active).map(|t| t.panes.len() == 1).unwrap_or(false),
         );
-        let bar = self.render_top_bar(&theme, is_sidebar_visible, chrome_bg, sheet_bg, zoomed, cx);
-
         // Active terminal color overrides (OSC 11 etc.) define the sheet surface.
         let _over = self
             .active_pane()
@@ -1309,20 +1375,7 @@ impl Render for AtlasView {
                 |el, delta| if delta < 0.999 { el.opacity(delta) } else { el },
             );
 
-        let is_top_tab_mode = self.app_settings.tab_bar_position == "top";
-        let is_sidebar_mode = self.app_settings.tab_bar_position == "sidebar";
-        let is_sidebar_visible = is_sidebar_mode
-            && self.sidebar_mode != sidebar::SidebarMode::Hidden
-            && self.sidebar_current_width > 1.0;
-
-        // In Borderless or Sidebar mode, provide clean breathing room at the top so the terminal content
-        // is never jammed against the top edge or cut in half when maximized, and floating controls
-        // have dedicated clean clearance.
-        let sheet_pt = if !is_top_tab_mode {
-            px(28.0)
-        } else {
-            px(0.0)
-        };
+        let sheet_pt = if is_sidebar_mode { px(28.0) } else { px(0.0) };
 
         let sheet = div()
             .id(ElementId::named_usize("terminal-sheet", 0))
@@ -1343,51 +1396,18 @@ impl Render for AtlasView {
             ))
             .child(body);
 
-        let sheet_with_controls = if !is_top_tab_mode {
+        let sheet_with_controls = if is_sidebar_mode {
             let tb = theme.clone();
-            let is_hidden_sidebar = is_sidebar_mode && !is_sidebar_visible;
-
-            let is_borderless = self.app_settings.tab_bar_position == "borderless";
-            let is_island_visible = is_borderless && self.island_hud_opacity > 0.005;
-
-            // Top drag band across the window width (leaving clearance for top-right controls):
-            let drag_band = if is_island_visible {
-                div()
-                    .id(ElementId::named_usize("floating-drag-band-split", 0))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right(px(120.0))
-                    .h(px(36.0))
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .child(
-                        div()
-                            .w(px(140.0))
-                            .h(relative(1.0))
-                            .flex()
-                            .child(caption_spacer(0)),
-                    )
-                    .child(
-                        div()
-                            .w(px(100.0))
-                            .h(relative(1.0))
-                            .flex()
-                            .child(caption_spacer(1)),
-                    )
-            } else {
-                div()
-                    .id(ElementId::named_usize("floating-drag-band-full", 0))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right(px(120.0))
-                    .h(px(36.0))
-                    .flex()
-                    .flex_row()
-                    .child(caption_spacer(0))
-            };
+            let drag_band = div()
+                .id(ElementId::named_usize("floating-drag-band-full", 0))
+                .absolute()
+                .top_0()
+                .left_0()
+                .right(px(120.0))
+                .h(px(36.0))
+                .flex()
+                .flex_row()
+                .child(caption_spacer(0));
 
             // Floating controls in the top-right corner
             let mut controls_bar = div()
@@ -1402,7 +1422,7 @@ impl Render for AtlasView {
                 .gap(px(2.0));
 
             // If sidebar is hidden in sidebar mode: show subtle toggle pill [ | ] to restore it
-            if is_hidden_sidebar {
+            if !is_sidebar_visible {
                 controls_bar = controls_bar.child(
                     div()
                         .id(ElementId::named_usize("floating-sidebar-toggle-btn", 0))
@@ -1501,8 +1521,32 @@ impl Render for AtlasView {
                 }
             }));
 
-        let container = if is_top_tab_mode {
-            // Standard top tab bar layout: bar on top, sheet below
+        let container = if self.top_bar_visible() {
+            let bar = self.render_top_bar(&theme, chrome_bg, sheet_bg, zoomed, cx);
+            let bar = if self.borderless_top_bar_visible() {
+                let window_motion = crate::rounded_corners::window_move_resize();
+                let height = if window_motion.active || window_motion.completed != self.completed_window_moves {
+                    tab_bar::TOP_BAR_HEIGHT
+                } else {
+                    self.borderless_top_bar.height(Instant::now())
+                };
+                div()
+                    .id("borderless-top-bar")
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(px(height))
+                    .overflow_hidden()
+                    .on_mouse_down_out(cx.listener(|view, _: &MouseDownEvent, _window, cx| {
+                        if !view.profile_menu {
+                            view.dismiss_borderless_top_bar(cx);
+                        }
+                    }))
+                    .child(bar.absolute().left_0().bottom_0())
+                    .into_any_element()
+            } else {
+                bar.into_any_element()
+            };
             container
                 .flex_col()
                 .child(bar)
@@ -1516,8 +1560,6 @@ impl Render for AtlasView {
                 .child(self.render_sidebar(&theme, is_translucent, chrome_bg, sheet_bg, zoomed, cx))
                 .child(sheet_with_controls)
         } else {
-            // Sidebar Hidden mode OR Borderless layout:
-            // 100% full-bleed terminal canvas with floating controls in top-right
             container
                 .flex_col()
                 .child(sheet_with_controls)
@@ -1537,6 +1579,18 @@ impl Render for AtlasView {
                 let keystroke = event.keystroke.clone();
                 view.handle_key(&keystroke, window, cx);
             }))
+            .on_modifiers_changed(cx.listener(|view, event: &ModifiersChangedEvent, window, cx| {
+                view.update_link_hover(
+                    window.mouse_position(),
+                    event.modifiers.control && window.is_window_active() && window.is_window_hovered(),
+                    cx,
+                );
+            }))
+            .on_hover(cx.listener(|view, hovered: &bool, _window, cx| {
+                if !hovered {
+                    view.clear_link_hover(cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _: &MouseDownEvent, window, _cx| {
@@ -1545,25 +1599,17 @@ impl Render for AtlasView {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _window, cx| {
-                if let Some((cand_ix, start_x, start_y)) = view.tab_drag_candidate {
-                    let dx = f32::from(event.position.x) - start_x;
-                    let dy = f32::from(event.position.y) - start_y;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    if dist >= 8.0 && !view.tab_is_dragging {
-                        view.tab_is_dragging = true;
-                        view.tab_drag_origin = Some(cand_ix);
-                        cx.notify();
-                    }
-                }
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
+                view.update_link_hover(event.position, event.modifiers.control && window.is_window_active(), cx);
+                view.update_tab_drag(event, cx);
                 if let Some((split_id, axis, start_coord, start_ratio, container_scale)) = view.active_split_resize {
                     let current_coord = match axis {
                         crate::tiling::SplitAxis::Columns => f32::from(event.position.x),
                         crate::tiling::SplitAxis::Rows => f32::from(event.position.y),
                     };
                     let window_span = match axis {
-                        crate::tiling::SplitAxis::Columns => f32::from(_window.viewport_size().width),
-                        crate::tiling::SplitAxis::Rows => f32::from(_window.viewport_size().height),
+                        crate::tiling::SplitAxis::Columns => f32::from(window.viewport_size().width),
+                        crate::tiling::SplitAxis::Rows => f32::from(window.viewport_size().height),
                     };
                     let container_pixel_span = (window_span * container_scale.clamp(0.05, 1.0)).max(50.0);
                     let delta = (current_coord - start_coord) / container_pixel_span;
@@ -1614,29 +1660,11 @@ impl Render for AtlasView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _: &MouseUpEvent, _window, cx| {
-                    let had_drag = view.tab_drag_candidate.is_some()
-                        || view.tab_is_dragging
-                        || view.tab_drag_origin.is_some()
-                        || view.scrollbar_drag.is_some()
-                        || view.settings_scrollbar_drag.is_some();
-                    view.tab_drag_candidate = None;
-                    view.tab_is_dragging = false;
-                    view.tab_drag_origin = None;
-                    view.scrollbar_drag = None;
-                    view.settings_scrollbar_drag = None;
-                    if view.active_split_resize.is_some() {
-                        view.active_split_resize = None;
-                    }
-                    if had_drag {
-                        cx.notify();
-                    }
+                    view.finish_pointer_drag(cx);
                 }),
             )
             .child(container);
 
-        if self.app_settings.tab_bar_position == "borderless" {
-            root = root.child(self.render_island_hud(&theme, cx));
-        }
         // Overlays paint last: each is a dim click-catcher plus its panel, in
         // stacking order (profile menu, palette, rename dialog). The
         // `*_closing` flags drive fade-outs; dismissal tasks unmount them.
@@ -1648,6 +1676,9 @@ impl Render for AtlasView {
                 |view, window, cx| {
                     window.focus(&view.focus);
                     view.dismiss_profile(cx);
+                    if window.mouse_position().y >= px(view.borderless_top_bar.height(Instant::now())) {
+                        view.dismiss_borderless_top_bar(cx);
+                    }
                 },
                 cx,
             ));

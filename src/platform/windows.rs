@@ -35,6 +35,8 @@ const SC_MAXIMIZE: usize = 0xF030;
 const SC_CLOSE: usize = 0xF060;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_SIZING: u32 = 0x0214;
+const WM_ENTERSIZEMOVE: u32 = 0x0231;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_NCCALCSIZE: u32 = 0x0083;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
@@ -542,12 +544,22 @@ fn snap_sizing_rect(hwnd: Hwnd, edge: usize, rect: &mut Rect) {
 }
 
 static IS_BORDERLESS: AtomicBool = AtomicBool::new(false);
-static ISLAND_VISIBLE: AtomicBool = AtomicBool::new(false);
+static MOVE_RESIZE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MOVE_RESIZE_COMPLETED: AtomicU32 = AtomicU32::new(0);
 
-/// Sync borderless mode and Dynamic Island visibility for native hit-testing.
-pub fn set_borderless_mode(borderless: bool, island_visible: bool) {
+pub(crate) fn window_move_resize() -> super::WindowMoveResize {
+    super::WindowMoveResize {
+        active: MOVE_RESIZE_ACTIVE.load(Ordering::Relaxed),
+        completed: MOVE_RESIZE_COMPLETED.load(Ordering::Relaxed),
+    }
+}
+
+/// Clear drag bands before the current frame reports its visible caption spacers.
+pub fn begin_window_frame(borderless: bool) {
     IS_BORDERLESS.store(borderless, Ordering::Relaxed);
-    ISLAND_VISIBLE.store(island_visible, Ordering::Relaxed);
+    for rect in &CAPTION_RECTS {
+        rect.store(0, Ordering::Relaxed);
+    }
 }
 
 /// True when a physical client point lies inside one of the reported drag
@@ -827,6 +839,13 @@ unsafe extern "system" fn window_proc(
     wparam: Wparam,
     lparam: Lparam,
 ) -> Lresult {
+    if msg == WM_ENTERSIZEMOVE {
+        MOVE_RESIZE_ACTIVE.store(true, Ordering::Relaxed);
+    } else if msg == WM_EXITSIZEMOVE {
+        MOVE_RESIZE_ACTIVE.store(false, Ordering::Relaxed);
+        MOVE_RESIZE_COMPLETED.fetch_add(1, Ordering::Relaxed);
+    }
+
     match msg {
         WM_GETMINMAXINFO => {
             let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
@@ -914,33 +933,11 @@ unsafe extern "system" fn window_proc(
                 let client_x = (x - rect.left) as f32;
                 let client_y = (y - rect.top) as f32;
 
-                // Borderless Terminal Drag-Everywhere:
-                // Strictly active in Borderless mode ONLY.
-                if IS_BORDERLESS.load(Ordering::Relaxed) {
-                    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-                    let log_x = client_x / scale;
-                    let log_y = client_y / scale;
-                    let win_w = (rect.right - rect.left) as f32 / scale;
-
-                    // 1. Linux Tiling Window Manager style: Alt+Drag anywhere in the window
+                // Alt+drag keeps a way to move the window while its top bar is hidden.
+                if IS_BORDERLESS.load(Ordering::Relaxed) && !zoomed {
                     const VK_MENU: i32 = 0x12;
-                    let alt_down = unsafe { GetAsyncKeyState(VK_MENU) } < 0;
-                    if alt_down && !zoomed {
+                    if unsafe { GetAsyncKeyState(VK_MENU) } < 0 {
                         return HTCAPTION;
-                    }
-
-                    // 2. Normal top drag zone: y < 38px across the whole top of the window
-                    // except the window controls on the top-right and the island when open
-                    if log_y >= 0.0 && log_y < 38.0 {
-                        let in_controls = log_x >= (win_w - 120.0);
-                        let in_island = ISLAND_VISIBLE.load(Ordering::Relaxed)
-                            && log_x >= (win_w - 720.0) / 2.0
-                            && log_x <= (win_w + 720.0) / 2.0
-                            && log_y <= 60.0;
-
-                        if !in_controls && !in_island {
-                            return HTCAPTION;
-                        }
                     }
                 }
 

@@ -90,7 +90,8 @@ pub fn caption_spacer(slot: usize) -> impl IntoElement {
         .child(
             canvas(
                 move |_bounds, _window, _cx| (),
-                move |bounds, _, _window, _cx| {
+                move |bounds, _, window, _cx| {
+                    let bounds = bounds.intersect(&window.content_mask().bounds);
                     crate::rounded_corners::set_caption_rect(
                         slot,
                         f32::from(bounds.origin.x),
@@ -116,14 +117,13 @@ pub fn profile_menu(
     let item_hover = theme.card_hover;
     let zoomed = crate::rounded_corners::is_zoomed();
     let (menu_top, menu_left) = {
-        let is_top_tab_mode = view.app_settings.tab_bar_position == "top";
         let is_sidebar_mode = view.app_settings.tab_bar_position == "sidebar";
         let sidebar_mode = view.sidebar_mode;
         if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Expanded {
             (px(38.0), px(12.0))
         } else if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Compact {
             (px(72.0), px(48.0))
-        } else if is_top_tab_mode {
+        } else if view.top_bar_visible() {
             (if zoomed { px(52.0) } else { px(44.0) }, if zoomed { px(18.0) } else { px(12.0) })
         } else {
             (px(34.0), px(12.0))
@@ -339,11 +339,7 @@ pub fn profile_menu(
             )
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.dismiss_profile(cx);
-                view.settings_tab_open = true;
-                view.settings_open = true;
-                // Keep active settings tab
-                window.focus(&view.settings_focus);
-                cx.notify();
+                view.open_settings_tab(window, cx);
             })),
     );
 

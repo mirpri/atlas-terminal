@@ -12,16 +12,15 @@ use gpui::{
 
 use crate::config::{
     action_display_name, default_shortcuts, format_keystroke_chord,
-    pretty_shortcut, save_app_settings, SettingsTab, ACTION_NEW_WINDOW, ACTION_CLEAR_SCROLLBACK, ACTION_CLOSE_TAB,
+    pretty_shortcut, save_app_settings, shortcut_scopes_overlap, SettingsTab, ACTION_NEW_WINDOW, ACTION_CLEAR_SCROLLBACK, ACTION_CLOSE_TAB,
     ACTION_COPY, ACTION_FIND, ACTION_FOCUS_NEXT_PANE, ACTION_FOCUS_PREV_PANE, ACTION_FULLSCREEN,
     ACTION_NEW_TAB, ACTION_NEXT_TAB, ACTION_OPEN_SETTINGS, ACTION_PALETTE, ACTION_PASTE,
     ACTION_PREV_TAB, ACTION_SPLIT_HORIZONTAL, ACTION_SPLIT_VERTICAL, ACTION_ZOOM_IN,
     ACTION_ZOOM_OUT, ACTION_ZOOM_RESET, ACTION_SELECT_ALL, ACTION_SCROLL_PAGE_UP,
     ACTION_SCROLL_PAGE_DOWN, ACTION_SCROLL_TO_TOP, ACTION_SCROLL_TO_BOTTOM,
     ACTION_OPEN_URL_PICKER, ACTION_NEXT_THEME, ACTION_PREV_THEME, ACTION_TOGGLE_DARK_LIGHT,
-    ACTION_TOGGLE_MAXIMIZE, ACTION_TOGGLE_SIDEBAR,
-    ACTION_PROFILE_MENU, ACTION_NEW_TAB_WSL, ACTION_NEW_TAB_POWERSHELL, ACTION_NEW_TAB_CMD,
-    ACTION_NEW_TAB_GITBASH, ACTION_NEW_TAB_OPENCODE,
+    ACTION_TOGGLE_MAXIMIZE, ACTION_TOGGLE_SIDEBAR, ACTION_SHOW_TOP_BAR,
+    ACTION_PROFILE_MENU,
 };
 use crate::discovery::{Launcher, LauncherKind};
 use crate::icons;
@@ -72,9 +71,6 @@ impl AtlasView {
     }
 
     pub(crate) fn open_profiles_settings(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        self.settings_tab_open = true;
-        self.settings_open = true;
-        self.about_open = false;
         self.settings_tab = SettingsTab::Profiles;
         self.settings_search_query.clear();
         self.settings_search_active = false;
@@ -83,8 +79,7 @@ impl AtlasView {
         self.settings_scroll_target = 0.0;
         self.settings_scroll_handle.set_offset(gpui::Point::default());
         self.sync_and_save_settings();
-        window.focus(&self.settings_focus);
-        cx.notify();
+        self.open_settings_tab(window, cx);
     }
 
     fn render_profile_row(
@@ -1598,7 +1593,7 @@ impl AtlasView {
                     .child(section_header("NAVIGATION & TABS"))
                     .child(setting_row(
                         "Tab Bar Layout",
-                        Some("Choose between top horizontal bar or left vertical sidebar"),
+                        Some("In Borderless mode, use Show Top Bar under Shortcuts"),
                         tab_layout_ctrl,
                         true,
                     )),
@@ -1937,6 +1932,35 @@ impl AtlasView {
         // ==========================================
 
         let def_map = default_shortcuts();
+        let ref_keycap_bg = if is_dark { rgba(0xFFFFFF12) } else { rgba(0x0000000C) };
+        let ref_keycap_border = if is_dark { rgba(0xFFFFFF1E) } else { rgba(0x00000014) };
+
+        let shortcut_row = || {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .min_h(px(40.0))
+                .px(px(16.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(theme.hairline)
+        };
+
+        let shortcut_keycap = || {
+            div()
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .border_1()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+        };
 
         let render_shortcut_row = |idx: usize, action: &'static str| -> AnyElement {
             let current_chord = self.get_shortcut(action);
@@ -1952,7 +1976,9 @@ impl AtlasView {
                     .shortcuts
                     .iter()
                     .find(|(act, ch)| {
-                        act.as_str() != action && ch.as_str() == current_chord.as_str()
+                        act.as_str() != action
+                            && ch.as_str() == current_chord.as_str()
+                            && shortcut_scopes_overlap(action, act)
                     })
                     .map(|(act, _)| action_display_name(act))
             };
@@ -1961,25 +1987,16 @@ impl AtlasView {
             let clear_action_str = action_str.clone();
             let def_str = default_chord.clone();
 
-            let mut row = div()
-                .id(ElementId::named_usize("shortcut-row", idx))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(18.0))
-                .py(px(14.0))
-                .border_b_1()
-                .border_color(theme.hairline);
+            let mut row = shortcut_row().id(ElementId::named_usize("shortcut-row", idx));
 
             let mut left_col = div()
                 .flex()
                 .flex_col()
+                .min_w(px(0.0))
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(13.0))
                         .text_color(sc_label)
                         .child(action_display_name(action)),
                 );
@@ -1995,7 +2012,7 @@ impl AtlasView {
             row = row.child(left_col);
 
             let keycap_text = if is_recording {
-                "Press keys… (Esc to cancel)".to_string()
+                "Press keys…".to_string()
             } else if is_unbound {
                 "None".to_string()
             } else {
@@ -2006,20 +2023,16 @@ impl AtlasView {
                 Rgba { a: 0.22, ..theme.accent }
             } else if is_custom && !is_unbound {
                 Rgba { a: 0.12, ..theme.accent }
-            } else if is_dark {
-                rgba(0xFFFFFF12)
             } else {
-                rgba(0x0000000C)
+                ref_keycap_bg
             };
 
             let keycap_border = if is_recording {
                 theme.accent
             } else if is_custom && !is_unbound {
                 Rgba { a: 0.35, ..theme.accent }
-            } else if is_dark {
-                rgba(0xFFFFFF1E)
             } else {
-                rgba(0x00000014)
+                ref_keycap_border
             };
 
             let keycap_fg = if is_recording || (is_custom && !is_unbound) {
@@ -2035,6 +2048,7 @@ impl AtlasView {
             let mut right_col = div()
                 .flex()
                 .flex_row()
+                .flex_none()
                 .items_center()
                 .gap(px(8.0));
 
@@ -2042,7 +2056,7 @@ impl AtlasView {
                 right_col = right_col.child(
                     div()
                         .id(ElementId::named_usize("reset-shortcut", idx))
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .text_color(sc_desc)
                         .cursor_pointer()
                         .hover(move |s| s.text_color(sc_label))
@@ -2059,7 +2073,7 @@ impl AtlasView {
                 right_col = right_col.child(
                     div()
                         .id(ElementId::named_usize("clear-shortcut", idx))
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .text_color(sc_desc)
                         .cursor_pointer()
                         .hover(move |s| s.text_color(sc_label))
@@ -2073,19 +2087,10 @@ impl AtlasView {
             }
 
             right_col = right_col.child(
-                div()
+                shortcut_keycap()
                     .id(ElementId::named_usize("keycap-btn", idx))
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
                     .bg(keycap_bg)
-                    .border_1()
                     .border_color(keycap_border)
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(keycap_fg)
                     .cursor_pointer()
                     .hover(move |s| s.opacity(0.85))
@@ -2106,8 +2111,10 @@ impl AtlasView {
             ACTION_NEXT_TAB,
             ACTION_PREV_TAB,
             ACTION_TOGGLE_SIDEBAR,
+            ACTION_SHOW_TOP_BAR,
             ACTION_OPEN_SETTINGS,
             ACTION_PALETTE,
+            ACTION_PROFILE_MENU,
             ACTION_FULLSCREEN,
             ACTION_NEXT_THEME,
             ACTION_PREV_THEME,
@@ -2118,40 +2125,8 @@ impl AtlasView {
             tab_window_card = tab_window_card.child(render_shortcut_row(100 + i, act));
         }
 
-        let shell_actions = [
-            ACTION_PROFILE_MENU,
-            ACTION_NEW_TAB_WSL,
-            ACTION_NEW_TAB_POWERSHELL,
-            ACTION_NEW_TAB_CMD,
-            ACTION_NEW_TAB_GITBASH,
-            ACTION_NEW_TAB_OPENCODE,
-        ];
-        let mut shell_card = card().child(section_header("SHELLS & PROFILES (QUICK LAUNCH)"));
-        for (i, &act) in shell_actions.iter().enumerate() {
-            shell_card = shell_card.child(render_shortcut_row(150 + i, act));
-        }
-
-        let ref_keycap_bg = if is_dark {
-            rgba(0xFFFFFF12)
-        } else {
-            rgba(0x0000000C)
-        };
-        let ref_keycap_border = if is_dark {
-            rgba(0xFFFFFF1E)
-        } else {
-            rgba(0x00000014)
-        };
-
         let render_reference_row = |desc: &'static str, keycaps: &'static str| {
-            div()
-                .h(px(40.0))
-                .px(px(16.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(theme.hairline)
+            shortcut_row()
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -2159,42 +2134,19 @@ impl AtlasView {
                         .child(desc),
                 )
                 .child(
-                    div()
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
+                    shortcut_keycap()
                         .bg(ref_keycap_bg)
-                        .border_1()
                         .border_color(ref_keycap_border)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(sc_label)
                         .child(keycaps),
                 )
         };
 
-        let mut built_in_card = card().child(section_header("BUILT-IN SHORTCUTS & LINUX TILING"));
-        let built_in_list: [(&'static str, &'static str); 17] = [
-            ("New Window", "Ctrl+Shift+N"),
-            ("New Tab (Default Shell)", "Ctrl+T"),
-            ("Close Tab / Pane", "Alt+W / Ctrl+W"),
-            ("New WSL (Linux) Tab", "Ctrl+Shift+2"),
-            ("New PowerShell Tab", "Ctrl+Shift+1"),
-            ("Command Palette / Shell Switcher", "Ctrl+K / Ctrl+Shift+P"),
-            ("Cycle Theme Preset (Forward)", "Alt+T / Ctrl+Shift+T"),
-            ("Cycle Theme Preset (Backward)", "Alt+Shift+T"),
-            ("Toggle Dark / Light Mode", "Ctrl+Shift+L"),
-            ("Tiling: Split Vertical (Columns)", "Alt+Enter"),
-            ("Tiling: Split Horizontal (Rows)", "Alt+D"),
-            ("Tiling: Toggle Layout (Cols ↔ Rows)", "Alt+Space"),
-            ("Tiling: Spatial Navigate Panes", "Alt+Left / Right / Up / Down (or H,J,K,L)"),
-            ("Tiling: Resize Active Pane (5%)", "Alt+Shift+Arrows (or drag divider)"),
-            ("Tiling: Zoom / Maximize Pane", "Alt+Z"),
-            ("Next / Previous Tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
-            ("Find / Search in Buffer", "Ctrl+F"),
+        let mut built_in_card = card().child(section_header("BUILT-IN TILING SHORTCUTS"));
+        let built_in_list = [
+            ("Toggle Split Layout", "Alt+Space"),
+            ("Focus Pane Above / Below", "Alt+Up / Alt+Down (or Alt+K / Alt+J)"),
+            ("Resize Active Pane (5%)", "Alt+Shift+Arrows"),
         ];
         for (label, keycap) in built_in_list {
             built_in_card = built_in_card.child(render_reference_row(label, keycap));
@@ -2277,7 +2229,6 @@ impl AtlasView {
                     )),
             )
             .child(tab_window_card)
-            .child(shell_card)
             .child(built_in_card)
             .child(split_pane_card)
             .child(scroll_card)
@@ -2338,9 +2289,10 @@ impl AtlasView {
                             false,
                             theme,
                             move |view, cx| {
-                                view.settings_open = false;
-                                view.write_to_shell(format!("{cmd_text}\r").as_bytes());
-                                cx.notify();
+                                if view.show_active_terminal(cx) {
+                                    view.write_to_shell(format!("{cmd_text}\r").as_bytes());
+                                    cx.notify();
+                                }
                             },
                             cx,
                         ))
@@ -3855,10 +3807,11 @@ impl AtlasView {
             .min_h(px(0.0))
             .overflow_hidden()
             .track_focus(&self.settings_focus)
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
                 if let Some(ref action) = view.recording_shortcut.clone() {
                     if event.keystroke.key == "escape" {
                         view.recording_shortcut = None;
+                        cx.stop_propagation();
                         cx.notify();
                         return;
                     }
@@ -3866,6 +3819,7 @@ impl AtlasView {
                         view.app_settings.shortcuts.insert(action.clone(), chord);
                         view.recording_shortcut = None;
                         view.sync_and_save_settings();
+                        cx.stop_propagation();
                         cx.notify();
                         return;
                     }
@@ -3878,19 +3832,11 @@ impl AtlasView {
                     }
                     return;
                 }
-                if let Some(chord) = format_keystroke_chord(&event.keystroke) {
-                    if chord == view.get_shortcut(ACTION_OPEN_SETTINGS) {
-                        view.settings_open = false;
-                        view.settings_search_query.clear();
-                        view.settings_search_active = false;
-                        window.focus(&view.focus);
-                        cx.notify();
-                        return;
-                    }
-                }
-
                 // Keyboard scrolling for settings page
-                if !view.settings_search_active && view.recording_shortcut.is_none() {
+                let modifiers = event.keystroke.modifiers;
+                if !view.settings_search_active && view.recording_shortcut.is_none()
+                    && !modifiers.control && !modifiers.alt && !modifiers.platform
+                {
                     let key = event.keystroke.key.to_lowercase();
                     let max_scroll = f32::from(view.settings_scroll_handle.max_offset().height);
                     let view_h = f32::from(view.settings_scroll_handle.bounds().size.height).max(300.0);
@@ -3901,8 +3847,8 @@ impl AtlasView {
                             "pagedown" | "page_down" => Some((current_top + view_h * 0.75).min(max_scroll)),
                             "home" => Some(0.0),
                             "end" => Some(max_scroll),
-                            "up" if !event.keystroke.modifiers.control => Some((current_top - 60.0).max(0.0)),
-                            "down" if !event.keystroke.modifiers.control => Some((current_top + 60.0).min(max_scroll)),
+                            "up" => Some((current_top - 60.0).max(0.0)),
+                            "down" => Some((current_top + 60.0).min(max_scroll)),
                             _ => None,
                         };
                         if let Some(top) = new_top {

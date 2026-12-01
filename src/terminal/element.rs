@@ -62,49 +62,70 @@ struct CellStyle {
 struct Run {
     bytes: usize,
     cells: usize,
+    source_cells: usize,
     style: CellStyle,
-    is_wide: bool,
+    ends_wide: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellStart {
+    byte: usize,
+    column: usize,
 }
 
 #[derive(Default)]
 struct Row {
     text: String,
+    cell_starts: Vec<CellStart>,
     runs: Vec<Run>,
+    pending_wide_spacer: bool,
     has_letter_motion: bool,
 }
 
 impl Row {
     fn extend_wide_cell(&mut self) -> bool {
-        let Some(run) = self.runs.last_mut().filter(|run| run.is_wide && run.cells == 1) else {
+        if !std::mem::take(&mut self.pending_wide_spacer) {
             return false;
-        };
-        run.cells += 1;
+        }
+        self.runs.last_mut().expect("completing a wide cell").cells += 1;
         true
     }
 
-    fn push_cell(&mut self, ch: char, zerowidth: &[char], is_wide: bool, style: CellStyle) {
+    fn push_cell(
+        &mut self,
+        column: usize,
+        ch: char,
+        zerowidth: &[char],
+        is_wide: bool,
+        style: CellStyle,
+    ) {
         let start = self.text.len();
+        let joins_previous = self.text.ends_with('\u{200d}');
+        self.cell_starts.push(CellStart { byte: start, column });
+        self.pending_wide_spacer = is_wide;
         self.text.push(ch);
         self.text.extend(zerowidth.iter().copied());
         let bytes = self.text.len() - start;
 
-        // Keep wide cells intact, including their combining marks. Ordinary
-        // text can share a run so the shaper still sees ligature sequences.
-        if !is_wide
-            && !self.has_letter_motion
+        // Keep ordinary wide cells independent. A joiner can carry a shaped
+        // group across cells, so shape those cells together when styles match.
+        if !self.has_letter_motion
             && !matches!(style.class, CharClass::Icon | CharClass::Block)
             && let Some(run) = self.runs.last_mut()
-            && !run.is_wide
             && run.style == style
+            && ((!is_wide && !run.ends_wide) || joins_previous)
         {
             run.bytes += bytes;
             run.cells += 1;
+            run.source_cells += 1;
+            run.ends_wide = is_wide;
         } else {
             self.runs.push(Run {
                 bytes,
                 cells: 1,
+                source_cells: 1,
                 style,
-                is_wide,
+                ends_wide: is_wide,
             });
         }
     }
@@ -131,9 +152,139 @@ fn align_text_baseline(row_top: f32, grid_baseline: Pixels, line: &LineLayout) -
     px(row_top) + (grid_baseline - baseline_from_center(line))
 }
 
+#[derive(Clone, Copy)]
+struct GlyphCluster {
+    origin: Pixels,
+    columns: usize,
+    shift: Pixels,
+}
+
+/// Reuses scratch space for the row's shaped runs.
+#[derive(Default)]
+struct GridAlignment {
+    clusters: Vec<Option<GlyphCluster>>,
+    visual_order: Vec<usize>,
+}
+
+impl GridAlignment {
+    fn place_clusters(
+        &mut self,
+        cells: &[CellStart],
+        end_column: usize,
+        cell_width: Pixels,
+        font_size: Pixels,
+        glyphs: impl Iterator<Item = (usize, Pixels)>,
+    ) {
+        self.clusters.clear();
+        self.clusters.resize(cells.len(), None);
+        self.visual_order.clear();
+        let Some(start) = cells.first() else {
+            return;
+        };
+        let mut cell = 0;
+        for (index, origin) in glyphs {
+            cell = source_cell(cells, start.byte + index, cell);
+            if self.clusters[cell].is_none() {
+                self.clusters[cell] = Some(GlyphCluster {
+                    origin,
+                    columns: 0,
+                    shift: px(0.0),
+                });
+                self.visual_order.push(cell);
+            }
+        }
+
+        // A ligature may claim several cells, and several glyphs may share one
+        // cell. Derive the span from adjacent source clusters before placing
+        // them in the visual order returned by the text shaper.
+        let mut next = end_column;
+        for (cell, cluster) in self.clusters.iter_mut().enumerate().rev() {
+            if let Some(cluster) = cluster {
+                cluster.columns = next - cells[cell].column;
+                next = cells[cell].column;
+            }
+        }
+        let mut column = self.visual_order
+            .first()
+            .filter(|&&cell| cells[cell].column == next)
+            .map_or(0, |_| next - start.column);
+        for &cell in &self.visual_order {
+            if let Some(cluster) = &mut self.clusters[cell] {
+                let next_column = cells.get(cell + 1).map_or(end_column, |next| next.column);
+                // Wide glyphs occupy a stable em-wide region regardless of the selected face.
+                let inset = if next_column - cells[cell].column == 2 {
+                    ((cell_width * cluster.columns - font_size) / 2.0).max(px(0.0))
+                } else {
+                    px(0.0)
+                };
+                cluster.shift = cell_width * column + inset - cluster.origin;
+                column += cluster.columns;
+            }
+        }
+    }
+
+    fn fit(
+        &mut self,
+        line: &LineLayout,
+        cells: &[CellStart],
+        end_column: usize,
+        cell_width: Pixels,
+    ) -> Option<LineLayout> {
+        let start = cells.first()?;
+        let width = cell_width * (end_column - start.column);
+        let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+        self.place_clusters(
+            cells,
+            end_column,
+            cell_width,
+            line.font_size,
+            glyphs.map(|glyph| (glyph.index, glyph.position.x)),
+        );
+
+        let tolerance = px(0.01);
+        if (line.width - width).abs() <= tolerance
+            && self.clusters.iter().flatten().all(|cluster| cluster.shift.abs() <= tolerance)
+        {
+            return None;
+        }
+
+        let mut runs = line.runs.clone();
+        let mut cell = 0;
+        for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+            cell = source_cell(cells, start.byte + glyph.index, cell);
+            if let Some(cluster) = self.clusters[cell] {
+                glyph.position.x += cluster.shift;
+            }
+        }
+        Some(LineLayout {
+            width,
+            font_size: line.font_size,
+            ascent: line.ascent,
+            descent: line.descent,
+            runs,
+            len: line.len,
+        })
+    }
+}
+
+fn source_cell(starts: &[CellStart], index: usize, mut cell: usize) -> usize {
+    if starts[cell].byte > index {
+        return starts.partition_point(|start| start.byte <= index).saturating_sub(1);
+    }
+    while starts.get(cell + 1).is_some_and(|next| next.byte <= index) {
+        cell += 1;
+    }
+    cell
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cell_starts<const N: usize>(bytes: [usize; N]) -> [CellStart; N] {
+        std::array::from_fn(|column| CellStart { byte: bytes[column], column })
+    }
 
     #[test]
     fn fallback_text_uses_the_grid_font_baseline() {
@@ -160,6 +311,39 @@ mod tests {
     }
 
     #[test]
+    fn cell_spacing_keeps_combining_marks_and_ligatures_together() {
+        // A combining mark has its own byte index but shares a cell with A.
+        // The two glyphs at byte 4 are part of a ligature spanning columns 2 and 3.
+        let mut grid = GridAlignment::default();
+        let cells = cell_starts([10, 13, 14, 15, 16]);
+        let glyphs = [(0, 0.0), (1, 3.0), (3, 10.0), (4, 20.0), (4, 26.0), (6, 40.0)];
+        grid.place_clusters(&cells, 5, px(8.0), px(13.0), glyphs.into_iter().map(|(i, x)| (i, px(x))));
+        let glyph_x = glyphs.map(|(i, x)| {
+            px(x) + grid.clusters[source_cell(&cells, cells[0].byte + i, 0)].unwrap().shift
+        });
+        assert_eq!(glyph_x, [0.0, 3.0, 8.0, 16.0, 22.0, 32.0].map(px));
+    }
+
+    #[test]
+    fn right_to_left_clusters_keep_visual_order_and_source_widths() {
+        // The rightmost source cluster is drawn first and owns two cells.
+        let mut grid = GridAlignment::default();
+        let cells = cell_starts([0, 2, 4, 6]);
+        let glyphs = [(4, 0.0), (4, 4.0), (2, 13.0), (0, 24.0)];
+        grid.place_clusters(&cells, 4, px(8.0), px(13.0), glyphs.into_iter().map(|(i, x)| (i, px(x))));
+        let glyph_x = glyphs.map(|(i, x)| px(x) + grid.clusters[source_cell(&cells, i, 0)].unwrap().shift);
+        assert_eq!(glyph_x, [0.0, 4.0, 16.0, 24.0].map(px));
+    }
+
+    #[test]
+    fn wide_glyph_inset_keeps_marks_with_the_base_glyph() {
+        let mut grid = GridAlignment::default();
+        grid.place_clusters(&cell_starts([7]), 2, px(8.0), px(13.0), [(0, px(0.0)), (3, px(6.0))].into_iter());
+        assert_eq!(grid.clusters[0].unwrap().shift, px(1.5));
+        assert_eq!(grid.clusters[0].unwrap().columns, 2);
+    }
+
+    #[test]
     fn wide_cells_keep_their_marks_and_leave_following_text_on_the_grid() {
         let text = CellStyle {
             fg: rgba(0xffffffff),
@@ -179,15 +363,15 @@ mod tests {
         };
         let mut row = Row::default();
         assert!(!row.extend_wide_cell());
-        row.push_cell('A', &[], false, text);
+        row.push_cell(0, 'A', &[], false, text);
         assert!(!row.extend_wide_cell());
-        row.push_cell('中', &['\u{fe00}'], true, wide);
+        row.push_cell(1, '中', &['\u{fe00}'], true, wide);
         assert!(row.extend_wide_cell());
         assert!(!row.extend_wide_cell());
-        row.push_cell('文', &[], true, wide);
+        row.push_cell(3, '文', &[], true, wide);
         assert!(row.extend_wide_cell());
-        row.push_cell('-', &[], false, text);
-        row.push_cell('>', &[], false, text);
+        row.push_cell(5, '-', &[], false, text);
+        row.push_cell(6, '>', &[], false, text);
 
         let mut byte = 0;
         let mut col = 0;
@@ -206,6 +390,45 @@ mod tests {
             runs,
             [(0, 1, "A"), (1, 2, "中\u{fe00}"), (3, 2, "文"), (5, 2, "->")]
         );
+        let starts: Vec<_> = row.cell_starts.iter().map(|cell| (cell.byte, cell.column)).collect();
+        assert_eq!(starts, [(0, 0), (1, 1), (7, 3), (10, 5), (11, 6)]);
+
+        use alacritty_terminal::{
+            Term, event::VoidListener, term::Config, vte::ansi::Processor,
+        };
+        let mut term = Term::new(
+            Config::default(),
+            &crate::session::TermSize { cols: 20, rows: 4 },
+            VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, "👩\u{200d}💻".as_bytes());
+        let content = term.renderable_content();
+        let end_column = content.cursor.point.column.0;
+        let mut joined = Row::default();
+        for indexed in content.display_iter.take_while(|cell| cell.point.column.0 < end_column) {
+            let cell = indexed.cell;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && joined.extend_wide_cell() {
+                continue;
+            }
+            joined.push_cell(
+                indexed.point.column.0,
+                cell.c,
+                cell.zerowidth().unwrap_or_default(),
+                cell.flags.contains(Flags::WIDE_CHAR),
+                wide,
+            );
+        }
+        assert_eq!(joined.text, "👩\u{200d}💻");
+        assert_eq!(joined.runs.len(), 1);
+        assert_eq!(joined.runs[0].source_cells, 2);
+        assert_eq!(joined.runs[0].cells, end_column);
+
+        let mut grid = GridAlignment::default();
+        grid.place_clusters(
+            &joined.cell_starts, end_column, px(8.0), px(13.0), [(0, px(0.0))].into_iter(),
+        );
+        assert_eq!(grid.clusters[0].unwrap().columns, end_column);
     }
 }
 
@@ -489,7 +712,7 @@ impl Element for TerminalElement {
                     class,
                 };
 
-                row.push_cell(ch, cell.zerowidth().unwrap_or_default(), is_wide, style);
+                row.push_cell(col, ch, cell.zerowidth().unwrap_or_default(), is_wide, style);
             }
             let last_content_row = rows.iter().rposition(|r| {
                 !r.text.trim().is_empty() || r.runs.iter().any(|run| run.style.bg != default_bg)
@@ -926,16 +1149,19 @@ impl Element for TerminalElement {
             });
         }
 
+        let mut grid_alignment = GridAlignment::default();
         for (row_index, row) in rows.iter().enumerate() {
             let y0 = top + cell_height * row_index as f32 + self.subpixel_y;
             let x = |col: usize| left + cell_width * col as f32;
             let mut byte = 0usize;
-            let mut col = 0usize;
+            let mut cell = 0usize;
             for run in &row.runs {
                 let text = &row.text[byte..byte + run.bytes];
-                let start_col = col;
+                let cells = &row.cell_starts[cell..cell + run.source_cells];
+                let start_col = cells[0].column;
+                let end_col = start_col + run.cells;
                 byte += run.bytes;
-                col += run.cells;
+                cell += run.source_cells;
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -956,7 +1182,7 @@ impl Element for TerminalElement {
                     r >= screen_row
                         && r < screen_row + img.rows as i32
                         && start_col < img.col + img.cols
-                        && col > img.col
+                        && end_col > img.col
                 });
                 if covered_by_image {
                     continue;
@@ -1018,11 +1244,11 @@ impl Element for TerminalElement {
                     CharClass::Icon => icon_font(),
                     _ => self.font.clone(),
                 };
-                if style.bold {
-                    font = font.bold();
-                }
                 if style.italic {
                     font = font.italic();
+                }
+                if style.bold {
+                    font = font.bold();
                 }
                 let is_wavy = style.undercurl && !style.is_link;
                 let ul_color = style.underline_color.unwrap_or(style.fg);
@@ -1041,29 +1267,22 @@ impl Element for TerminalElement {
                         color: Some(style.fg.into()),
                     }),
                 };
-                // Keep GPUI's per-cell snapping for narrow symbol runs.
-                let force = (!run.is_wide
-                    && style.class != CharClass::Text
-                    && text.chars().count() == run.cells)
-                    .then_some(px(cell_width));
-                let line = text_system.shape_line(
+                let mut line = text_system.shape_line(
                     SharedString::new(text),
                     font_size,
                     &[text_run],
-                    force,
+                    None,
                 );
-                let wide_offset = if run.is_wide && run.cells > 1 {
-                    ((cell_width * run.cells as f32 - f32::from(line.width)) * 0.5).max(0.0)
-                } else {
-                    0.0
-                };
+                if let Some(layout) = grid_alignment.fit(&line, cells, end_col, px(cell_width)) {
+                    *line = std::sync::Arc::new(layout);
+                }
                 let text_y = if style.class == CharClass::Icon {
                     px(y0 + dy)
                 } else {
                     align_text_baseline(y0 + dy, grid_baseline, &line)
                 };
                 let _ = line.paint(
-                    point(px(x0 + wide_offset), text_y),
+                    point(px(x0), text_y),
                     px(cell_height),
                     window,
                     cx,

@@ -374,11 +374,12 @@ impl AtlasView {
             });
         }
 
-        if self
+        let hovered_link = self
             .hovered_link
             .as_ref()
-            .map_or(false, |(p, _)| *p == pane_ix)
-        {
+            .filter(|(epoch, _)| *epoch == pane.epoch)
+            .map(|(_, link)| link);
+        if hovered_link.is_some() {
             cell = cell.cursor_pointer();
         }
 
@@ -446,24 +447,19 @@ impl AtlasView {
                         }
                     }
 
-                    // Ctrl+Click opens URL at clicked grid point
+                    // Ctrl+Click uses the same hit test as link hover.
                     if event.modifiers.control {
-                        if let Some((pt, _)) = view.point_from_mouse(event.position, pane_down) {
-                            if let Some(tab) = view.tabs.get(view.active) {
-                                if let Some(pane) = tab.panes.get(pane_down) {
-                                    let detected = crate::url::find_url_at_point(&pane.session.borrow().term, pt);
-                                    if let Some(detected) = detected {
-                                        let cwd = pane.cwd.clone();
-                                        view.mouse_down_pane = None;
-                                        view.open_with_editor(
-                                            move |settings| crate::url::open_target(&detected.url, settings, cwd.as_deref()),
-                                            window,
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
+                        if let Some(pane) = view.active_tab().and_then(|tab| tab.panes.get(pane_down))
+                            && let Some(detected) = Self::link_at_mouse(pane, event.position)
+                        {
+                            let cwd = pane.cwd.clone();
+                            view.mouse_down_pane = None;
+                            view.open_with_editor(
+                                move |settings| crate::url::open_target(&detected.url, settings, cwd.as_deref()),
+                                window,
+                                cx,
+                            );
+                            return;
                         }
                     }
                     if !event.modifiers.shift {
@@ -784,19 +780,6 @@ impl AtlasView {
                         }
                     }
                 }
-                // Hovered hyperlink check
-                if let Some((pt, _)) = view.point_from_mouse(event.position, pane_move) {
-                    if let Some(tab) = view.tabs.get(view.active) {
-                        if let Some(p) = tab.panes.get(pane_move) {
-                            let link = crate::url::find_url_at_point(&p.session.borrow().term, pt);
-                            let new_target = link.map(|l| (pane_move, l));
-                            if view.hovered_link != new_target {
-                                view.hovered_link = new_target;
-                                cx.notify();
-                            }
-                        }
-                    }
-                }
                 // Text selection drag
                 if view.mouse_down_pane == Some(pane_move) {
                     if let Some(start_pt) = view.mouse_down_point {
@@ -987,13 +970,7 @@ impl AtlasView {
                 scrollbar_opacity: self.scrollbar_opacity,
                 scrollbar_dragging: self.scrollbar_drag.as_ref().map_or(false, |d| d.pane_ix == pane_ix),
                 scrollbar_mode: self.app_settings.scrollbar_mode.clone(),
-                hovered_link: self.hovered_link.as_ref().and_then(|(p, hl)| {
-                    if *p == pane_ix {
-                        Some(hl.clone())
-                    } else {
-                        None
-                    }
-                }),
+                hovered_link: hovered_link.cloned(),
                 search_matches: if self.search_open {
                     self.search_matches.clone()
                 } else {

@@ -798,28 +798,32 @@ impl AtlasView {
                 window.focus(&self.focus);
             }
             Command::SplitPane => {
-                self.settings_open = false;
-                self.split_active(SplitAxis::Columns, cx);
-                window.focus(&self.focus);
+                if self.show_active_terminal(cx) {
+                    self.split_active(SplitAxis::Columns, cx);
+                }
+                self.focus_main(window);
             }
             Command::SplitPaneDown => {
-                self.settings_open = false;
-                self.split_active(SplitAxis::Rows, cx);
-                window.focus(&self.focus);
+                if self.show_active_terminal(cx) {
+                    self.split_active(SplitAxis::Rows, cx);
+                }
+                self.focus_main(window);
             }
             Command::SplitPaneWsl => {
-                self.settings_open = false;
                 if let Some(profile) = self.user_profile.preferred_distro() {
-                    self.split_active_profile(SplitAxis::Columns, profile, cx);
+                    if self.show_active_terminal(cx) {
+                        self.split_active_profile(SplitAxis::Columns, profile, cx);
+                    }
                 }
-                window.focus(&self.focus);
+                self.focus_main(window);
             }
             Command::SplitPaneDownWsl => {
-                self.settings_open = false;
                 if let Some(profile) = self.user_profile.preferred_distro() {
-                    self.split_active_profile(SplitAxis::Rows, profile, cx);
+                    if self.show_active_terminal(cx) {
+                        self.split_active_profile(SplitAxis::Rows, profile, cx);
+                    }
                 }
-                window.focus(&self.focus);
+                self.focus_main(window);
             }
             Command::FocusNextPane => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -852,19 +856,16 @@ impl AtlasView {
                 self.focus_main(window);
             }
             Command::CloseTab => {
-                let index = self.active;
-                self.close_tab(index, cx);
+                if let Some(tab) = self.selected_tab() {
+                    self.close_workspace_tab(tab, cx);
+                }
                 self.focus_main(window);
             }
             Command::NextTab => {
-                self.cycle(1);
-                window.focus(&self.focus);
-                cx.notify();
+                self.cycle(1, window, cx);
             }
             Command::PrevTab => {
-                self.cycle(-1);
-                window.focus(&self.focus);
-                cx.notify();
+                self.cycle(-1, window, cx);
             }
             Command::RestartTab => {
                 let index = self.active;
@@ -922,11 +923,8 @@ impl AtlasView {
                 self.focus_main(window);
             }
             Command::OpenSettings => {
-                self.settings_tab_open = true;
-                self.settings_open = true;
                 self.profile_menu = false;
-                window.focus(&self.settings_focus);
-                cx.notify();
+                self.open_settings_tab(window, cx);
             }
             Command::FontInc => {
                 let cur = self.active_font_size();

@@ -14,3 +14,9 @@ pub mod fallback;
 pub use fallback as rounded_corners;
 
 pub use rounded_corners::send_desktop_notification;
+
+#[derive(Default)]
+pub(crate) struct WindowMoveResize {
+    pub active: bool,
+    pub completed: u32,
+}

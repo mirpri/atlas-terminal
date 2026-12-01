@@ -13,23 +13,23 @@ use crate::config::{
     default_shortcuts, format_keystroke_chord, ACTION_CLEAR_SCROLLBACK,
     ACTION_CLOSE_TAB, ACTION_COPY, ACTION_FIND, ACTION_FOCUS_NEXT_PANE, ACTION_FOCUS_PREV_PANE,
     ACTION_FULLSCREEN, ACTION_NEW_TAB, ACTION_NEW_WINDOW, ACTION_NEXT_TAB, ACTION_OPEN_SETTINGS, ACTION_OPEN_URL_PICKER,
-    ACTION_PALETTE, ACTION_PASTE, ACTION_PREV_TAB, ACTION_SCROLL_LINE_DOWN, ACTION_SCROLL_LINE_UP,
+    ACTION_PALETTE, ACTION_PASTE, ACTION_PREV_TAB, ACTION_SHOW_TOP_BAR, ACTION_SCROLL_LINE_DOWN, ACTION_SCROLL_LINE_UP,
     ACTION_SCROLL_PAGE_DOWN, ACTION_SCROLL_PAGE_UP,
     ACTION_SCROLL_TO_BOTTOM, ACTION_SCROLL_TO_TOP, ACTION_SELECT_ALL, ACTION_SPLIT_HORIZONTAL,
-    ACTION_SPLIT_VERTICAL, ACTION_TOGGLE_MAXIMIZE, ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_THEME,
+    ACTION_SPLIT_VERTICAL, ACTION_TOGGLE_MAXIMIZE, ACTION_TOGGLE_SIDEBAR,
     ACTION_NEXT_THEME, ACTION_PREV_THEME, ACTION_TOGGLE_DARK_LIGHT, ACTION_ZOOM_IN,
-    ACTION_ZOOM_OUT, ACTION_ZOOM_RESET, ACTION_PROFILE_MENU, ACTION_NEW_TAB_WSL, ACTION_NEW_TAB_POWERSHELL,
-    ACTION_NEW_TAB_CMD, ACTION_NEW_TAB_GITBASH, ACTION_NEW_TAB_OPENCODE, ACTION_NEW_TAB_ANTIGRAVITY,
+    ACTION_ZOOM_OUT, ACTION_ZOOM_RESET, ACTION_PROFILE_MENU,
 };
 use crate::keymap;
 use crate::session::Profile;
 use crate::theme::Theme;
+use crate::url::DetectedUrl;
 use crate::workspace::{Pane, SplitAxis};
 
 use super::AtlasView;
 
 impl AtlasView {
-    pub(crate) fn paste_text(&self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(pane) = self.active_pane() else {
             return;
         };
@@ -49,23 +49,18 @@ impl AtlasView {
             bytes.extend_from_slice(b"\x1b[201~");
         }
         pane.session.borrow_mut().write_bytes(&bytes);
+        if !text.is_empty() {
+            self.dismiss_borderless_top_bar(cx);
+        }
         cx.notify();
     }
 
-    pub(crate) fn paste(&self, cx: &mut Context<Self>) {
+    pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(item) = cx.read_from_clipboard() {
             if let Some(text) = item.text() {
                 self.paste_text(&text, cx);
             }
         }
-    }
-
-    pub(crate) fn cycle(&mut self, delta: i32) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let len = self.tabs.len() as i32;
-        self.active = ((self.active as i32 + delta).rem_euclid(len)) as usize;
     }
 
     /// Toggle between Dark and Light mode.
@@ -377,6 +372,58 @@ impl AtlasView {
         Some((Point::new(line, Column(col)), side))
     }
 
+    pub(super) fn link_at_mouse(pane: &Pane, position: gpui::Point<Pixels>) -> Option<DetectedUrl> {
+        let session = pane.session.borrow();
+        let (left, top, cell_width, cell_height) = session.grid_bounds?;
+        let x = f32::from(position.x) - left;
+        let y = f32::from(position.y) - top;
+        // Selection can clamp to the nearest cell. Link hit-testing must stay inside the grid.
+        if !(0.0..cell_width * session.cols as f32).contains(&x)
+            || !(0.0..cell_height * session.rows as f32).contains(&y)
+        {
+            return None;
+        }
+
+        let col = (x / cell_width).floor() as usize;
+        let row = (y / cell_height).floor() as i32;
+        let offset = session.term.grid().display_offset() as i32;
+        crate::url::find_url_at_point(&session.term, Point::new(Line(row - offset), Column(col)))
+    }
+
+    pub(super) fn update_link_hover(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        control: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !control || self.settings_open || self.about_open || self.palette_open
+            || self.profile_menu || self.rename_open || self.pending_close_window
+            || self.pending_close_tab.is_some()
+        {
+            self.clear_link_hover(cx);
+            return;
+        }
+
+        let target = self.active_tab().and_then(|tab| {
+            tab.panes.iter().enumerate().find_map(|(index, pane)| {
+                if pane.closing || (tab.maximized && index != tab.active_pane) {
+                    return None;
+                }
+                Self::link_at_mouse(pane, position).map(|link| (pane.epoch, link))
+            })
+        });
+        if self.hovered_link != target {
+            self.hovered_link = target;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_link_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hovered_link.take().is_some() {
+            cx.notify();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn handle_terminal_right_click(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let copy_text = if let Some(pane) = self.active_pane() {
@@ -579,12 +626,6 @@ impl AtlasView {
             return;
         }
 
-        // Clear hovered link if control is released
-        if self.hovered_link.is_some() && !modifiers.control {
-            self.hovered_link = None;
-            cx.notify();
-        }
-
         if key == "escape" || key == "esc" {
             if self.search_open {
                 self.close_search(window, cx);
@@ -648,85 +689,72 @@ impl AtlasView {
         // Dynamic shortcuts matching
         if let Some(chord) = format_keystroke_chord(ks) {
             if chord == self.get_shortcut(ACTION_OPEN_SETTINGS) {
-                self.settings_open = !self.settings_open;
-                if self.settings_open {
-                    self.settings_tab_open = true;
-                    // Keep active settings tab and scroll position
-                    window.focus(&self.settings_focus);
-                } else {
-                    window.focus(&self.focus);
-                }
-                cx.notify();
+                self.open_settings_tab(window, cx);
                 return;
             }
 
-            if !self.settings_open {
-                // Palette first: Ctrl+K must always open the command palette,
-                // even if a user remapped it onto another action's chord.
-                if chord == self.get_shortcut(ACTION_PALETTE) || chord == "ctrl+k" || chord == "ctrl+shift+p" {
-                    self.open_palette(window, cx);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_FIND) || chord == "ctrl+f" {
-                    self.open_search(window, cx);
-                    return;
-                }
-                if self.app_settings.tab_bar_position == "sidebar" && (chord == self.get_shortcut(ACTION_TOGGLE_SIDEBAR) || chord == "ctrl+b") {
+            if chord == self.get_shortcut(ACTION_PALETTE) || chord == "ctrl+k" || chord == "ctrl+shift+p" {
+                self.open_palette(window, cx);
+                return;
+            }
+            if chord == "ctrl+tab" || chord == "ctrl+shift+]" || chord == "ctrl+pagedown" || chord == self.get_shortcut(ACTION_NEXT_TAB) {
+                self.cycle(1, window, cx);
+                return;
+            }
+            if chord == "ctrl+shift+tab" || chord == "ctrl+shift+[" || chord == "ctrl+pageup" || chord == self.get_shortcut(ACTION_PREV_TAB) {
+                self.cycle(-1, window, cx);
+                return;
+            }
+            if chord == "ctrl+t" || chord == self.get_shortcut(ACTION_NEW_TAB) {
+                self.new_tab(self.get_default_profile(), cx);
+                self.focus_main(window);
+                return;
+            }
+            if chord == "ctrl+w" || chord == "ctrl+shift+w" || chord == "alt+w" || chord == "alt+q" || chord == self.get_shortcut(ACTION_CLOSE_TAB) {
+                self.close_pane(cx);
+                self.focus_main(window);
+                return;
+            }
+
+            if !self.settings_open && (chord == self.get_shortcut(ACTION_FIND) || chord == "ctrl+f") {
+                self.open_search(window, cx);
+                return;
+            }
+            match self.app_settings.tab_bar_position.as_str() {
+                "sidebar" if chord == self.get_shortcut(ACTION_TOGGLE_SIDEBAR) => {
                     self.cycle_sidebar_mode(cx);
                     return;
                 }
-                // Browser & Kitty tab navigation chords:
-                if chord == "ctrl+tab" || chord == "ctrl+shift+]" || chord == "ctrl+pagedown" || chord == self.get_shortcut(ACTION_NEXT_TAB) {
-                    self.cycle(1);
-                    self.trigger_island_hud(cx);
+                "borderless" if chord == self.get_shortcut(ACTION_SHOW_TOP_BAR) => {
+                    self.reveal_borderless_top_bar(cx);
                     cx.notify();
                     return;
                 }
-                if chord == "ctrl+shift+tab" || chord == "ctrl+shift+[" || chord == "ctrl+pageup" || chord == self.get_shortcut(ACTION_PREV_TAB) {
-                    self.cycle(-1);
-                    self.trigger_island_hud(cx);
-                    cx.notify();
-                    return;
-                }
+                _ => {}
+            }
+
+            if !self.settings_open {
                 // New Window (Ctrl+Shift+N):
                 if chord == "ctrl+shift+n" || chord == self.get_shortcut(ACTION_NEW_WINDOW) {
                     self.new_window(cx);
                     return;
                 }
-                // Browser & Terminal new tab (Ctrl+T):
-                if chord == "ctrl+t" || chord == self.get_shortcut(ACTION_NEW_TAB) {
-                    let prof = self.get_default_profile();
-                    self.new_tab(prof, cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
-                    return;
-                }
                 // Next Theme preset (Alt+T / Ctrl+Shift+T):
                 if chord == "alt+t" || chord == "ctrl+shift+t" || chord == self.get_shortcut(ACTION_NEXT_THEME) {
                     self.next_theme(cx);
-                    self.trigger_island_hud(cx);
                     return;
                 }
                 // Previous Theme preset (Alt+Shift+T):
                 if chord == "alt+shift+t" || chord == self.get_shortcut(ACTION_PREV_THEME) {
                     self.prev_theme(cx);
-                    self.trigger_island_hud(cx);
                     return;
                 }
                 // Toggle Dark / Light mode (Ctrl+Shift+L / Alt+Shift+D):
                 if chord == "ctrl+shift+l"
                     || chord == "alt+shift+d"
                     || chord == self.get_shortcut(ACTION_TOGGLE_DARK_LIGHT)
-                    || (chord == self.get_shortcut(ACTION_TOGGLE_THEME) && chord != "alt+t" && chord != "ctrl+shift+t")
                 {
                     self.toggle_theme(cx);
-                    self.trigger_island_hud(cx);
-                    return;
-                }
-                if chord == "ctrl+w" || chord == "ctrl+shift+w" || chord == "alt+w" || chord == "alt+q" || chord == self.get_shortcut(ACTION_CLOSE_TAB) {
-                    self.close_pane(cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
                     return;
                 }
                 // Linux Tiling & Kitty split pane chords (Alt+Enter / Alt+V / Ctrl+Shift+Enter / Ctrl+Shift+E):
@@ -738,7 +766,6 @@ impl AtlasView {
                     || (modifiers.alt && (key == "enter" || key == "return" || key == "\r" || key == "\n"));
                 if is_split_vertical {
                     self.split_active(SplitAxis::Columns, cx);
-                    self.trigger_island_hud(cx);
                     self.focus_main(window);
                     return;
                 }
@@ -751,14 +778,12 @@ impl AtlasView {
                     || (modifiers.alt && (key == "d" || key == "D"));
                 if is_split_horizontal {
                     self.split_active(SplitAxis::Rows, cx);
-                    self.trigger_island_hud(cx);
                     self.focus_main(window);
                     return;
                 }
                 // Tiling layout axis toggle (Columns ↔ Rows):
                 if chord == "alt+space" || chord == "alt+s" || chord == "ctrl+shift+\\" || chord == "ctrl+\\" {
                     self.toggle_split_axis(cx);
-                    self.trigger_island_hud(cx);
                     self.focus_main(window);
                     return;
                 }
@@ -816,7 +841,6 @@ impl AtlasView {
                     if let Some(tab) = self.tabs.get_mut(self.active) {
                         if tab.panes.len() > 1 {
                             tab.tile_tree.adjust_active_ratio(tab.active_pane, -0.05);
-                            self.trigger_island_hud(cx);
                             cx.notify();
                             return;
                         }
@@ -826,7 +850,6 @@ impl AtlasView {
                     if let Some(tab) = self.tabs.get_mut(self.active) {
                         if tab.panes.len() > 1 {
                             tab.tile_tree.adjust_active_ratio(tab.active_pane, 0.05);
-                            self.trigger_island_hud(cx);
                             cx.notify();
                             return;
                         }
@@ -836,7 +859,6 @@ impl AtlasView {
                     if let Some(tab) = self.tabs.get_mut(self.active) {
                         if tab.panes.len() > 1 {
                             tab.tile_tree.adjust_active_ratio(tab.active_pane, -0.05);
-                            self.trigger_island_hud(cx);
                             cx.notify();
                             return;
                         }
@@ -846,7 +868,6 @@ impl AtlasView {
                     if let Some(tab) = self.tabs.get_mut(self.active) {
                         if tab.panes.len() > 1 {
                             tab.tile_tree.adjust_active_ratio(tab.active_pane, 0.05);
-                            self.trigger_island_hud(cx);
                             cx.notify();
                             return;
                         }
@@ -861,74 +882,6 @@ impl AtlasView {
                 // Shell / Profile Switcher shortcuts:
                 if chord == self.get_shortcut(ACTION_PROFILE_MENU) || chord == "ctrl+shift+p" || chord == "ctrl+alt+t" {
                     self.toggle_profile_menu(cx);
-                    self.trigger_island_hud(cx);
-                    return;
-                }
-                // Direct Profile Tab Launchers:
-                if chord == self.get_shortcut(ACTION_NEW_TAB_POWERSHELL)
-                    || chord == "ctrl+shift+1"
-                    || chord == "ctrl+shift+!"
-                    || chord == "ctrl+alt+1"
-                    || (modifiers.control && modifiers.shift && (key == "1" || key == "!"))
-                {
-                    self.new_tab(Profile::PowerShell, cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_NEW_TAB_WSL)
-                    || chord == "ctrl+shift+2"
-                    || chord == "ctrl+shift+@"
-                    || chord == "ctrl+alt+2"
-                    || (modifiers.control && modifiers.shift && (key == "2" || key == "@"))
-                {
-                    self.new_tab(Profile::Wsl, cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_NEW_TAB_CMD)
-                    || chord == "ctrl+shift+3"
-                    || chord == "ctrl+shift+#"
-                    || chord == "ctrl+alt+3"
-                    || (modifiers.control && modifiers.shift && (key == "3" || key == "#"))
-                {
-                    self.new_tab(Profile::Cmd, cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_NEW_TAB_GITBASH)
-                    || chord == "ctrl+shift+4"
-                    || chord == "ctrl+shift+$"
-                    || chord == "ctrl+alt+4"
-                    || (modifiers.control && modifiers.shift && (key == "4" || key == "$"))
-                {
-                    self.new_tab(Profile::GitBash, cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_NEW_TAB_OPENCODE)
-                    || chord == "ctrl+shift+5"
-                    || chord == "ctrl+shift+%"
-                    || chord == "ctrl+alt+5"
-                    || (modifiers.control && modifiers.shift && (key == "5" || key == "%"))
-                {
-                    self.new_tab(Profile::OpenCode, cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_NEW_TAB_ANTIGRAVITY)
-                    || chord == "ctrl+shift+6"
-                    || chord == "ctrl+shift+^"
-                    || chord == "ctrl+alt+6"
-                    || (modifiers.control && modifiers.shift && (key == "6" || key == "^"))
-                {
-                    self.new_tab(Profile::Antigravity, cx);
-                    self.trigger_island_hud(cx);
-                    self.focus_main(window);
                     return;
                 }
                 if chord == self.get_shortcut(ACTION_FULLSCREEN) {
@@ -1009,61 +962,28 @@ impl AtlasView {
                     return;
                 }
             }
-        }
 
-        // Mouseless shortcut: Ctrl+Tab and Ctrl+Shift+Tab
-        if modifiers.control && !modifiers.alt {
-            if key == "tab" {
-                if modifiers.shift {
-                    self.cycle(-1);
-                } else {
-                    self.cycle(1);
-                }
-                self.trigger_island_hud(cx);
-                cx.notify();
-                return;
-            }
         }
 
         // Mouseless shortcut: Ctrl+1 through Ctrl+9 to switch tabs directly
         if modifiers.control && !modifiers.shift && !modifiers.alt {
             if let Ok(num) = key.parse::<usize>() {
-                if (1..=9).contains(&num) {
-                    let target = if num == 9 {
-                        self.tabs.len().saturating_sub(1)
-                    } else {
-                        num - 1
-                    };
-                    if target < self.tabs.len() {
-                        self.active = target;
-                        self.settings_open = false;
-                        self.trigger_island_hud(cx);
-                        self.focus_main(window);
-                        cx.notify();
-                        return;
-                    }
+                if (1..=9).contains(&num) && self.select_numbered_tab(num, window, cx) {
+                    return;
                 }
             }
 
             match key {
-                "pageup" => {
-                    self.cycle(-1);
-                    self.trigger_island_hud(cx);
-                    cx.notify();
-                    return;
-                }
-                "pagedown" => {
-                    self.cycle(1);
-                    self.trigger_island_hud(cx);
-                    cx.notify();
-                    return;
-                }
                 "0" => {
                     self.reset_font_size(cx);
                     return;
                 }
                 _ => {}
             }
+        }
+
+        if self.settings_open {
+            return;
         }
 
         // Mouseless shortcut: Alt+Arrows (only when Ctrl is NOT held) to cycle focus between split panes
@@ -1073,7 +993,6 @@ impl AtlasView {
                     if let Some(tab) = self.tabs.get_mut(self.active) {
                         if tab.panes.len() > 1 {
                             tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
-                            self.trigger_island_hud(cx);
                             cx.notify();
                             return;
                         }
@@ -1087,7 +1006,6 @@ impl AtlasView {
                             } else {
                                 tab.active_pane - 1
                             };
-                            self.trigger_island_hud(cx);
                             cx.notify();
                             return;
                         }
@@ -1159,16 +1077,8 @@ impl AtlasView {
                     cx.notify();
                     return;
                 }
-                "{" | "[" => {
-                    self.cycle(-1);
-                    cx.notify();
-                    return;
-                }
-                "}" | "]" => {
-                    self.cycle(1);
-                    cx.notify();
-                    return;
-                }
+                "{" | "[" => self.cycle(-1, window, cx),
+                "}" | "]" => self.cycle(1, window, cx),
                 _ => {}
             }
             return;
@@ -1245,6 +1155,7 @@ impl AtlasView {
                         }
                     }
                 }
+                self.dismiss_borderless_top_bar(cx);
                 self.write_to_shell(&bytes);
                 cx.notify();
                 return;
@@ -1312,6 +1223,7 @@ impl AtlasView {
                     || (bytes.len() <= 4 && bytes.iter().all(|&b| b >= 32)));
             self.trigger_typing_effects(is_backspace, is_enter, is_printable);
 
+            self.dismiss_borderless_top_bar(cx);
             self.write_to_shell(&bytes);
             cx.stop_propagation();
             cx.notify();
@@ -1418,6 +1330,7 @@ impl EntityInputHandler for AtlasView {
         self.ime_marked_text = None;
         self.ime_marked_cursor = None;
         if !text.is_empty() {
+            self.dismiss_borderless_top_bar(cx);
             self.cursor_on = true;
             self.cursor_last_typing = std::time::Instant::now();
             self.trigger_typing_effects(false, false, true);
@@ -1438,6 +1351,7 @@ impl EntityInputHandler for AtlasView {
             self.ime_marked_text = None;
             self.ime_marked_cursor = None;
         } else {
+            self.dismiss_borderless_top_bar(cx);
             self.ime_marked_text = Some(new_text.to_string());
             self.ime_marked_cursor = new_selected_range;
         }

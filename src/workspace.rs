@@ -106,13 +106,38 @@ pub struct Tab {
     pub tile_tree: TileTree,
     /// While true only the active pane is shown (header maximize action).
     pub maximized: bool,
-    /// Smooth width collapse on close.
-    pub closing: bool,
-    pub close_progress: f32,
-    /// Smooth hover expansion for the tab close button (0.0 .. 1.0).
-    pub close_hover_progress: f32,
+    pub motion: TabMotion,
     /// Per-tab isolated font size (zoom level). None uses global setting.
     pub font_size: Option<f32>,
+}
+
+#[derive(Default)]
+pub struct TabMotion {
+    pub closing: bool,
+    pub close_progress: f32,
+    pub close_hover_progress: f32,
+}
+
+impl TabMotion {
+    pub(crate) fn tick(&mut self, dt: f32, hovered: bool, active: bool) -> bool {
+        let previous_hover = self.close_hover_progress;
+        let previous_close = self.close_progress;
+        let target = if hovered { 1.0 } else if active { 0.5 } else { 0.0 };
+        let diff = target - previous_hover;
+        if diff.abs() > 0.005 {
+            self.close_hover_progress += diff * (1.0 - (-18.0 * dt).exp());
+        } else {
+            self.close_hover_progress = target;
+        }
+        if self.closing {
+            self.close_progress = (self.close_progress + dt * 8.0).min(1.0);
+        }
+        self.close_hover_progress != previous_hover || self.close_progress != previous_close
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.closing && self.close_progress >= 1.0
+    }
 }
 
 pub fn home_dir() -> Option<PathBuf> {

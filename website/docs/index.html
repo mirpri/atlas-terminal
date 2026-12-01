@@ -239,11 +239,6 @@ https://github.com/mirpri/atlas-terminal/releases/latest</code></pre>
                 <td>Global</td>
               </tr>
               <tr>
-                <td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>1</kbd> &hellip; <kbd>5</kbd></td>
-                <td>Instant launch PowerShell / WSL / CMD / Git Bash / OpenCode</td>
-                <td>Global</td>
-              </tr>
-              <tr>
                 <td><kbd>Alt</kbd> + <kbd>T</kbd></td>
                 <td>Cycle theme preset with Dynamic Island toast</td>
                 <td>Global</td>
@@ -301,7 +296,7 @@ https://github.com/mirpri/atlas-terminal/releases/latest</code></pre>
         <article class="docs-article" id="dynamic-island">
           <h2>Dynamic Island Topbar HUD</h2>
           <p>
-            When running in borderless mode or executing background tasks, Atlas Terminal renders an organic Dynamic Island capsule at the top center of the screen.
+            Atlas Terminal displays status notifications in a capsule at the top of the window.
           </p>
           <p>
             The island animates with fluid spring physics to present:
@@ -318,6 +313,9 @@ atlas hud notify "Build Success" "All 83 tests passed in 2.7s"</code></pre>
         <!-- Article: Split Panes & Tabs -->
         <article class="docs-article" id="split-panes">
           <h2>Tabs & Split Panes</h2>
+          <p>
+            Borderless mode hides the title bar and window controls. Press <kbd>Ctrl</kbd>+<kbd>B</kbd> to temporarily show the top bar, or <kbd>Ctrl</kbd>+<kbd>Tab</kbd> to switch tabs and show it.
+          </p>
           <p>
             Atlas supports nested horizontal and vertical split layouts. Each pane maintains its own independent PTY process, working directory, and mouse capture state.
           </p>
