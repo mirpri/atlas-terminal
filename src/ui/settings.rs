@@ -103,10 +103,7 @@ impl AtlasView {
             _ => None,
         };
         crate::rounded_corners::set_opacity(self.opacity);
-        self.updater_settings.channel = match loaded.update_channel.as_str() {
-            "preview" => crate::updater::UpdateChannel::Preview,
-            _ => crate::updater::UpdateChannel::Stable,
-        };
+        self.updater_settings.channel = crate::updater::UpdateChannel::Stable;
         self.app_settings = loaded;
         cx.notify();
     }
@@ -1773,30 +1770,6 @@ impl AtlasView {
             cx,
         );
 
-        let channel_options = vec![
-            (crate::updater::UpdateChannel::Stable, "Stable (Official)".to_string()),
-            (crate::updater::UpdateChannel::Preview, "Preview (Rolling Cloud)".to_string()),
-        ];
-        let channel_ctrl = segmented_control(
-            "update-channel-ctrl",
-            channel_options,
-            &self.updater_settings.channel,
-            theme,
-            |channel, view, cx| {
-                if view.updater_settings.channel != channel {
-                    view.updater_settings.channel = channel;
-                    view.updater_settings.etag = None;
-                    view.available_update = None;
-                    view.update_panel_open = false;
-                    view.manual_status_message = None;
-                    view.sync_and_save_settings();
-                    view.trigger_update_check(true, cx);
-                    cx.notify();
-                }
-            },
-            cx,
-        );
-
         let auto_check_ctrl = toggle_pill(
             350,
             self.updater_settings.auto_check_updates,
@@ -2013,10 +1986,9 @@ impl AtlasView {
                             .into_any_element(),
                         false,
                     ))
-                    .child(setting_row("Update Channel", Some("Official milestone releases or early rolling cloud builds"), channel_ctrl, false))
                     .child(setting_row("Automatic Checks", Some("Background release inspection on focus"), auto_check_ctrl, false))
                     .child(setting_row("Check Frequency", Some("Interval between update scans"), interval_ctrl, false))
-                    .child(setting_row("Manual Check", Some("Poll GitHub release channels immediately"), check_updates_btn, false))
+                    .child(setting_row("Manual Check", Some("Poll GitHub releases immediately"), check_updates_btn, false))
                     .child(setting_row("About Atlas+", Some("Version, architecture, and project details"), view_about_btn, true)),
             )
             .child({

@@ -20,16 +20,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
     Stable,
-    Preview,
 }
 
 impl Default for UpdateChannel {
     fn default() -> Self {
-        if option_env!("ATLAS_BUILD_COMMIT").is_some() {
-            Self::Preview
-        } else {
-            Self::Stable
-        }
+        Self::Stable
     }
 }
 
@@ -37,7 +32,6 @@ impl UpdateChannel {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Stable => "stable",
-            Self::Preview => "preview",
         }
     }
 }
@@ -717,7 +711,6 @@ pub fn check_for_updates(
 
     let path = match channel {
         UpdateChannel::Stable => "/repos/mirpri/atlas-terminal/releases/latest",
-        UpdateChannel::Preview => "/repos/mirpri/atlas-terminal/releases/tags/preview",
     };
     let request = unsafe {
         WinHttpOpenRequest(
@@ -1963,10 +1956,10 @@ fn launch_installer_and_exit(installer_path: &Path) -> Result<(), String> {
 pub(crate) fn parse_github_release(
     json_str: &str,
     current_version: &str,
-    current_commit: &str,
+    _current_commit: &str,
     etag: Option<String>,
     reset_epoch: Option<u64>,
-    channel: UpdateChannel,
+    _channel: UpdateChannel,
 ) -> UpdateCheckResult {
     #[derive(Deserialize)]
     struct GhAsset {
@@ -2125,58 +2118,8 @@ pub(crate) fn parse_github_release(
         detected_version = format!("{maj}.{min}.{pat}");
     }
 
-    let target_sha_raw = release
-        .target_commitish
-        .as_deref()
-        .map(|c| if c.len() > 7 { &c[..7] } else { c })
-        .unwrap_or("")
-        .trim();
-
-    let mut resolved_sha = target_sha_raw.to_ascii_lowercase();
-    if (resolved_sha == "main" || resolved_sha.len() < 7) && !notes.is_empty() {
-        if let Some(pos) = notes.find("from commit ") {
-            let after = &notes[pos + "from commit ".len()..];
-            let candidate: String = after.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-            if candidate.len() >= 7 {
-                resolved_sha = candidate[..7].to_ascii_lowercase();
-            }
-        }
-    }
-
-    let display_version = if channel == UpdateChannel::Preview {
-        if !resolved_sha.is_empty() && !detected_version.contains(&resolved_sha) {
-            format!("{detected_version}-preview+{resolved_sha}")
-        } else if !detected_version.contains("preview") {
-            format!("{detected_version}-preview")
-        } else {
-            detected_version.clone()
-        }
-    } else {
-        detected_version.clone()
-    };
-
-    let is_update = match channel {
-        UpdateChannel::Stable => is_newer_version(&detected_version, current_version),
-        UpdateChannel::Preview => {
-            let remote_semver = parse_version(&detected_version);
-            let current_semver = parse_version(current_version);
-            match (remote_semver, current_semver) {
-                (Some(r), Some(c)) if r > c => true,
-                (Some(r), Some(c)) if r < c => false,
-                (Some(_), Some(_)) => {
-                    let local_sha = current_commit.trim().to_ascii_lowercase();
-                    if !resolved_sha.is_empty() && !local_sha.is_empty() {
-                        let is_same = resolved_sha.starts_with(&local_sha)
-                            || local_sha.starts_with(&resolved_sha);
-                        !is_same
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            }
-        }
-    };
+    let display_version = detected_version.clone();
+    let is_update = is_newer_version(&detected_version, current_version);
 
     if is_update {
         if installer_url.is_none() || manifest_url.is_none() {
@@ -2390,124 +2333,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(restored, data.to_vec());
-    }
-
-    #[test]
-    fn test_parse_github_release_preview_same_commit_up_to_date() {
-        let json = r#"{
-            "tag_name": "preview",
-            "target_commitish": "bdcbc817a24228daccba13e6ce3bdb87a0dee944",
-            "name": "Atlas Terminal (Rolling Cloud Preview)",
-            "body": "Automated rolling cloud build",
-            "assets": [
-                {
-                    "name": "AtlasTerminal-Setup-0.1.81.exe",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
-                    "size": 8000000
-                },
-                {
-                    "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
-                    "size": 1000
-                }
-            ]
-        }"#;
-
-        // When local version is 0.1.81 and commit is bdcbc81, it MUST be UpToDate (fixes false-positive loop)
-        let res = parse_github_release(json, "0.1.81", "bdcbc81", None, None, UpdateChannel::Preview);
-        assert!(matches!(res, UpdateCheckResult::UpToDate { .. }));
-
-        // Case-insensitive commit match also MUST be UpToDate
-        let res_ci = parse_github_release(json, "0.1.81", "BDCBC81", None, None, UpdateChannel::Preview);
-        assert!(matches!(res_ci, UpdateCheckResult::UpToDate { .. }));
-    }
-
-    #[test]
-    fn test_parse_github_release_preview_different_commit_update_available() {
-        let json = r#"{
-            "tag_name": "preview",
-            "target_commitish": "bdcbc817a24228daccba13e6ce3bdb87a0dee944",
-            "name": "Atlas Terminal (Rolling Cloud Preview)",
-            "body": "Automated rolling cloud build",
-            "assets": [
-                {
-                    "name": "AtlasTerminal-Setup-0.1.81.exe",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
-                    "size": 8000000
-                },
-                {
-                    "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
-                    "size": 1000
-                }
-            ]
-        }"#;
-
-        // When local version is 0.1.81 but commit is older (e.g. a5d4a8f), update is available!
-        let res = parse_github_release(json, "0.1.81", "a5d4a8f", None, None, UpdateChannel::Preview);
-        match res {
-            UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "0.1.81-preview+bdcbc81");
-            }
-            other => panic!("expected UpdateAvailable, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_parse_github_release_preview_empty_commit_falls_back_to_uptodate() {
-        let json = r#"{
-            "tag_name": "preview",
-            "target_commitish": "bdcbc817a24228daccba13e6ce3bdb87a0dee944",
-            "name": "Atlas Terminal (Rolling Cloud Preview)",
-            "body": "Automated rolling cloud build",
-            "assets": [
-                {
-                    "name": "AtlasTerminal-Setup-0.1.81.exe",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.81.exe",
-                    "size": 8000000
-                },
-                {
-                    "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
-                    "size": 1000
-                }
-            ]
-        }"#;
-
-        // When semver matches and local commit is unknown (""), do NOT report update
-        let res = parse_github_release(json, "0.1.81", "", None, None, UpdateChannel::Preview);
-        assert!(matches!(res, UpdateCheckResult::UpToDate { .. }));
-    }
-
-    #[test]
-    fn test_parse_github_release_preview_higher_semver_update_available() {
-        let json = r#"{
-            "tag_name": "preview",
-            "target_commitish": "bdcbc817a24228daccba13e6ce3bdb87a0dee944",
-            "name": "Atlas Terminal (Rolling Cloud Preview)",
-            "body": "Automated rolling cloud build",
-            "assets": [
-                {
-                    "name": "AtlasTerminal-Setup-0.1.82.exe",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/AtlasTerminal-Setup-0.1.82.exe",
-                    "size": 8000000
-                },
-                {
-                    "name": "atlas-update.json",
-                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/preview/atlas-update.json",
-                    "size": 1000
-                }
-            ]
-        }"#;
-
-        // Even with empty commit or same commit, if remote semver is higher (0.1.82 > 0.1.81), update is available!
-        let res = parse_github_release(json, "0.1.81", "bdcbc81", None, None, UpdateChannel::Preview);
-        match res {
-            UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "0.1.82-preview+bdcbc81");
-            }
-            other => panic!("expected UpdateAvailable, got {:?}", other),
-        }
     }
 
     #[test]

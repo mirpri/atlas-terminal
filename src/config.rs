@@ -443,11 +443,7 @@ fn default_interval_mins() -> u32 {
     60
 }
 fn default_update_channel() -> String {
-    if option_env!("ATLAS_BUILD_COMMIT").is_some() {
-        "preview".to_string()
-    } else {
-        "stable".to_string()
-    }
+    "stable".to_string()
 }
 fn default_editor() -> String {
     "auto".to_string()
