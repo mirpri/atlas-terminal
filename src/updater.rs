@@ -1966,6 +1966,8 @@ pub(crate) fn parse_github_release(
         name: Option<String>,
         browser_download_url: Option<String>,
         size: Option<u64>,
+        /// GitHub-computed asset digest, e.g. `sha256:<hex>`.
+        digest: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -1993,20 +1995,20 @@ pub(crate) fn parse_github_release(
     let mut installer_url = None;
     let mut installer_name = None;
     let mut sha256_url = None;
-    let mut manifest_url = None;
+    // Releases ship only MSI installers: no atlas-update.json manifest and no
+    // deltas. Integrity comes from the digest GitHub computes for each asset.
+    let manifest_url: Option<String> = None;
+    let mut installer_sha256: Option<String> = None;
+    let digest_hex = |d: &Option<String>| -> Option<String> {
+        d.as_deref()
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
     let mut file_size = None;
     let mut detected_version = String::new();
 
     if let Some(assets) = release.assets {
-        // Update manifest asset (authoritative sizes/hashes/deltas).
-        for asset in &assets {
-            if let (Some(name), Some(url)) = (&asset.name, &asset.browser_download_url) {
-                if name == "atlas-update.json" {
-                    manifest_url = Some(url.clone());
-                    break;
-                }
-            }
-        }
         let is_arm64 = cfg!(target_arch = "aarch64");
         let arch_matches = |name: &str| -> bool {
             let lower = name.to_ascii_lowercase();
@@ -2042,6 +2044,7 @@ pub(crate) fn parse_github_release(
                             installer_url = Some(url.clone());
                             installer_name = Some(name.clone());
                             file_size = asset.size;
+                            installer_sha256 = digest_hex(&asset.digest);
                         }
                     }
                 }
@@ -2061,6 +2064,7 @@ pub(crate) fn parse_github_release(
                             installer_url = Some(url.clone());
                             installer_name = Some(name.clone());
                             file_size = asset.size;
+                            installer_sha256 = digest_hex(&asset.digest);
                             break;
                         }
                     }
@@ -2122,10 +2126,8 @@ pub(crate) fn parse_github_release(
     let is_update = is_newer_version(&detected_version, current_version);
 
     if is_update {
-        if installer_url.is_none() || manifest_url.is_none() {
-            // CI may still be compiling and uploading release assets (or the
-            // manifest). Don't advertise an update until the payload is ready,
-            // otherwise the user could download during the upload window.
+        if installer_url.is_none() {
+            // The release exists but the MSI for this architecture isn't uploaded yet.
             return UpdateCheckResult::UpToDate {
                 etag: None,
                 reset_epoch,
@@ -2143,7 +2145,7 @@ pub(crate) fn parse_github_release(
             etag,
             reset_epoch,
             manifest_url,
-            installer_sha256: None,
+            installer_sha256,
             exe_sha256: None,
             exe_size: None,
             delta: None,
@@ -2368,5 +2370,45 @@ mod tests {
         // 0.1.82 == 0.1.82 -> UpToDate
         let res_same = parse_github_release(json, "0.1.82", "any", None, None, UpdateChannel::Stable);
         assert!(matches!(res_same, UpdateCheckResult::UpToDate { .. }));
+    }
+
+    #[test]
+    fn test_parse_github_release_msi_only_uses_asset_digest() {
+        let json = r#"{
+            "tag_name": "v0.2.54",
+            "target_commitish": "main",
+            "name": "Atlas+ v0.2.54",
+            "body": "notes",
+            "assets": [
+                {
+                    "name": "AtlasTerminal-Setup-0.2.54-x64.msi",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/v0.2.54/AtlasTerminal-Setup-0.2.54-x64.msi",
+                    "size": 7000000,
+                    "digest": "sha256:AABBCC"
+                },
+                {
+                    "name": "AtlasTerminal-Setup-0.2.54-arm64.msi",
+                    "browser_download_url": "https://github.com/mirpri/atlas-terminal/releases/download/v0.2.54/AtlasTerminal-Setup-0.2.54-arm64.msi",
+                    "size": 6700000,
+                    "digest": "sha256:DDEEFF"
+                }
+            ]
+        }"#;
+
+        let res = parse_github_release(json, "0.2.53", "", None, None, UpdateChannel::Stable);
+        match res {
+            UpdateCheckResult::UpdateAvailable(info) => {
+                assert_eq!(info.version, "0.2.54");
+                assert!(info.manifest_url.is_none());
+                let (name, hash) = if cfg!(target_arch = "aarch64") {
+                    ("AtlasTerminal-Setup-0.2.54-arm64.msi", "ddeeff")
+                } else {
+                    ("AtlasTerminal-Setup-0.2.54-x64.msi", "aabbcc")
+                };
+                assert_eq!(info.installer_name.as_deref(), Some(name));
+                assert_eq!(info.installer_sha256.as_deref(), Some(hash));
+            }
+            other => panic!("expected UpdateAvailable, got {:?}", other),
+        }
     }
 }
