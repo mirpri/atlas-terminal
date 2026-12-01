@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Documentation — Atlas Terminal</title>
-  <meta name="description" content="Comprehensive User Manual and Architecture Guide for Atlas Terminal." />
+  <title>Documentation — Atlas+</title>
+  <meta name="description" content="Comprehensive User Manual and Architecture Guide for Atlas+." />
   <meta name="color-scheme" content="light dark" />
   <link rel="icon" type="image/x-icon" href="../assets/atlas.ico" />
   <link rel="apple-touch-icon" href="../assets/app-icon.png" />
@@ -30,8 +30,8 @@
     <div class="container nav-container">
       <nav class="nav-bar" aria-label="Main Navigation">
         <a href="../index.html" class="nav-brand">
-          <img src="../assets/app-icon.png" alt="Atlas Logo" class="nav-brand-icon" />
-          <span>Atlas Terminal</span>
+          <img src="../assets/app-icon.png" alt="Atlas+ Logo" class="nav-brand-icon" />
+          <span>Atlas+</span>
         </a>
         <div class="nav-links">
           <a href="../index.html#features" class="nav-link">features</a>
@@ -41,7 +41,7 @@
         </div>
         <div class="nav-actions">
           <button class="theme-toggle-btn" aria-label="Toggle color theme"></button>
-          <a href="https://github.com/akrram0/atlas-terminal" target="_blank" rel="noopener noreferrer" class="github-pill">
+          <a href="https://github.com/mirpri/atlas-terminal" target="_blank" rel="noopener noreferrer" class="github-pill">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/>
             </svg>
@@ -92,15 +92,16 @@
         <!-- Article: Installation -->
         <article class="docs-article" id="installation">
           <h1>Installation &amp; Setup</h1>
-          <p>Atlas Terminal is distributed as both an automated Windows installer and a standalone portable archive.</p>
+          <p>Atlas+ is distributed as native per-user Windows MSI installers for both x64 and ARM64.</p>
 
-          <h2>Method 1: Windows Installer (.exe)</h2>
-          <p>The standard installer integrates Atlas into your Windows Start Menu, configures desktop shortcuts, registers the <code>atlas</code> CLI companion tool, and enables background auto-updates.</p>
-          <pre><code># Download the latest installer from GitHub Releases:
-https://github.com/akrram0/atlas-terminal/releases/latest</code></pre>
+          <h2>Method 1: Windows MSI Installer (.msi)</h2>
+          <p>The per-user MSI installer requires no administrator privileges, integrates Atlas+ into your Windows Start Menu, adds <strong>Open in Atlas+</strong> to File Explorer's directory/background/drive context menus, registers the <code>atlas</code> CLI companion tool on your user <code>PATH</code>, and supports silent in-app updates via <code>msiexec</code>.</p>
+          <pre><code># Download the latest x64 or ARM64 MSI from GitHub Releases:
+https://github.com/mirpri/atlas-terminal/releases/latest</code></pre>
 
-          <h2>Method 2: Portable Zero-Install Archive</h2>
-          <p>Extract <code>atlas-terminal-windows-x64.zip</code> into any folder (e.g. <code>C:\Tools\Atlas</code>) and run <code>atlas-terminal.exe</code> directly. Your configuration is stored in <code>~/.config/atlas/settings.json</code> (or right next to the executable if <code>portable.txt</code> is present).</p>
+          <h2>Method 2: Build MSI Locally</h2>
+          <p>With Rust and WiX Toolset (<code>wix.exe</code>) installed, you can compile and package the MSI installer directly from source. Configuration is stored in <code>~/.config/atlas/settings.json</code> (or next to the executable if <code>portable.txt</code> is present).</p>
+          <pre><code>cargo msi</code></pre>
         </article>
 
         <!-- Article: Atlas Satellites CLI Suite -->
@@ -596,8 +597,8 @@ heavy = max(light + 1.0, light * 2.0);</code></pre>
             You can verify these measurements locally using the open-source PowerShell benchmark harness included in the repository:
           </p>
           <pre><code># Run 5-iteration benchmark suite across installed terminals:
-irm https://raw.githubusercontent.com/akrram0/atlas-terminal/main/scripts/benchmark.ps1 | iex
-# Or inside Atlas Terminal:
+irm https://raw.githubusercontent.com/mirpri/atlas-terminal/main/scripts/benchmark.ps1 | iex
+# Or inside Atlas+:
 atlas bench</code></pre>
         </article>
 
@@ -609,13 +610,13 @@ atlas bench</code></pre>
   <footer class="container container-wide">
     <div class="site-footer">
       <div class="footer-left">
-        <img src="../assets/app-icon.png" alt="Atlas" style="width:16px;height:16px;border-radius:4px;" />
-        <span>Atlas Terminal Documentation</span>
+        <img src="../assets/app-icon.png" alt="Atlas+" style="width:16px;height:16px;border-radius:4px;" />
+        <span>Atlas+ Documentation</span>
       </div>
       <div class="footer-links">
         <a href="../index.html">home</a>
         <a href="../releases/index.html">releases</a>
-        <a href="https://github.com/akrram0/atlas-terminal" target="_blank" rel="noopener noreferrer">source</a>
+        <a href="https://github.com/mirpri/atlas-terminal" target="_blank" rel="noopener noreferrer">source</a>
       </div>
     </div>
   </footer>

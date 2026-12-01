@@ -202,7 +202,7 @@ impl AtlasView {
             (SettingsTab::PixelArt, "Pixel Art", icons::SPARKLE),
             (SettingsTab::Shortcuts, "Shortcuts", icons::KEYBOARD),
             (SettingsTab::Updates, "Updates", icons::CLOUD_DOWNLOAD),
-            (SettingsTab::WhatsNew, "What's New", icons::SPARKLE),
+            (SettingsTab::About, "About", icons::INFO),
         ];
 
         let active_tab_title = match self.settings_tab {
@@ -215,7 +215,7 @@ impl AtlasView {
             SettingsTab::PixelArt => "Pixel Art Companion",
             SettingsTab::Shortcuts => "Keyboard Shortcuts",
             SettingsTab::Updates => "Updates & Release Channels",
-            SettingsTab::WhatsNew => "What's New & Release Highlights",
+            SettingsTab::About => "About Atlas+",
         };
 
         let mut top_nav_pills = div()
@@ -274,33 +274,6 @@ impl AtlasView {
                             })
                             .child(label),
                     )
-                    .children(if tab == SettingsTab::WhatsNew {
-                        Some(
-                            div()
-                                .px(px(4.0))
-                                .py(px(0.5))
-                                .rounded(px(3.0))
-                                .bg(if is_active { theme.accent } else { Rgba { a: 0.15, ..theme.accent } })
-                                .text_size(px(8.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if is_active { rgb(0xFFFFFF) } else { theme.accent })
-                                .child("NEW"),
-                        )
-                    } else if tab == SettingsTab::PixelArt {
-                        Some(
-                            div()
-                                .px(px(4.0))
-                                .py(px(0.5))
-                                .rounded(px(3.0))
-                                .bg(if is_active { theme.accent } else { rgba(0xEF444424) })
-                                .text_size(px(8.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if is_active { rgb(0xFFFFFF) } else { theme.accent })
-                                .child("BETA"),
-                        )
-                    } else {
-                        None
-                    })
                     .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                         view.settings_tab = tab;
                         if tab == SettingsTab::PixelArt {
@@ -1867,25 +1840,13 @@ impl AtlasView {
             cx,
         );
 
-        let whats_new_toggle_ctrl = toggle_pill(
-            351,
-            self.app_settings.show_whats_new_on_update,
-            theme,
-            |view, cx| {
-                view.app_settings.show_whats_new_on_update = !view.app_settings.show_whats_new_on_update;
-                view.sync_and_save_settings();
-                cx.notify();
-            },
-            cx,
-        );
-
-        let view_whats_new_btn = pill_button(
-            format!("View What's New (v{})", env!("CARGO_PKG_VERSION")),
+        let view_about_btn = pill_button(
+            format!("Open About (v{})", env!("CARGO_PKG_VERSION")),
             371,
             false,
             theme,
             |view, cx| {
-                view.open_whats_new(cx);
+                view.open_about(cx);
             },
             cx,
         );
@@ -2056,8 +2017,7 @@ impl AtlasView {
                     .child(setting_row("Automatic Checks", Some("Background release inspection on focus"), auto_check_ctrl, false))
                     .child(setting_row("Check Frequency", Some("Interval between update scans"), interval_ctrl, false))
                     .child(setting_row("Manual Check", Some("Poll GitHub release channels immediately"), check_updates_btn, false))
-                    .child(setting_row("Show What's New after Updates", Some("Automatically present feature highlights on first launch after a version upgrade"), whats_new_toggle_ctrl, false))
-                    .child(setting_row("Release Highlights", Some("Review visual onboarding and changelog for the current release"), view_whats_new_btn, true)),
+                    .child(setting_row("About Atlas+", Some("Version, architecture, and project details"), view_about_btn, true)),
             )
             .child({
                 let mut config_card = card()
@@ -2083,18 +2043,23 @@ impl AtlasView {
             let current_chord = self.get_shortcut(action);
             let default_chord = def_map.get(action).cloned().unwrap_or_default();
             let is_recording = self.recording_shortcut.as_deref() == Some(action);
+            let is_unbound = current_chord.is_empty();
             let is_custom = current_chord != default_chord;
 
-            let conflict = self
-                .app_settings
-                .shortcuts
-                .iter()
-                .find(|(act, ch)| {
-                    act.as_str() != action && ch.as_str() == current_chord.as_str()
-                })
-                .map(|(act, _)| action_display_name(act));
+            let conflict = if is_unbound {
+                None
+            } else {
+                self.app_settings
+                    .shortcuts
+                    .iter()
+                    .find(|(act, ch)| {
+                        act.as_str() != action && ch.as_str() == current_chord.as_str()
+                    })
+                    .map(|(act, _)| action_display_name(act))
+            };
 
             let action_str = action.to_string();
+            let clear_action_str = action_str.clone();
             let def_str = default_chord.clone();
 
             let mut row = div()
@@ -2132,13 +2097,15 @@ impl AtlasView {
 
             let keycap_text = if is_recording {
                 "Press keys… (Esc to cancel)".to_string()
+            } else if is_unbound {
+                "None".to_string()
             } else {
                 pretty_shortcut(&current_chord)
             };
 
             let keycap_bg = if is_recording {
                 Rgba { a: 0.22, ..theme.accent }
-            } else if is_custom {
+            } else if is_custom && !is_unbound {
                 Rgba { a: 0.12, ..theme.accent }
             } else if is_dark {
                 rgba(0xFFFFFF12)
@@ -2148,7 +2115,7 @@ impl AtlasView {
 
             let keycap_border = if is_recording {
                 theme.accent
-            } else if is_custom {
+            } else if is_custom && !is_unbound {
                 Rgba { a: 0.35, ..theme.accent }
             } else if is_dark {
                 rgba(0xFFFFFF1E)
@@ -2156,10 +2123,10 @@ impl AtlasView {
                 rgba(0x00000014)
             };
 
-            let keycap_fg = if is_recording {
+            let keycap_fg = if is_recording || (is_custom && !is_unbound) {
                 theme.accent
-            } else if is_custom {
-                theme.accent
+            } else if is_unbound {
+                sc_desc
             } else {
                 sc_label
             };
@@ -2183,6 +2150,23 @@ impl AtlasView {
                         .child("Reset")
                         .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                             view.app_settings.shortcuts.insert(action_str.clone(), def_str.clone());
+                            view.sync_and_save_settings();
+                            cx.notify();
+                        })),
+                );
+            }
+
+            if !is_unbound && !is_recording {
+                right_col = right_col.child(
+                    div()
+                        .id(ElementId::named_usize("clear-shortcut", idx))
+                        .text_size(px(12.5))
+                        .text_color(sc_desc)
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(sc_label))
+                        .child("Clear")
+                        .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
+                            view.app_settings.shortcuts.insert(clear_action_str.clone(), String::new());
                             view.sync_and_save_settings();
                             cx.notify();
                         })),
@@ -3523,7 +3507,7 @@ impl AtlasView {
                 ("Atlas Config Editor", "Tools & Satellites", SettingsTab::Tools, "Inspect, query, modify, or edit settings.json from terminal"),
                 ("Keyboard Shortcuts Map", "Shortcuts", SettingsTab::Shortcuts, "Customize keystroke chords or review navigation bindings"),
                 ("Software Updates", "Updates & Config", SettingsTab::Updates, "Release channels, automated checks, and manual update poll"),
-                ("What's New & Release Highlights", "Release Notes", SettingsTab::WhatsNew, "Changelog, update onboarding modal, and new release features"),
+                ("About Atlas+", "About", SettingsTab::About, "Version, architecture, and project info"),
                 ("Configuration Files", "Updates & Config", SettingsTab::Updates, "settings.json, profile.json, PowerShell $PROFILE"),
             ];
 
@@ -3638,7 +3622,7 @@ impl AtlasView {
                 .w(relative(1.0))
                 .min_w(px(0.0))
                 .child(match self.settings_tab {
-                    SettingsTab::WhatsNew => self.render_whats_new_settings_page(theme, is_dark, cx),
+                    SettingsTab::About => self.render_about_settings_page(theme, is_dark, cx),
                     SettingsTab::General => general_view.into_any_element(),
                     SettingsTab::Appearance => appearance_view.into_any_element(),
                     SettingsTab::Typography => typography_view.into_any_element(),
@@ -3667,7 +3651,7 @@ impl AtlasView {
                         format!("Search Results for \"{}\"", self.settings_search_query)
                     } else {
                         match self.settings_tab {
-                            SettingsTab::WhatsNew => "Release Highlights".to_string(),
+                            SettingsTab::About => "About".to_string(),
                             SettingsTab::General => "General Preferences".to_string(),
                             SettingsTab::Appearance => "Appearance & Blur".to_string(),
                             SettingsTab::Typography => "Font & Caret".to_string(),
@@ -3688,7 +3672,7 @@ impl AtlasView {
                         "Click any matching item to jump directly to its category.".to_string()
                     } else {
                         match self.settings_tab {
-                            SettingsTab::WhatsNew => "Explore new capabilities, performance upgrades, and release highlights in Atlas Terminal.".to_string(),
+                            SettingsTab::About => "Version, architecture, and project details for Atlas+.".to_string(),
                             SettingsTab::General => "Configure default shell, startup working directory, and execution safety.".to_string(),
                             SettingsTab::Appearance => "Fluent acrylic glass translucency, color mode, and curated terminal themes.".to_string(),
                             SettingsTab::Typography => "Monospace typeface rendering, vertical cell line height, and smooth cursor glide.".to_string(),
@@ -3875,11 +3859,11 @@ impl AtlasView {
                     }
                 }
                 if event.keystroke.key == "escape" {
-                    view.settings_open = false;
-                    view.settings_search_query.clear();
-                    view.settings_search_active = false;
-                    window.focus(&view.focus);
-                    cx.notify();
+                    if !view.settings_search_query.is_empty() || view.settings_search_active {
+                        view.settings_search_query.clear();
+                        view.settings_search_active = false;
+                        cx.notify();
+                    }
                     return;
                 }
                 if let Some(chord) = format_keystroke_chord(&event.keystroke) {
@@ -4131,13 +4115,13 @@ mod tests {
             (SettingsTab::PixelArt, "Pixel Art"),
             (SettingsTab::Shortcuts, "Shortcuts"),
             (SettingsTab::Updates, "Updates"),
-            (SettingsTab::WhatsNew, "What's New"),
+            (SettingsTab::About, "About"),
         ];
 
         // Ensure General is the primary landing tab
         assert_eq!(nav_items.first().unwrap().0, SettingsTab::General);
         // Ensure What's New is positioned at the end
-        assert_eq!(nav_items.last().unwrap().0, SettingsTab::WhatsNew);
+        assert_eq!(nav_items.last().unwrap().0, SettingsTab::About);
     }
 
     #[test]

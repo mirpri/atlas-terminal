@@ -17,6 +17,7 @@ const WS_CAPTION: i32 = 0x00C0_0000;
 const WS_THICKFRAME: i32 = 0x0004_0000;
 const WS_MINIMIZEBOX: i32 = 0x0002_0000;
 const WS_MAXIMIZEBOX: i32 = 0x0001_0000;
+const WS_MAXIMIZE: i32 = 0x0100_0000;
 const WS_SYSMENU: i32 = 0x0008_0000;
 // SetWindowPos flags.
 const SWP_NOSIZE: u32 = 0x0001;
@@ -24,6 +25,7 @@ const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
+const SWP_NOOWNERZORDER: u32 = 0x0200;
 // Window messages, hit-test codes and metrics.
 const WM_SIZE: u32 = 0x0005;
 const WM_SYSCOMMAND: u32 = 0x0112;
@@ -40,6 +42,9 @@ const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
 const WM_CLOSE: u32 = 0x0010;
 /// Private message: apply the native backdrop on the window's UI thread.
 const WM_APP_BACKDROP: u32 = 0x8000 + 1;
+/// Private message: toggle borderless fullscreen on the window's UI thread
+/// (outside GPUI's event-dispatch borrow).
+const WM_APP_FULLSCREEN: u32 = 0x8000 + 2;
 const HTCLIENT: Lresult = 1;
 const HTCAPTION: Lresult = 2;
 // ShowWindow commands.
@@ -79,6 +84,7 @@ const DWMSBT_NONE: i32 = 1;
 const DWMSBT_TRANSIENTWINDOW: i32 = 3;
 const DWMNCRP_ENABLED: i32 = 2;
 const DWMWCP_DEFAULT: i32 = 0;
+const DWMWCP_DONOTROUND: i32 = 1;
 const DWMWCP_ROUND: i32 = 2;
 
 #[repr(C)]
@@ -117,6 +123,27 @@ struct MonitorInfo {
     rc_work: Rect,
     dw_flags: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    pt_min_position: Point,
+    pt_max_position: Point,
+    rc_normal_position: Rect,
+}
+
+#[derive(Clone, Copy)]
+struct FullscreenSavedState {
+    style: i32,
+    placement: WindowPlacement,
+}
+
+static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN_STATE: std::sync::Mutex<Option<FullscreenSavedState>> =
+    std::sync::Mutex::new(None);
 
 /// gpui's original window procedure, called for every message we do not
 /// replace ourselves.
@@ -179,6 +206,8 @@ unsafe extern "system" {
     ) -> i32;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn GetWindowPlacement(hwnd: Hwnd, lpwndpl: *mut WindowPlacement) -> i32;
+    fn SetWindowPlacement(hwnd: Hwnd, lpwndpl: *const WindowPlacement) -> i32;
     fn IsZoomed(hwnd: Hwnd) -> i32;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hwnd;
@@ -599,6 +628,128 @@ pub fn is_zoomed() -> bool {
     unsafe { IsZoomed(raw as Hwnd) != 0 }
 }
 
+/// Whether the main window is currently in borderless fullscreen mode.
+pub fn is_fullscreen() -> bool {
+    IS_FULLSCREEN.load(Ordering::Relaxed)
+}
+
+/// Toggle true borderless fullscreen covering the entire monitor (including taskbar),
+/// saving and restoring the prior window style and placement (normal or maximized).
+pub fn toggle_fullscreen() {
+    let raw = MAIN_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        PostMessageW(raw as Hwnd, WM_APP_FULLSCREEN, 0, 0);
+    }
+}
+
+fn apply_toggle_fullscreen(hwnd: Hwnd) {
+    let mut guard = FULLSCREEN_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if let Some(saved) = guard.take() {
+        IS_FULLSCREEN.store(false, Ordering::SeqCst);
+        unsafe {
+            let corner_pref: i32 = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_pref as *const i32 as *const core::ffi::c_void,
+                core::mem::size_of::<i32>() as u32,
+            );
+            let border: u32 = DWMWA_COLOR_DEFAULT;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const u32 as *const core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
+            SetWindowLongW(hwnd, GWL_STYLE, saved.style);
+            SetWindowPlacement(hwnd, &saved.placement);
+            SetWindowPos(
+                hwnd,
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        let opacity = f32::from_bits(INITIAL_OPACITY.load(Ordering::SeqCst));
+        if opacity < 0.999 {
+            unsafe { PostMessageW(hwnd, WM_APP_BACKDROP, 0, 0) };
+        }
+        return;
+    }
+
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let mut placement = WindowPlacement {
+            length: core::mem::size_of::<WindowPlacement>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut placement) == 0 {
+            return;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+            return;
+        }
+
+        *guard = Some(FullscreenSavedState { style, placement });
+        IS_FULLSCREEN.store(true, Ordering::SeqCst);
+
+        let fs_style = style
+            & !(WS_CAPTION
+                | WS_THICKFRAME
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_SYSMENU
+                | WS_MAXIMIZE);
+        SetWindowLongW(hwnd, GWL_STYLE, fs_style);
+        let corner_pref: i32 = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const i32 as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+        let border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+        SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            mi.rc_monitor.left,
+            mi.rc_monitor.top,
+            mi.rc_monitor.right - mi.rc_monitor.left,
+            mi.rc_monitor.bottom - mi.rc_monitor.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        );
+        let opacity = f32::from_bits(INITIAL_OPACITY.load(Ordering::SeqCst));
+        if opacity < 0.999 {
+            PostMessageW(hwnd, WM_APP_BACKDROP, 0, 0);
+        }
+    }
+}
+
 /// Whether the Atlas main window is currently the active foreground window.
 pub fn is_active() -> bool {
     let raw = MAIN_HWND.load(Ordering::SeqCst);
@@ -710,7 +861,7 @@ unsafe extern "system" fn window_proc(
             // We resolve the monitor from the proposed window rect rather than MonitorFromWindow(hwnd):
             // during multi-monitor movement (Win+Shift+Left/Right), hwnd is still on the source display
             // while the proposed rect holds the target monitor coordinates.
-            if unsafe { IsZoomed(hwnd) } != 0 {
+            if !IS_FULLSCREEN.load(Ordering::Relaxed) && unsafe { IsZoomed(hwnd) } != 0 {
                 let rect_ptr = if wparam != 0 {
                     let params = unsafe { &mut *(lparam as *mut NcCalcSizeParams) };
                     &mut params.rgrc[0] as *mut Rect
@@ -738,6 +889,9 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_NCHITTEST => {
+            if IS_FULLSCREEN.load(Ordering::Relaxed) {
+                return HTCLIENT;
+            }
             let x = (lparam as usize & 0xFFFF) as u16 as i16 as i32;
             let y = ((lparam as usize >> 16) & 0xFFFF) as u16 as i16 as i32;
             let mut rect = Rect::default();
@@ -866,6 +1020,10 @@ unsafe extern "system" fn window_proc(
             // thread, rather than on the helper thread that subclasses it.
             let opacity = f32::from_bits(INITIAL_OPACITY.load(Ordering::SeqCst));
             apply_backdrop(hwnd, opacity < 0.999);
+            0
+        }
+        WM_APP_FULLSCREEN => {
+            apply_toggle_fullscreen(hwnd);
             0
         }
         _ => {

@@ -107,11 +107,11 @@ pub struct AtlasView {
     /// Settings page visibility (replaces the terminal sheet).
     pub(crate) settings_open: bool,
     /// What's New release highlights visibility (replaces the terminal sheet).
-    pub(crate) whats_new_open: bool,
+    pub(crate) about_open: bool,
     /// Settings tab mounted on top bar (stays until closed).
     pub(crate) settings_tab_open: bool,
     /// What's New tab mounted on top bar (stays until closed).
-    pub(crate) whats_new_tab_open: bool,
+    pub(crate) about_tab_open: bool,
     /// Workspace (new-tab profile) menu visibility.
     pub(crate) profile_menu: bool,
     /// Command palette (Ctrl+K / top-bar search icon).
@@ -212,6 +212,8 @@ pub struct AtlasView {
     pub(crate) mouse_down_sel_type: SelectionType,
     pub(crate) last_mouse_btn: Option<u8>,
     pub(crate) last_mouse_cell: Option<(usize, usize)>,
+    pub(crate) ime_marked_text: Option<String>,
+    pub(crate) ime_marked_cursor: Option<std::ops::Range<usize>>,
     pub(crate) settings_scroll_handle: ScrollHandle,
     pub(crate) palette_scroll_handle: ScrollHandle,
     pub(crate) settings_scroll_pos: f32,
@@ -272,11 +274,7 @@ impl AtlasView {
         let mut app_settings = load_app_settings();
 
         let current_pkg_version = env!("CARGO_PKG_VERSION");
-        let is_upgrade = match &app_settings.last_version_run {
-            Some(last) => last != current_pkg_version,
-            None => false,
-        };
-        let whats_new_open = is_upgrade && app_settings.show_whats_new_on_update;
+        let about_open = false;
         if app_settings.last_version_run.as_deref() != Some(current_pkg_version) {
             app_settings.last_version_run = Some(current_pkg_version.to_string());
             crate::config::save_app_settings(&app_settings);
@@ -344,9 +342,9 @@ impl AtlasView {
             last_theme_check: std::time::Instant::now(),
             registry,
             settings_open: false,
-            whats_new_open,
+            about_open,
             settings_tab_open: false,
-            whats_new_tab_open: whats_new_open,
+            about_tab_open: about_open,
             profile_menu: false,
             palette_open: false,
             palette_category: crate::ui::palette::PaletteCategory::All,
@@ -432,6 +430,8 @@ impl AtlasView {
             mouse_down_sel_type: SelectionType::Simple,
             last_mouse_btn: None,
             last_mouse_cell: None,
+            ime_marked_text: None,
+            ime_marked_cursor: None,
             settings_scroll_handle: ScrollHandle::new(),
             palette_scroll_handle: ScrollHandle::new(),
             settings_scroll_pos: 0.0,
@@ -981,16 +981,16 @@ impl AtlasView {
         view
     }
 
-    pub(crate) fn close_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.whats_new_open = false;
-        self.whats_new_tab_open = false;
+    pub(crate) fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.about_open = false;
+        self.about_tab_open = false;
         window.focus(&self.focus);
         cx.notify();
     }
 
-    pub(crate) fn open_whats_new(&mut self, cx: &mut Context<Self>) {
-        self.whats_new_tab_open = true;
-        self.whats_new_open = true;
+    pub(crate) fn open_about(&mut self, cx: &mut Context<Self>) {
+        self.about_tab_open = true;
+        self.about_open = true;
         self.settings_open = false;
         self.palette_open = false;
         cx.notify();
@@ -1118,12 +1118,13 @@ impl Render for AtlasView {
             }
         }
         let zoomed = crate::rounded_corners::is_zoomed();
+        let is_fullscreen = crate::rounded_corners::is_fullscreen();
 
-        // Track and persist resized window dimensions when floating (not zoomed/maximized)
+        // Track and persist resized window dimensions when floating (not zoomed/maximized/fullscreen)
         let cur_bounds = window.bounds();
         let cur_w = f32::from(cur_bounds.size.width);
         let cur_h = f32::from(cur_bounds.size.height);
-        if !zoomed && cur_w >= 480.0 && cur_h >= 280.0 {
+        if !zoomed && !is_fullscreen && cur_w >= 480.0 && cur_h >= 280.0 {
             if (self.app_settings.window_width - cur_w).abs() > 25.0
                 || (self.app_settings.window_height - cur_h).abs() > 25.0
             {
@@ -1147,7 +1148,7 @@ impl Render for AtlasView {
         // Window chrome and top tab bar use the cohesive application theme
         let tb = theme.clone();
 
-        let term_base = if self.settings_open || self.whats_new_open { theme.bg } else { active_bg };
+        let term_base = if self.settings_open || self.about_open { theme.bg } else { active_bg };
 
         // Inactive chrome ink (tab titles, bar icons). In translucent mode the
         // muted token sits on a semi-transparent bar, so over a bright blurred
@@ -1203,7 +1204,7 @@ impl Render for AtlasView {
 
         crate::rounded_corners::set_grid_snap_enabled(
             !self.settings_open
-                && !self.whats_new_open
+                && !self.about_open
                 && self.tabs.get(self.active).map(|t| t.panes.len() == 1).unwrap_or(false),
         );
         let bar = self.render_top_bar(&theme, is_sidebar_visible, chrome_bg, sheet_bg, zoomed, cx);
@@ -1218,8 +1219,8 @@ impl Render for AtlasView {
         let index = self.active.min(self.tabs.len().saturating_sub(1));
         let body: AnyElement = if self.settings_open {
             self.settings_page(&theme, cx)
-        } else if self.whats_new_open {
-            self.render_whats_new_tab_page(&theme, cx)
+        } else if self.about_open {
+            self.render_about_tab_page(&theme, cx)
         } else if self.tabs.is_empty() {
             div().flex_1().into_any_element()
         } else {
@@ -1322,7 +1323,7 @@ impl Render for AtlasView {
             .overflow_hidden()
             .child(tab_body)
             .with_animation(
-                ElementId::named_usize("body-anim", (self.settings_open as usize) + (self.whats_new_open as usize) * 2),
+                ElementId::named_usize("body-anim", (self.settings_open as usize) + (self.about_open as usize) * 2),
                 Animation::new(Duration::from_millis(BODY_IN_MS)).with_easing(ease_apple_snappy),
                 |el, delta| if delta < 0.999 { el.opacity(delta) } else { el },
             );
@@ -1337,7 +1338,7 @@ impl Render for AtlasView {
         // is never jammed against the top edge or cut in half when maximized, and floating controls
         // have dedicated clean clearance.
         let sheet_pt = if !is_top_tab_mode {
-            if zoomed { px(32.0) } else { px(28.0) }
+            px(28.0)
         } else {
             px(0.0)
         };
@@ -1411,8 +1412,8 @@ impl Render for AtlasView {
             let mut controls_bar = div()
                 .id(ElementId::named_usize("floating-controls-bar", 0))
                 .absolute()
-                .top(if zoomed { px(6.0) } else { px(2.0) })
-                .right(if zoomed { px(6.0) } else { px(2.0) })
+                .top(px(2.0))
+                .right(px(2.0))
                 .h(px(28.0))
                 .flex()
                 .flex_row()
@@ -1560,7 +1561,7 @@ impl Render for AtlasView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _: &MouseDownEvent, window, _cx| {
-                    if !view.settings_open && !view.whats_new_open && !view.palette_open && !view.profile_menu && !view.search_open {
+                    if !view.settings_open && !view.about_open && !view.palette_open && !view.profile_menu && !view.search_open {
                         window.focus(&view.focus);
                     }
                 }),

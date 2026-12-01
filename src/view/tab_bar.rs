@@ -35,14 +35,15 @@ impl AtlasView {
         let is_dark_theme = (0.2126 * tb.elevated_bg.r + 0.7152 * tb.elevated_bg.g + 0.0722 * tb.elevated_bg.b) < 0.45;
 
         // Ghostty-style minimalist top bar:
-        // Ultra-compact 32px (36px when zoomed) for maximum vertical terminal lines
+        // Keep height/padding identical across normal and maximized states
+        // since WM_NCCALCSIZE already pins the maximized client rect to rc_work.
         let bar_h = if is_sidebar_visible {
-            if zoomed { px(36.0) } else { px(32.0) }
+            px(32.0)
         } else {
-            if zoomed { px(48.0) } else { px(40.0) }
+            px(40.0)
         };
-        let bar_pt = if zoomed { px(4.0) } else { px(0.0) };
-        let bar_pl = if is_sidebar_visible { px(10.0) } else if zoomed { px(14.0) } else { px(10.0) };
+        let bar_pt = px(0.0);
+        let bar_pl = px(10.0);
 
         let mut bar = div()
             .flex()
@@ -188,7 +189,7 @@ impl AtlasView {
         // carrying the running process's own mark; inactive tabs are quiet with folder icon.
         // Tab close is visible on active and hover.
         for ix in 0..self.tabs.len() {
-            let active = ix == self.active && !self.settings_open && !self.whats_new_open;
+            let active = ix == self.active && !self.settings_open && !self.about_open;
             let tab = &self.tabs[ix];
             let pane = tab.panes.get(tab.active_pane);
             let label = match pane {
@@ -315,7 +316,7 @@ impl AtlasView {
                         if !view.tab_is_dragging {
                             view.active = ix;
                             view.settings_open = false;
-                            view.whats_new_open = false;
+                            view.about_open = false;
                             window.focus(&view.focus);
                             cx.notify();
                         }
@@ -421,7 +422,7 @@ impl AtlasView {
                     .active(move |style| style.opacity(0.82))
                     .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                         view.settings_open = true;
-                        view.whats_new_open = false;
+                        view.about_open = false;
                         window.focus(&view.settings_focus);
                         cx.notify();
                     }));
@@ -485,8 +486,8 @@ impl AtlasView {
         }
 
         // What's New tab pill: stays mounted on the tab bar until explicitly closed.
-        if self.whats_new_tab_open {
-            let active = self.whats_new_open;
+        if self.about_tab_open {
+            let active = self.about_open;
             let (max_w, min_w) = if active {
                 (180.0, 68.0)
             } else {
@@ -501,7 +502,7 @@ impl AtlasView {
             let pill_hot = if active { tb.chrome_fg_active } else { tb.chrome_fg_active };
 
             let mut wn_pill = div()
-                .id(ElementId::named_usize("tab-pill-whats-new", 0))
+                .id(ElementId::named_usize("tab-pill-about", 0))
                 .h(tab_h)
                 .relative()
                 .flex()
@@ -523,7 +524,7 @@ impl AtlasView {
                     .hover(move |style| style.bg(pill_hover).text_color(pill_hot))
                     .active(move |style| style.opacity(0.82))
                     .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                        view.whats_new_open = true;
+                        view.about_open = true;
                         view.settings_open = false;
                         cx.notify();
                     }));
@@ -535,8 +536,8 @@ impl AtlasView {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(|view, _: &MouseDownEvent, window, cx| {
-                        view.whats_new_tab_open = false;
-                        view.whats_new_open = false;
+                        view.about_tab_open = false;
+                        view.about_open = false;
                         window.focus(&view.focus);
                         cx.notify();
                     }),
@@ -554,11 +555,11 @@ impl AtlasView {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::NORMAL)
                         .truncate()
-                        .child("What's New"),
+                        .child("About"),
                 )
                 .child(
                     div()
-                        .id(ElementId::named_usize("tab-close-whats-new", 0))
+                        .id(ElementId::named_usize("tab-close-about", 0))
                         .w(px(18.0))
                         .h(px(18.0))
                         .flex_none()
@@ -575,15 +576,15 @@ impl AtlasView {
                         )
                         .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
-                            view.whats_new_tab_open = false;
-                            view.whats_new_open = false;
+                            view.about_tab_open = false;
+                            view.about_open = false;
                             window.focus(&view.focus);
                             cx.notify();
                         })),
                 );
 
 
-            tab_items.push((wn_pill.tab_pill_expand("whats-new-tab-pill-motion").into_any_element(), self.whats_new_open));
+            tab_items.push((wn_pill.tab_pill_expand("about-tab-pill-motion").into_any_element(), self.about_open));
         }
 
         // Thin separators between neighbouring tabs; hidden next to the active tab.

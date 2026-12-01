@@ -1907,16 +1907,38 @@ fn launch_installer_and_exit(installer_path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let res = std::process::Command::new(installer_path)
-            .args(&[
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
-                "/relaunch",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let is_msi = installer_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("msi"))
+            .unwrap_or(false);
+
+        let res = if is_msi {
+            let msi = installer_path.to_string_lossy();
+            let script = if let Ok(exe) = std::env::current_exe() {
+                format!(
+                    "msiexec /i \"{msi}\" /qn /norestart & start \"\" \"{}\"",
+                    exe.to_string_lossy()
+                )
+            } else {
+                format!("msiexec /i \"{msi}\" /qn /norestart")
+            };
+            std::process::Command::new("cmd")
+                .args(["/C", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+        } else {
+            std::process::Command::new(installer_path)
+                .args(&[
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/CLOSEAPPLICATIONS",
+                    "/RESTARTAPPLICATIONS",
+                    "/relaunch",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+        };
 
         match res {
             Ok(_) => {
@@ -2004,12 +2026,16 @@ pub(crate) fn parse_github_release(
             }
         };
 
-        // First pass: locate the primary architecture-matching Inno Setup executable
+        // First pass: locate the primary architecture-matching installer (.msi or .exe)
         for asset in &assets {
             if let (Some(name), Some(url)) = (&asset.name, &asset.browser_download_url) {
-                if name.starts_with("AtlasTerminal-Setup-") && name.ends_with(".exe") && arch_matches(name) {
+                let is_pkg = name.ends_with(".msi") || name.ends_with(".exe");
+                if name.starts_with("AtlasTerminal-Setup-") && is_pkg && arch_matches(name) {
                     if let Some(stripped) = name.strip_prefix("AtlasTerminal-Setup-") {
-                        let base = stripped.strip_suffix(".exe").unwrap_or(stripped);
+                        let base = stripped
+                            .strip_suffix(".msi")
+                            .or_else(|| stripped.strip_suffix(".exe"))
+                            .unwrap_or(stripped);
                         let v = base
                             .strip_suffix("-arm64")
                             .or_else(|| base.strip_suffix("-aarch64"))
@@ -2029,13 +2055,13 @@ pub(crate) fn parse_github_release(
             }
         }
 
-        // Fallback: any architecture-matching setup .exe, then any architecture-matching .exe
+        // Fallback: any architecture-matching setup .msi/.exe, then any architecture-matching .msi/.exe
         if installer_url.is_none() {
             for prefer_setup in [true, false] {
                 for asset in &assets {
                     if let (Some(name), Some(url)) = (&asset.name, &asset.browser_download_url) {
                         let lower = name.to_ascii_lowercase();
-                        if lower.ends_with(".exe")
+                        if (lower.ends_with(".msi") || lower.ends_with(".exe"))
                             && arch_matches(name)
                             && (!prefer_setup || lower.contains("setup"))
                         {

@@ -767,7 +767,7 @@ impl AtlasView {
     pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
-            self.whats_new_open = false;
+            self.about_open = false;
             self.settings_tab_open = true;
             self.settings_scrollbar_opacity = 1.0;
             self.settings_last_scroll_time = std::time::Instant::now();
@@ -780,7 +780,7 @@ impl AtlasView {
                 crate::config::SettingsTab::PixelArt => 300.0,
                 crate::config::SettingsTab::Shortcuts => 370.0,
                 crate::config::SettingsTab::Updates => 440.0,
-                crate::config::SettingsTab::WhatsNew => 520.0,
+                crate::config::SettingsTab::About => 520.0,
             };
             window.focus(&self.settings_focus);
         } else {

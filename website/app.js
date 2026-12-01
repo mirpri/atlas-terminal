@@ -152,7 +152,7 @@
         <div class="spec-line"><span class="spec-key">User</span><span class="spec-val">developer@atlas</span></div>
         <div class="spec-line"><span class="spec-key">OS</span><span class="spec-val">Windows 11 Pro 64-bit</span></div>
         <div class="spec-line"><span class="spec-key">Host</span><span class="spec-val">DirectX 12 (DWM Acrylic Blur)</span></div>
-        <div class="spec-line"><span class="spec-key">Terminal</span><span class="spec-val">Atlas Terminal v0.2.22 (GPUI Engine)</span></div>
+        <div class="spec-line"><span class="spec-key">Terminal</span><span class="spec-val">Atlas+ v0.2.53 (GPUI Engine)</span></div>
         <div class="spec-line"><span class="spec-key">Graphics</span><span class="spec-val">iTerm2 Inline Images (OSC 1337)</span></div>
         <div class="spec-line"><span class="spec-key">Satellites</span><span class="spec-val">atlas tools (port, jwt, qr, diff, hud)</span></div>
         <div class="spec-line"><span class="spec-key">CPU Usage</span><span class="spec-val">0.0% (Quiescent Idle)</span></div>
@@ -169,7 +169,7 @@
           <div class="spec-line"><span class="spec-key">User</span><span class="spec-val">developer@atlas</span></div>
           <div class="spec-line"><span class="spec-key">OS</span><span class="spec-val">Windows 11 Pro 64-bit</span></div>
           <div class="spec-line"><span class="spec-key">Host</span><span class="spec-val">DirectX 12 (DWM Acrylic Blur)</span></div>
-          <div class="spec-line"><span class="spec-key">Terminal</span><span class="spec-val">Atlas Terminal v0.2.22 (GPUI Engine)</span></div>
+          <div class="spec-line"><span class="spec-key">Terminal</span><span class="spec-val">Atlas+ v0.2.53 (GPUI Engine)</span></div>
           <div class="spec-line"><span class="spec-key">Graphics</span><span class="spec-val">iTerm2 Inline Images (OSC 1337)</span></div>
           <div class="spec-line"><span class="spec-key">Refresh</span><span class="spec-val">Native Frame Scheduler</span></div>
           <div class="spec-line"><span class="spec-key">CPU Usage</span><span class="spec-val">0.0% (Quiescent Idle)</span></div>
@@ -188,7 +188,7 @@
         <span style="color:#00e5ff;font-weight:600;">archlinux</span><span style="color:rgba(255,255,255,0.4);">:</span><span style="color:#10b981;font-weight:600;">~</span> <span style="color:#ffffff;">❯ atlas --version</span>
       </div>
       <div class="term-out-row">
-        <div>atlas-terminal <span style="color:var(--accent);">v0.2.22</span> (Windows Subsystem for Linux bridged socket)</div>
+        <div>atlas-terminal <span style="color:var(--accent);">v0.2.53</span> (Windows Subsystem for Linux bridged socket)</div>
         <div style="color:var(--terminal-dim);font-size:11px;margin-top:2px;">TrueColor 24-bit + OSC 1337 terminal graphics verified.</div>
       </div>
     `,
@@ -224,7 +224,7 @@
       </div>
     `,
     tools: `
-      <div style="color:var(--accent);font-weight:700;margin-bottom:4px;">Atlas Satellites — Subterminal Companion Tools (v0.2.22)</div>
+      <div style="color:var(--accent);font-weight:700;margin-bottom:4px;">Atlas Satellites — Subterminal Companion Tools (v0.2.53)</div>
       <div style="color:var(--terminal-dim);font-size:12px;margin-bottom:6px;">Zero-overhead embedded developer productivity satellites:</div>
       <div style="font-family:var(--font-mono);font-size:12px;line-height:1.6;">
         <div><span style="color:#38bdf8;">atlas port [num]</span>   - Listening port inspector &amp; 1-shot killer (e.g. atlas port 3000 -k)</div>
@@ -236,7 +236,7 @@
       </div>
     `,
     version: `
-      <div>Atlas Terminal <span style="color:var(--accent);">v0.2.22</span> (Rust 2024 / Zed GPUI DirectX)</div>
+      <div>Atlas+ <span style="color:var(--accent);">v0.2.53</span> (Rust 2024 / Zed GPUI DirectX)</div>
       <div style="color:rgba(255,255,255,0.6);font-size:11px;">Features: Satellites Suite, Dynamic Island HUD, acrylic blur / 0% glass mode, iTerm2 inline graphics</div>
     `,
   };

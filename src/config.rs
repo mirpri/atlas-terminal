@@ -230,7 +230,7 @@ pub fn pretty_shortcut(chord: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettingsTab {
-    WhatsNew,
+    About,
     General,
     Appearance,
     Typography,
@@ -245,7 +245,7 @@ pub enum SettingsTab {
 impl SettingsTab {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::WhatsNew => "whats_new",
+            Self::About => "about",
             Self::General => "general",
             Self::Appearance => "appearance",
             Self::Typography => "typography",
@@ -260,7 +260,7 @@ impl SettingsTab {
 
     pub fn from_str_name(s: &str) -> Self {
         match s.to_lowercase().as_str() {
-            "whats_new" | "whatsnew" | "whatnew" | "whats-new" | "changelog" | "added" | "new" => Self::WhatsNew,
+            "about" => Self::About,
             "appearance" | "themes" => Self::Appearance,
             "typography" | "font" | "caret" => Self::Typography,
             "scrolling" | "scroll" | "mouse" => Self::Scrolling,
@@ -268,7 +268,7 @@ impl SettingsTab {
             "tools" | "satellites" => Self::Tools,
             "pixel" | "pixelart" | "companion" => Self::PixelArt,
             "shortcuts" | "keyboard" => Self::Shortcuts,
-            "updates" | "about" | "config" => Self::Updates,
+            "updates" | "config" => Self::Updates,
             _ => Self::General,
         }
     }
@@ -368,12 +368,6 @@ pub struct AppSettingsFile {
     pub skipped_version: Option<String>,
     #[serde(default)]
     pub last_version_run: Option<String>,
-    #[serde(default = "default_show_whats_new")]
-    pub show_whats_new_on_update: bool,
-}
-
-fn default_show_whats_new() -> bool {
-    true
 }
 
 fn default_theme_mode() -> String {
@@ -533,7 +527,6 @@ impl Default for AppSettingsFile {
             last_seen_version: None,
             skipped_version: None,
             last_version_run: None,
-            show_whats_new_on_update: true,
         }
     }
 }
@@ -632,7 +625,7 @@ mod tests {
     #[test]
     fn test_settings_tab_string_conversion() {
         let tabs = [
-            SettingsTab::WhatsNew,
+            SettingsTab::About,
             SettingsTab::General,
             SettingsTab::Appearance,
             SettingsTab::Typography,
@@ -660,7 +653,6 @@ mod tests {
         settings.blur_enabled = false;
         settings.opacity = 0.45;
         settings.last_version_run = Some("0.2.39".to_string());
-        settings.show_whats_new_on_update = false;
         settings.smooth_cursor = false;
         settings.ascii_ink = false;
         settings.ascii_ink_size = "compact".to_string();
@@ -676,7 +668,6 @@ mod tests {
         assert_eq!(loaded.blur_enabled, false);
         assert_eq!(loaded.opacity, 0.45);
         assert_eq!(loaded.last_version_run.as_deref(), Some("0.2.39"));
-        assert_eq!(loaded.show_whats_new_on_update, false);
         assert_eq!(loaded.smooth_cursor, false);
         assert_eq!(loaded.ascii_ink, false);
         assert_eq!(loaded.ascii_ink_size, "compact");

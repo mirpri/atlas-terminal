@@ -123,7 +123,7 @@ pub enum Command {
     FindInTerminal,
     ToggleSidebar,
     Fullscreen,
-    WhatsNew,
+    About,
 }
 
 /// Action to execute from the palette (a built-in command, shell, recent dir, or opening a detected URL).
@@ -193,7 +193,7 @@ pub fn command_subtitle(cmd: Command) -> &'static str {
         Command::FontDec => "Display · Decrease terminal font size",
         Command::FontReset => "Display · Reset terminal font size to default",
         Command::CheckUpdates => "System · Check GitHub for Atlas updates",
-        Command::WhatsNew => "Help · What's new in Atlas Terminal (release highlights)",
+        Command::About => "Help · About Atlas+ and version info",
     }
 }
 
@@ -305,7 +305,7 @@ pub const COMMANDS: [(Command, &str, &str, &str); 40] = [
     (Command::FontDec, icons::SETTINGS, "Decrease font size", "Ctrl -"),
     (Command::FontReset, icons::SETTINGS, "Reset font size (default)", "Ctrl 0"),
     (Command::CheckUpdates, icons::REFRESH, "Check for updates", ""),
-    (Command::WhatsNew, icons::SPARKLE, "What's New in Atlas Terminal", ""),
+    (Command::About, icons::SPARKLE, "About Atlas+", ""),
 ];
 
 impl AtlasView {
@@ -953,11 +953,11 @@ impl AtlasView {
                 self.toggle_sidebar(cx);
             }
             Command::Fullscreen => {
-                crate::rounded_corners::window_button(1);
+                crate::rounded_corners::toggle_fullscreen();
                 cx.notify();
             }
-            Command::WhatsNew => {
-                self.open_whats_new(cx);
+            Command::About => {
+                self.open_about(cx);
             }
         }
     }

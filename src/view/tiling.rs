@@ -1000,6 +1000,11 @@ impl AtlasView {
                     Vec::new()
                 },
                 ghost_text: ghost_text.clone(),
+                ime_marked_text: if pane_ix == tab.active_pane {
+                    self.ime_marked_text.clone()
+                } else {
+                    None
+                },
                 active_search_match: if self.search_open {
                     Some(self.search_index)
                 } else {
@@ -1009,6 +1014,17 @@ impl AtlasView {
                     pane.ascii_ink.snapshot(self.app_settings.ascii_ink, self.app_settings.letter_animations)
                 } else {
                     crate::terminal::AsciiInkSnapshot::default()
+                },
+                input_handler_target: if pane_ix == tab.active_pane
+                    && !self.settings_open
+                    && !self.about_open
+                    && !self.palette_open
+                    && !self.search_open
+                    && !self.rename_open
+                {
+                    Some((self.focus.clone(), cx.entity()))
+                } else {
+                    None
                 },
             });
         }

@@ -40,7 +40,9 @@ pub struct TerminalElement {
     pub search_matches: Vec<(alacritty_terminal::index::Point, alacritty_terminal::index::Point)>,
     pub active_search_match: Option<usize>,
     pub ghost_text: Option<String>,
+    pub ime_marked_text: Option<String>,
     pub ascii_ink: crate::terminal::AsciiInkSnapshot,
+    pub input_handler_target: Option<(gpui::FocusHandle, gpui::Entity<crate::view::AtlasView>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -165,6 +167,13 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some((ref focus, ref entity)) = self.input_handler_target {
+            window.handle_input(
+                focus,
+                gpui::ElementInputHandler::new(bounds, entity.clone()),
+                cx,
+            );
+        }
         let theme = self.theme.clone();
         // OSC overrides (OSC 4 palette writes, OSC 10/11/12 dynamic colors)
         // live in the terminal, not the theme: pull them once per paint so a
@@ -411,7 +420,7 @@ impl Element for TerminalElement {
             if self.active_bg.a > 0.01 {
                 window.paint_quad(fill(bounds, self.active_bg));
             }
-    
+
         // Paint inline ghost-text autocomplete suggestion
         if let Some(ref ghost) = self.ghost_text {
             if let Some((target_row, target_col)) = cursor_cell {
@@ -1007,6 +1016,44 @@ impl Element for TerminalElement {
                     window,
                     cx,
                 );
+            }
+        }
+
+        // Paint inline IME composition (preedit) string at the cursor before commit
+        if let Some(ref preedit) = self.ime_marked_text {
+            if !preedit.is_empty() {
+                if let Some((target_row, target_col)) = cursor_cell {
+                    let preedit_run = TextRun {
+                        len: preedit.len(),
+                        font: self.font.clone(),
+                        color: theme.fg.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = text_system.shape_line(
+                        preedit.clone().into(),
+                        font_size,
+                        &[preedit_run],
+                        None,
+                    );
+                    let max_x = (f32::from(bounds.right()) - f32::from(line.width) - 4.0).max(left);
+                    let px0 = (left + cell_width * target_col as f32).min(max_x);
+                    let py0 = top + cell_height * target_row as f32 + self.subpixel_y;
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(px0 - 2.0), px(py0)),
+                            gpui::size(line.width + px(4.0), px(cell_height)),
+                        ),
+                        theme.elevated_bg,
+                    ));
+                    let _ = line.paint(
+                        point(px(px0), px(py0)),
+                        px(cell_height),
+                        window,
+                        cx,
+                    );
+                }
             }
         }
 

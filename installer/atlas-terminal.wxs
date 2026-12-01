@@ -1,0 +1,88 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Atlas+"
+    Manufacturer="Atlas+ Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="B4C26E92-3B47-4E28-86F0-55E04F2F125E"
+    Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Atlas+ is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="assets\atlas.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Atlas Terminal" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Atlas+" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Atlas+" Level="1">
+      <ComponentGroupRef Id="AppComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File Id="AtlasTerminalExe" Source="$(var.BinDir)\atlas-terminal.exe" KeyPath="yes" />
+        <Environment
+          Id="AddToUserPath"
+          Name="PATH"
+          Value="[INSTALLFOLDER]"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="no" />
+      </Component>
+      <Component Id="CliExecutable" Guid="*">
+        <File Id="AtlasCliExe" Source="$(var.BinDir)\atlas.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ExplorerContextMenu" Guid="*">
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\AtlasTerminal" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="Open in Atlas+" KeyPath="yes" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]atlas-terminal.exe" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]atlas-terminal.exe&quot; &quot;%V&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\AtlasTerminal" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="Open in Atlas+" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]atlas-terminal.exe" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]atlas-terminal.exe&quot; &quot;%V&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\Drive\shell\AtlasTerminal" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="Open in Atlas+" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]atlas-terminal.exe" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]atlas-terminal.exe&quot; &quot;%V&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+      <Component Id="LicenseDoc" Guid="*">
+        <File Id="LicenseFile" Source="LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeDoc" Guid="*">
+        <File Id="ReadmeFile" Source="README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="*">
+      <Shortcut
+        Id="ApplicationStartMenuShortcut"
+        Name="Atlas+"
+        Description="GPU-accelerated terminal for Windows"
+        Target="[INSTALLFOLDER]atlas-terminal.exe"
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="AppIcon" />
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\AtlasPlus" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

@@ -89,6 +89,7 @@ icon_assets![
     (CLOUD_DOWNLOAD, "cloud-download"),
     (WINDOW_NEW, "window-new"),
     (SATELLITE, "satellite"),
+    (INFO, "info"),
 ];
 
 /// Render an embedded vector icon element.

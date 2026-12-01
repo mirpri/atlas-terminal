@@ -4,7 +4,10 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
-use gpui::{ClipboardItem, Context, Keystroke, Pixels, Rgba, Window};
+use gpui::{
+    Bounds, ClipboardItem, Context, EntityInputHandler, Keystroke, Pixels, Rgba, UTF16Selection,
+    Window, px,
+};
 
 use crate::config::{
     default_shortcuts, format_keystroke_chord, ACTION_CLEAR_SCROLLBACK,
@@ -544,9 +547,9 @@ impl AtlasView {
         }
 
         // When What's New tab is open, Esc or Ctrl+W closes it.
-        if self.whats_new_open {
+        if self.about_open {
             if key == "escape" || key == "esc" || (modifiers.control && (key == "w" || key == "W")) {
-                self.close_whats_new(window, cx);
+                self.close_about(window, cx);
                 return;
             }
             return;
@@ -597,11 +600,7 @@ impl AtlasView {
                     self.settings_search_query.clear();
                     self.settings_search_active = false;
                     cx.notify();
-                    return;
                 }
-                self.settings_open = false;
-                window.focus(&self.focus);
-                cx.notify();
                 return;
             }
             if self.profile_menu {
@@ -933,7 +932,7 @@ impl AtlasView {
                     return;
                 }
                 if chord == self.get_shortcut(ACTION_FULLSCREEN) {
-                    crate::rounded_corners::window_button(1);
+                    crate::rounded_corners::toggle_fullscreen();
                     cx.notify();
                     return;
                 }
@@ -1262,55 +1261,221 @@ impl AtlasView {
         }
 
         let mode = self.active_mode();
+        let is_plain_text_key = !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && (key == "space" || ks.key_char.is_some())
+            && !matches!(
+                key,
+                "enter"
+                    | "return"
+                    | "tab"
+                    | "backspace"
+                    | "escape"
+                    | "esc"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+                    | "home"
+                    | "end"
+                    | "pageup"
+                    | "pagedown"
+                    | "insert"
+                    | "delete"
+                    | "f1"
+                    | "f2"
+                    | "f3"
+                    | "f4"
+                    | "f5"
+                    | "f6"
+                    | "f7"
+                    | "f8"
+                    | "f9"
+                    | "f10"
+                    | "f11"
+                    | "f12"
+            );
+
+        // Let plain character keys and IME-intercepted keys (VK_PROCESSKEY) flow through
+        // TranslateMessage -> WM_CHAR / WM_IME_COMPOSITION -> EntityInputHandler.
+        if is_plain_text_key {
+            return;
+        }
+
         if let Some(bytes) = keymap::to_bytes(ks, mode) {
-            let ink_enabled = self.app_settings.ascii_ink;
-            let letter_anim = self.app_settings.letter_animations;
-            let ink_size = self.app_settings.ascii_ink_size.clone();
-
-            if ink_enabled || letter_anim {
-                if let Some(pane) = self.active_pane_mut() {
-                    let (cur_col, cur_row, cols, rows, can_animate) = {
-                        let sess = pane.session.borrow();
-                        let content = sess.term.renderable_content();
-                        let offset = content.display_offset as i32;
-                        let r = (content.cursor.point.line.0 + offset).max(0) as usize;
-                        let c = content.cursor.point.column.0;
-                        let is_alt = sess.term.mode().contains(TermMode::ALT_SCREEN);
-                        let show = sess.term.mode().contains(TermMode::SHOW_CURSOR);
-                        let ok = !is_alt && show && offset == 0 && r < sess.rows && c < sess.cols;
-                        (c, r, sess.cols, sess.rows, ok)
-                    };
-                    pane.ascii_ink.resize(cols, rows);
-                    pane.ascii_ink.set_scale_from_name(&ink_size);
-
-                    if can_animate {
-                        let is_backspace = key == "backspace" || bytes == [0x08] || bytes == [0x7f];
-                        let is_enter = key == "enter" || key == "return" || bytes == [b'\r'] || bytes == [b'\n'];
-
-                        if is_backspace {
-                            if ink_enabled {
-                                let target_col = cur_col.saturating_sub(1) as f32;
-                                pane.ascii_ink.dissolve(target_col, cur_row as f32);
-                            }
-                        } else if is_enter {
-                            if ink_enabled {
-                                pane.ascii_ink.streak(cur_col as f32, cur_row as f32, 0.0, (cur_row + 1) as f32, 1);
-                            }
-                        } else if !modifiers.control && !modifiers.alt && (key.chars().count() == 1 || (bytes.len() <= 4 && bytes.iter().all(|&b| b >= 32))) {
-                            if ink_enabled {
-                                pane.ascii_ink.splash(cur_col as f32, cur_row as f32, 1.0, 2);
-                            }
-                            if letter_anim {
-                                pane.ascii_ink.pop_letter(cur_col, cur_row);
-                                pane.ascii_ink.jostle_line(cur_col, cur_row);
-                            }
-                        }
-                    }
-                }
-            }
+            let is_backspace = key == "backspace" || bytes == [0x08] || bytes == [0x7f];
+            let is_enter = key == "enter" || key == "return" || bytes == [b'\r'] || bytes == [b'\n'];
+            let is_printable = !modifiers.control
+                && !modifiers.alt
+                && (key.chars().count() == 1
+                    || (bytes.len() <= 4 && bytes.iter().all(|&b| b >= 32)));
+            self.trigger_typing_effects(is_backspace, is_enter, is_printable);
 
             self.write_to_shell(&bytes);
+            cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    fn trigger_typing_effects(&mut self, is_backspace: bool, is_enter: bool, is_printable: bool) {
+        let ink_enabled = self.app_settings.ascii_ink;
+        let letter_anim = self.app_settings.letter_animations;
+        let ink_size = self.app_settings.ascii_ink_size.clone();
+        if !ink_enabled && !letter_anim {
+            return;
+        }
+        let Some(pane) = self.active_pane_mut() else {
+            return;
+        };
+        let (cur_col, cur_row, cols, rows, can_animate) = {
+            let sess = pane.session.borrow();
+            let content = sess.term.renderable_content();
+            let offset = content.display_offset as i32;
+            let r = (content.cursor.point.line.0 + offset).max(0) as usize;
+            let c = content.cursor.point.column.0;
+            let is_alt = sess.term.mode().contains(TermMode::ALT_SCREEN);
+            let show = sess.term.mode().contains(TermMode::SHOW_CURSOR);
+            let ok = !is_alt && show && offset == 0 && r < sess.rows && c < sess.cols;
+            (c, r, sess.cols, sess.rows, ok)
+        };
+        pane.ascii_ink.resize(cols, rows);
+        pane.ascii_ink.set_scale_from_name(&ink_size);
+
+        if !can_animate {
+            return;
+        }
+        if is_backspace {
+            if ink_enabled {
+                let target_col = cur_col.saturating_sub(1) as f32;
+                pane.ascii_ink.dissolve(target_col, cur_row as f32);
+            }
+        } else if is_enter {
+            if ink_enabled {
+                pane.ascii_ink
+                    .streak(cur_col as f32, cur_row as f32, 0.0, (cur_row + 1) as f32, 1);
+            }
+        } else if is_printable {
+            if ink_enabled {
+                pane.ascii_ink.splash(cur_col as f32, cur_row as f32, 1.0, 2);
+            }
+            if letter_anim {
+                pane.ascii_ink.pop_letter(cur_col, cur_row);
+                pane.ascii_ink.jostle_line(cur_col, cur_row);
+            }
+        }
+    }
+}
+
+impl EntityInputHandler for AtlasView {
+    fn text_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.ime_marked_text.clone()?;
+        *adjusted_range = Some(0..text.encode_utf16().count());
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.ime_marked_cursor.clone().unwrap_or(0..0),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.ime_marked_text
+            .as_ref()
+            .map(|t| 0..t.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.ime_marked_text = None;
+        self.ime_marked_cursor = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_text = None;
+        self.ime_marked_cursor = None;
+        if !text.is_empty() {
+            self.cursor_on = true;
+            self.cursor_last_typing = std::time::Instant::now();
+            self.trigger_typing_effects(false, false, true);
+            self.write_to_shell(text.as_bytes());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if new_text.is_empty() {
+            self.ime_marked_text = None;
+            self.ime_marked_cursor = None;
+        } else {
+            self.ime_marked_text = Some(new_text.to_string());
+            self.ime_marked_cursor = new_selected_range;
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let pane = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.panes.get(t.active_pane))?;
+        let sess = pane.session.borrow();
+        let content = sess.term.renderable_content();
+        let offset = content.display_offset as i32;
+        let row = (content.cursor.point.line.0 + offset).max(0) as f32;
+        let col = content.cursor.point.column.0 as f32;
+        let cell_w = sess.cell_width.max(1.0);
+        let cell_h = sess.cell_height.max(1.0);
+        let x = f32::from(element_bounds.origin.x) + col * cell_w;
+        let y = f32::from(element_bounds.origin.y) + row * cell_h;
+        Some(Bounds::new(
+            gpui::point(px(x), px(y)),
+            gpui::size(px(cell_w), px(cell_h)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }

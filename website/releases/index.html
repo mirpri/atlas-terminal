@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Releases & Downloads — Atlas Terminal</title>
-  <meta name="description" content="Download official binary releases and view changelogs for Atlas Terminal." />
+  <title>Releases & Downloads — Atlas+</title>
+  <meta name="description" content="Download official x64 and ARM64 MSI releases and view changelogs for Atlas+." />
   <meta name="color-scheme" content="light dark" />
   <link rel="icon" type="image/x-icon" href="../assets/atlas.ico" />
   <link rel="apple-touch-icon" href="../assets/app-icon.png" />
@@ -30,8 +30,8 @@
     <div class="container nav-container">
       <nav class="nav-bar" aria-label="Main Navigation">
         <a href="../index.html" class="nav-brand">
-          <img src="../assets/app-icon.png" alt="Atlas Logo" class="nav-brand-icon" />
-          <span>Atlas Terminal</span>
+          <img src="../assets/app-icon.png" alt="Atlas+ Logo" class="nav-brand-icon" />
+          <span>Atlas+</span>
         </a>
         <div class="nav-links">
           <a href="../index.html#features" class="nav-link">features</a>
@@ -41,7 +41,7 @@
         </div>
         <div class="nav-actions">
           <button class="theme-toggle-btn" aria-label="Toggle color theme"></button>
-          <a href="https://github.com/akrram0/atlas-terminal" target="_blank" rel="noopener noreferrer" class="github-pill">
+          <a href="https://github.com/mirpri/atlas-terminal" target="_blank" rel="noopener noreferrer" class="github-pill">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/>
             </svg>
@@ -54,18 +54,80 @@
 
   <main class="container">
     <div class="section-header" style="margin-top: 16px;">
-      <h1 class="section-title">Official Releases & Checksums</h1>
-      <p class="section-desc">Every release is digitally compiled on GitHub Actions, accompanied by cryptographic SHA-256 manifests.</p>
+      <h1 class="section-title">Official Releases</h1>
+      <p class="section-desc">Per-user Windows MSI installers compiled on GitHub Actions for both x64 and ARM64.</p>
     </div>
 
-    <!-- Latest Release: v0.2.25 -->
+    <!-- Latest Release: v0.2.53 -->
+    <div class="release-card">
+      <div class="release-header">
+        <div class="release-title">
+          <span>v0.2.53</span>
+          <span class="release-pill" style="margin-bottom:0;padding:2px 8px;font-size:11px;">
+            <span class="status-dot"></span> Latest Stable
+          </span>
+        </div>
+        <div class="release-date">Published 2026-12-01</div>
+      </div>
+
+      <p style="font-size:14px;color:var(--fg);margin-bottom:14px;">
+        Atlas+ release featuring native x64 &amp; ARM64 MSI installers, File Explorer context menu integration, Windows IME support, true borderless F11 fullscreen, Nushell support, and browser-style tabs.
+      </p>
+
+      <ul style="font-size:13px;color:var(--muted);margin-bottom:16px;padding-left:18px;line-height:1.7;">
+        <li><strong>Per-User MSI Installers (x64 &amp; ARM64)</strong>: Clean WiX v4/v5 MSI packages with <code>Open in Atlas+</code> File Explorer context menu entries, Start Menu shortcut, <code>atlas</code> CLI on PATH, and silent in-app <code>msiexec</code> updates.</li>
+        <li><strong>Windows IME &amp; Inline Preedit</strong>: Native GPUI <code>EntityInputHandler</code> integration with cursor-aligned candidate positioning and inline preedit rendering for Chinese/Japanese/Korean IMEs.</li>
+        <li><strong>True Borderless Fullscreen (F11)</strong>: Covers the full monitor without rounded corners or DWM borders, preserves floating window dimensions on exit, and keeps titlebar height consistent when maximized.</li>
+        <li><strong>Browser-Style Tabs &amp; Refined Typography</strong>: Rebranded Atlas+ chrome, Nushell profile &amp; OSC 7/9;9 CWD tracking, font picker, Powerline vector glyphs, ligatures, Settings &rarr; About page, and clearable shortcuts.</li>
+      </ul>
+
+      <!-- Asset Downloads Grid -->
+      <div class="asset-download-grid">
+        <div class="asset-card">
+          <div class="asset-name">AtlasTerminal-Setup-0.2.53-x64.msi</div>
+          <div class="asset-meta">Windows MSI Installer • x64</div>
+          <div style="margin-bottom:12px;">
+            <a href="https://github.com/mirpri/atlas-terminal/releases/download/v0.2.53/AtlasTerminal-Setup-0.2.53-x64.msi" class="btn-primary" style="padding:6px 14px;font-size:12px;width:100%;justify-content:center;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span>Download x64 MSI</span>
+            </a>
+          </div>
+          <div class="checksum-box">
+            <span class="checksum-label">Install Scope</span>
+            <span class="checksum-value">Per-user install (no admin required)</span>
+          </div>
+        </div>
+
+        <div class="asset-card">
+          <div class="asset-name">AtlasTerminal-Setup-0.2.53-arm64.msi</div>
+          <div class="asset-meta">Windows MSI Installer • ARM64</div>
+          <div style="margin-bottom:12px;">
+            <a href="https://github.com/mirpri/atlas-terminal/releases/download/v0.2.53/AtlasTerminal-Setup-0.2.53-arm64.msi" class="btn-secondary" style="padding:6px 14px;font-size:12px;width:100%;justify-content:center;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span>Download ARM64 MSI</span>
+            </a>
+          </div>
+          <div class="checksum-box">
+            <span class="checksum-label">Install Scope</span>
+            <span class="checksum-value">Per-user install (Windows on ARM)</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Release: v0.2.25 -->
     <div class="release-card">
       <div class="release-header">
         <div class="release-title">
           <span>v0.2.25</span>
-          <span class="release-pill" style="margin-bottom:0;padding:2px 8px;font-size:11px;">
-            <span class="status-dot"></span> Latest Stable
-          </span>
         </div>
         <div class="release-date">Published 2026-11-07</div>
       </div>
@@ -428,13 +490,13 @@
   <footer class="container">
     <div class="site-footer">
       <div class="footer-left">
-        <img src="../assets/app-icon.png" alt="Atlas" style="width:16px;height:16px;border-radius:4px;" />
-        <span>Atlas Terminal Releases</span>
+        <img src="../assets/app-icon.png" alt="Atlas+" style="width:16px;height:16px;border-radius:4px;" />
+        <span>Atlas+ Releases</span>
       </div>
       <div class="footer-links">
         <a href="../index.html">home</a>
         <a href="../docs/index.html">docs</a>
-        <a href="https://github.com/akrram0/atlas-terminal" target="_blank" rel="noopener noreferrer">source</a>
+        <a href="https://github.com/mirpri/atlas-terminal" target="_blank" rel="noopener noreferrer">source</a>
       </div>
     </div>
   </footer>

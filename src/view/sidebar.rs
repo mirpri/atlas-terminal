@@ -123,7 +123,7 @@ impl AtlasView {
                 .overflow_hidden();
 
             for ix in 0..self.tabs.len() {
-                let active = ix == self.active && !self.settings_open && !self.whats_new_open;
+                let active = ix == self.active && !self.settings_open && !self.about_open;
                 let tab = &self.tabs[ix];
                 let pane = tab.panes.get(tab.active_pane);
                 let icon = match pane {
@@ -178,7 +178,7 @@ impl AtlasView {
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                             view.active = ix;
                             view.settings_open = false;
-                            view.whats_new_open = false;
+                            view.about_open = false;
                             window.focus(&view.focus);
                             cx.notify();
                         }));
@@ -238,11 +238,11 @@ impl AtlasView {
                 .border_t_1()
                 .border_color(tb.hairline);
 
-            if self.whats_new_tab_open {
-                let is_wn_active = self.whats_new_open;
+            if self.about_tab_open {
+                let is_wn_active = self.about_open;
                 footer = footer.child(
                     div()
-                        .id(ElementId::named_usize("sidebar-compact-whats-new", 0))
+                        .id(ElementId::named_usize("sidebar-compact-about", 0))
                         .w(px(32.0))
                         .h(px(32.0))
                         .flex()
@@ -259,7 +259,7 @@ impl AtlasView {
                                 .text_color(if is_wn_active { tb.accent } else { chrome_ink }),
                         )
                         .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                            view.whats_new_open = true;
+                            view.about_open = true;
                             view.settings_open = false;
                             cx.notify();
                         })),
@@ -424,7 +424,7 @@ impl AtlasView {
         let mut prev_active = true;
 
         for ix in 0..self.tabs.len() {
-            let active = ix == self.active && !self.settings_open && !self.whats_new_open;
+            let active = ix == self.active && !self.settings_open && !self.about_open;
             let tab = &self.tabs[ix];
             let pane = tab.panes.get(tab.active_pane);
             let label = match pane {
@@ -541,7 +541,7 @@ impl AtlasView {
                         if !view.tab_is_dragging {
                             view.active = ix;
                             view.settings_open = false;
-                            view.whats_new_open = false;
+                            view.about_open = false;
                             window.focus(&view.focus);
                             cx.notify();
                         }
@@ -610,14 +610,14 @@ impl AtlasView {
             .border_t_1()
             .border_color(tb.hairline);
 
-        if self.whats_new_tab_open {
-            let is_wn_active = self.whats_new_open;
+        if self.about_tab_open {
+            let is_wn_active = self.about_open;
             let wn_pill_bg = if is_wn_active { sheet_bg } else { rgba(0x00000000) };
             let wn_icon_color = if is_wn_active { tb.accent } else { chrome_ink };
 
             footer = footer.child(
                 div()
-                    .id(ElementId::named_usize("sidebar-whats-new-btn", 0))
+                    .id(ElementId::named_usize("sidebar-about-btn", 0))
                     .h(px(30.0))
                     .w(relative(1.0))
                     .px(px(8.0))
@@ -646,12 +646,12 @@ impl AtlasView {
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::NORMAL)
-                                    .child("What's New"),
+                                    .child("About"),
                             ),
                     )
                     .child(
                         div()
-                            .id(ElementId::named_usize("sidebar-close-whats-new", 0))
+                            .id(ElementId::named_usize("sidebar-close-about", 0))
                             .w(px(16.0))
                             .h(px(16.0))
                             .flex()
@@ -666,14 +666,14 @@ impl AtlasView {
                             )
                             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                view.whats_new_tab_open = false;
-                                view.whats_new_open = false;
+                                view.about_tab_open = false;
+                                view.about_open = false;
                                 window.focus(&view.focus);
                                 cx.notify();
                             })),
                     )
                     .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                        view.whats_new_open = true;
+                        view.about_open = true;
                         view.settings_open = false;
                         cx.notify();
                     })),

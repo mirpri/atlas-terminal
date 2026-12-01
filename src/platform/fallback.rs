@@ -5,6 +5,10 @@ pub fn apply() {}
 pub fn is_zoomed() -> bool {
     false
 }
+pub fn is_fullscreen() -> bool {
+    false
+}
+pub fn toggle_fullscreen() {}
 pub fn is_active() -> bool {
     true
 }
