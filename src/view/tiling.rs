@@ -451,15 +451,15 @@ impl AtlasView {
                         if let Some((pt, _)) = view.point_from_mouse(event.position, pane_down) {
                             if let Some(tab) = view.tabs.get(view.active) {
                                 if let Some(pane) = tab.panes.get(pane_down) {
-                                    let term = &pane.session.borrow().term;
-                                    if let Some(detected) = crate::url::find_url_at_point(term, pt)
-                                    {
-                                        crate::url::open_target(
-                                            &detected.url,
-                                            &view.app_settings.default_editor,
-                                            pane.cwd.as_deref(),
-                                        );
+                                    let detected = crate::url::find_url_at_point(&pane.session.borrow().term, pt);
+                                    if let Some(detected) = detected {
+                                        let cwd = pane.cwd.clone();
                                         view.mouse_down_pane = None;
+                                        view.open_with_editor(
+                                            move |settings| crate::url::open_target(&detected.url, settings, cwd.as_deref()),
+                                            window,
+                                            cx,
+                                        );
                                         return;
                                     }
                                 }

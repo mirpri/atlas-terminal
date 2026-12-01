@@ -2,8 +2,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, FontWeight, IntoElement,
-    Rgba, div, px, rgb, rgba,
+    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, IntoElement,
+    Rgba, Stateful, div, px, relative, rgb, rgba,
 };
 
 use crate::icons;
@@ -13,6 +13,101 @@ use crate::view::AtlasView;
 fn is_dark(theme: &Theme) -> bool {
     let lum = 0.2126 * theme.elevated_bg.r + 0.7152 * theme.elevated_bg.g + 0.0722 * theme.elevated_bg.b;
     lum < 0.45
+}
+
+fn picker_colors(theme: &Theme) -> (Rgba, Rgba) {
+    if is_dark(theme) {
+        (rgba(0xFFFFFF0D), rgb(0xFFFFFF))
+    } else {
+        (rgba(0x00000008), rgb(0x0F172A))
+    }
+}
+
+pub(crate) fn picker_button(
+    id: impl Into<ElementId>,
+    label: String,
+    expanded: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (bg, title) = picker_colors(theme);
+    let border = if expanded {
+        theme.accent
+    } else if is_dark(theme) {
+        rgba(0xFFFFFF18)
+    } else {
+        rgba(0x00000014)
+    };
+    let hover = theme.card_hover;
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(5.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(move |style| style.bg(hover))
+        .cursor_pointer()
+        .child(
+            div()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(title)
+                .child(label),
+        )
+        .child(
+            icons::icon(if expanded { icons::CHEVRON_UP } else { icons::CHEVRON_DOWN })
+                .size(px(11.0))
+                .text_color(theme.chrome_fg),
+        )
+}
+
+pub(crate) fn picker_grid(theme: &Theme) -> Div {
+    div()
+        .w(relative(1.0))
+        .px(px(20.0))
+        .pt(px(12.0))
+        .pb(px(16.0))
+        .flex()
+        .flex_wrap()
+        .gap(px(6.0))
+        .border_b_1()
+        .border_color(theme.hairline)
+}
+
+pub(crate) fn picker_choice(
+    id: impl Into<ElementId>,
+    label: String,
+    selected: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (bg, title) = picker_colors(theme);
+    let hover = theme.card_hover;
+    div()
+        .id(id)
+        .max_w(relative(1.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .bg(if selected { theme.card_active } else { bg })
+        .border_1()
+        .border_color(if selected { theme.accent } else { theme.hairline })
+        .text_size(px(12.0))
+        .text_color(if selected { title } else { theme.chrome_fg })
+        .hover(move |style| style.bg(hover).text_color(title))
+        .cursor_pointer()
+        .child(div().min_w(px(0.0)).truncate().child(label))
+        .when(selected, |choice| {
+            choice.child(icons::icon(icons::CHECK).size(px(11.0)).text_color(theme.accent))
+        })
 }
 
 /// Numerical stepper with native SVG minus and plus icons (zero unicode icons).
@@ -190,6 +285,17 @@ pub fn pill_button(
     on_click: impl Fn(&mut AtlasView, &mut Context<AtlasView>) + 'static,
     cx: &mut Context<AtlasView>,
 ) -> AnyElement {
+    pill_button_with_window(label, id, active, theme, move |view, _, cx| on_click(view, cx), cx)
+}
+
+pub fn pill_button_with_window(
+    label: String,
+    id: usize,
+    active: bool,
+    theme: &Theme,
+    on_click: impl Fn(&mut AtlasView, &mut gpui::Window, &mut Context<AtlasView>) + 'static,
+    cx: &mut Context<AtlasView>,
+) -> AnyElement {
     let dark = is_dark(theme);
     let hover_bg = theme.card_hover;
     let active_press_bg = if active {
@@ -242,8 +348,8 @@ pub fn pill_button(
         .hover(move |style| style.bg(if active { bg } else { hover_bg }))
         .active(move |style| style.bg(active_press_bg).opacity(0.82))
         .child(label)
-        .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
-            on_click(view, cx);
+        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+            on_click(view, window, cx);
         }));
 
     button.into_any_element()

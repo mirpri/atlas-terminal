@@ -5,12 +5,14 @@
 mod config;
 mod cwd;
 pub mod discovery;
+mod editor;
 mod icons;
 pub mod image_osc;
 mod keymap;
 pub mod motion;
 pub mod process;
 mod session;
+mod ssh_config;
 mod terminal;
 mod theme;
 pub mod tiling;
@@ -26,6 +28,9 @@ use gpui::{
     App, AppContext as _, Application, Bounds, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, px, size,
 };
+
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 480.0;
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 280.0;
 
 pub(crate) fn user_data_dir() -> std::path::PathBuf {
     // 1. Portable mode: if portable.txt or settings.json exists right next to the executable,
@@ -277,8 +282,8 @@ fn main() {
         #[cfg(windows)]
         rounded_corners::set_opacity(if should_blur { loaded_opacity } else { 1.0 });
 
-        let win_w = loaded_settings.window_width.clamp(480.0, 3840.0);
-        let win_h = loaded_settings.window_height.clamp(280.0, 2160.0);
+        let win_w = loaded_settings.window_width.clamp(MIN_WINDOW_WIDTH, 3840.0);
+        let win_h = loaded_settings.window_height.clamp(MIN_WINDOW_HEIGHT, 2160.0);
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         cx.open_window(
             WindowOptions {
@@ -294,7 +299,7 @@ fn main() {
                     WindowBackgroundAppearance::Opaque
                 },
                 window_decorations: Some(WindowDecorations::Client),
-                window_min_size: Some(size(px(640.0), px(420.0))),
+                window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
                 is_resizable: true,
                 is_movable: true,
                 is_minimizable: true,

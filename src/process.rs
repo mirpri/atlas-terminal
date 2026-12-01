@@ -138,38 +138,14 @@ mod imp {
         let base = exe.strip_suffix(".exe").unwrap_or(exe);
         let lower = base.to_ascii_lowercase();
 
-        let (display_name, icon) = match lower.as_str() {
-            "agy" | "antigravity" => ("Antigravity".to_string(), icons::ANTIGRAVITY_MARK),
-            "opencode" => ("OpenCode".to_string(), icons::OPENCODE_MARK),
-            "claude" => ("Claude Code".to_string(), icons::CLAUDE_MARK),
-            "cursor" => ("Cursor".to_string(), icons::CURSOR_MARK),
-            "lazygit" => ("LazyGit".to_string(), icons::GIT),
-            "git" => ("Git".to_string(), icons::GIT),
-            "fastfetch" => ("Fastfetch".to_string(), icons::TERMINAL),
-            "starship" => ("Starship".to_string(), icons::TERMINAL),
-            "oh-my-posh" => ("Oh My Posh".to_string(), icons::TERMINAL),
-            "nvim" => ("Neovim".to_string(), icons::TERMINAL),
-            "vim" => ("Vim".to_string(), icons::TERMINAL),
-            "cargo" => ("Cargo".to_string(), icons::TERMINAL),
-            "rustc" => ("Rustc".to_string(), icons::TERMINAL),
-            "python" | "python3" => ("Python".to_string(), icons::TERMINAL),
-            "node" => ("Node".to_string(), icons::TERMINAL),
-            "pnpm" => ("pnpm".to_string(), icons::TERMINAL),
-            "npm" => ("npm".to_string(), icons::TERMINAL),
-            "bun" => ("Bun".to_string(), icons::TERMINAL),
-            "deno" => ("Deno".to_string(), icons::TERMINAL),
-            "btop" => ("btop".to_string(), icons::TERMINAL),
-            "htop" => ("htop".to_string(), icons::TERMINAL),
-            "ssh" => ("ssh".to_string(), icons::TERMINAL),
-            "docker" => ("Docker".to_string(), icons::TERMINAL),
-            "wsl" => {
-                if let Some(distro) = crate::wsl::default_distro() {
-                    (distro.title.clone(), distro.icon)
-                } else {
-                    ("WSL".to_string(), icons::LINUX)
-                }
+        let (display_name, icon) = if lower == "wsl" {
+            match crate::wsl::default_distro() {
+                Some(distro) => (distro.title.clone(), distro.icon),
+                None => ("WSL".to_string(), icons::LINUX),
             }
-            _ => (base.to_string(), icons::TERMINAL),
+        } else {
+            let (title, icon) = icons::tool_brand(&lower).unwrap_or((base, icons::TERMINAL));
+            (title.to_string(), icon)
         };
 
         ForegroundProcess {
@@ -231,12 +207,19 @@ mod imp {
                         | "antigravity"
                         | "opencode"
                         | "claude"
+                        | "codex"
+                        | "copilot"
+                        | "pi"
+                        | "omp"
+                        | "grok"
                         | "cursor"
+                        | "yazi"
                         | "lazygit"
                         | "nvim"
                         | "cargo"
                         | "fastfetch"
                         | "btop"
+                        | "btop4win"
                 )
             });
 
@@ -294,7 +277,7 @@ mod tests {
 
             let cargo = imp::brand_for_exe("cargo.exe");
             assert_eq!(cargo.display_name, "Cargo");
-            assert_eq!(cargo.icon, crate::icons::TERMINAL);
+            assert_eq!(cargo.icon, crate::icons::CARGO);
 
             let lazygit = imp::brand_for_exe("lazygit.exe");
             assert_eq!(lazygit.display_name, "LazyGit");

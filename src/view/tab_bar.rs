@@ -684,7 +684,7 @@ impl AtlasView {
                 },
                 false,
             ),
-            (icons::CLOSE, true),
+            (icons::WINDOW_CLOSE, true),
         ];
 
         let mut right_cluster = div()
@@ -767,9 +767,7 @@ impl AtlasView {
                     set_hover_mark(view, hover_id, *hovered, cx);
                 }))
                 .child(
-                    icons::icon(icon_path)
-                        .size(if is_close { px(12.5) } else { px(12.0) })
-                        .text_color(btn_fg),
+                    icons::window_control(icon_path).text_color(btn_fg),
                 )
                 .on_click(cx.listener(move |_view, _: &ClickEvent, _window, cx| {
                     crate::rounded_corners::window_button(index);

@@ -454,6 +454,14 @@ static SNAP_ENABLED: AtomicBool = AtomicBool::new(false);
 static INITIAL_SNAPPED: AtomicBool = AtomicBool::new(false);
 static SNAP_METRICS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
+fn min_window_track_size(scale: f32) -> (i32, i32) {
+    let scale = scale.max(1.0);
+    (
+        (crate::MIN_WINDOW_WIDTH * scale).round() as i32,
+        (crate::MIN_WINDOW_HEIGHT * scale).round() as i32,
+    )
+}
+
 /// Enable snapping only while a single terminal pane fills the window.
 pub fn set_grid_snap_enabled(enabled: bool) {
     SNAP_ENABLED.store(enabled, Ordering::Relaxed);
@@ -479,8 +487,9 @@ pub fn set_grid_snap(cell_w: f32, cell_h: f32, fixed_w: f32, fixed_h: f32) {
                     let (cw, ch, fw, fh) = (cell_w * scale, cell_h * scale, fixed_w * scale, fixed_h * scale);
                     let w = (rect.right - rect.left) as f32;
                     let h = (rect.bottom - rect.top) as f32;
-                    let new_w = (fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32;
-                    let new_h = (fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32;
+                    let (min_w, min_h) = min_window_track_size(scale);
+                    let new_w = ((fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32).max(min_w);
+                    let new_h = ((fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32).max(min_h);
                     if new_w != (rect.right - rect.left) || new_h != (rect.bottom - rect.top) {
                         unsafe {
                             SetWindowPos(
@@ -515,8 +524,9 @@ fn snap_sizing_rect(hwnd: Hwnd, edge: usize, rect: &mut Rect) {
     let (cw, ch, fw, fh) = (cw * scale, ch * scale, fw * scale, fh * scale);
     let w = (rect.right - rect.left) as f32;
     let h = (rect.bottom - rect.top) as f32;
-    let new_w = (fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32;
-    let new_h = (fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32;
+    let (min_w, min_h) = min_window_track_size(scale);
+    let new_w = ((fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32).max(min_w);
+    let new_h = ((fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32).max(min_h);
     // Edges: 1 left, 2 right, 3 top, 4 top-left, 5 top-right, 6 bottom,
     // 7 bottom-left, 8 bottom-right. Keep the opposite edge fixed.
     if matches!(edge, 1 | 4 | 7) {
@@ -830,9 +840,7 @@ unsafe extern "system" fn window_proc(
                 // Enforce minimum window tracking dimensions: prevents the window from being resized
                 // so small that the top bar, tab drag zone, or caption controls get clipped/inaccessible.
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
-                let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).max(1.0) };
-                let min_w = (480.0 * scale).round() as i32;
-                let min_h = (280.0 * scale).round() as i32;
+                let (min_w, min_h) = min_window_track_size(dpi as f32 / 96.0);
                 unsafe {
                     (*info).pt_min_track_size.x = (*info).pt_min_track_size.x.max(min_w);
                     (*info).pt_min_track_size.y = (*info).pt_min_track_size.y.max(min_h);

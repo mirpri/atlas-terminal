@@ -85,6 +85,7 @@ impl AtlasView {
         self.next_epoch += 1;
 
         // A fresh terminal should be visible, not hidden behind settings.
+        let settings_were_open = self.settings_open;
         self.settings_open = false;
 
         let spawn_cwd = cwd_override.or_else(|| {
@@ -110,6 +111,7 @@ impl AtlasView {
             spawn_cwd.clone(),
             profile.clone(),
             self.app_settings.scrollback_lines,
+            self.app_settings.ssh_config_path.as_deref(),
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -152,6 +154,10 @@ impl AtlasView {
             Err(err) => {
                 eprintln!("atlas-native: failed to spawn shell: {err:#}");
                 crate::log_line(&format!("tab {id}: spawn failed: {err:#}"));
+                if matches!(profile, Profile::Neovim(_)) {
+                    self.settings_open = settings_were_open;
+                    self.show_update_toast(format!("Could not open Neovim. {err}"), false, cx);
+                }
             }
         }
         cx.notify();
@@ -302,6 +308,7 @@ impl AtlasView {
             home_dir(),
             profile.clone(),
             self.app_settings.scrollback_lines,
+            self.app_settings.ssh_config_path.as_deref(),
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -354,6 +361,7 @@ impl AtlasView {
             spawn_cwd.clone(),
             profile.clone(),
             self.app_settings.scrollback_lines,
+            self.app_settings.ssh_config_path.as_deref(),
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -717,7 +725,7 @@ impl AtlasView {
             self.profile_closing = false;
         } else {
             if !self.profile_menu {
-                self.user_profile.verify_installed();
+                self.refresh_launch_menu();
             }
             self.profile_menu = !self.profile_menu;
             if self.profile_menu {
@@ -727,20 +735,55 @@ impl AtlasView {
         cx.notify();
     }
 
+    pub(crate) fn refresh_launch_menu(&mut self) {
+        if self.app_settings.scan_profiles_on_startup {
+            self.user_profile.verify_installed();
+        } else {
+            self.user_profile.reload_tool_preferences();
+        }
+    }
+
     pub fn rescan_environment(&mut self, cx: &mut Context<Self>) {
         self.show_update_toast("Rescanning environment & shells...".to_string(), true, cx);
+        let config_path = self.app_settings.ssh_config_path.clone();
         cx.spawn(async move |this, cx| {
             let (tx, rx) = smol::channel::bounded(1);
-            crate::discovery::scan_background(move |env| {
+            crate::discovery::scan_background(config_path, move |env| {
                 let _ = tx.try_send(env);
             });
             if let Ok(fresh_env) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    view.user_profile.reconcile(fresh_env);
+                    view.reconcile_discovered_environment(fresh_env);
                     view.user_profile.save();
                     view.show_update_toast("Environment discovery up to date".to_string(), true, cx);
                 });
             }
+        }).detach();
+    }
+
+    pub(crate) fn reconcile_discovered_environment(&mut self, mut env: crate::discovery::DiscoveredEnv) -> bool {
+        if env.ssh_config_path != self.app_settings.ssh_config_path {
+            env.ssh_config_path.clone_from(&self.app_settings.ssh_config_path);
+            env.ssh_hosts.clone_from(&self.user_profile.ssh_hosts);
+        }
+        self.user_profile.reconcile(env)
+    }
+
+    pub(crate) fn refresh_ssh_hosts(&mut self, cx: &mut Context<Self>) {
+        let config_path = self.app_settings.ssh_config_path.clone();
+        self.user_profile.select_ssh_config(config_path.as_deref());
+        cx.spawn(async move |this, cx| {
+            let (path, hosts) = smol::unblock(move || {
+                let hosts = crate::ssh_config::discover_hosts(config_path.as_deref());
+                (config_path, hosts)
+            }).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.app_settings.ssh_config_path == path {
+                    view.user_profile.ssh_hosts = hosts;
+                    view.user_profile.save();
+                    cx.notify();
+                }
+            });
         }).detach();
     }
 
@@ -772,15 +815,16 @@ impl AtlasView {
             self.settings_scrollbar_opacity = 1.0;
             self.settings_last_scroll_time = std::time::Instant::now();
             self.settings_nav_scroll = match self.settings_tab {
-                crate::config::SettingsTab::General | crate::config::SettingsTab::Appearance => 0.0,
-                crate::config::SettingsTab::Typography => 0.0,
-                crate::config::SettingsTab::Scrolling => 70.0,
-                crate::config::SettingsTab::Window => 150.0,
-                crate::config::SettingsTab::Tools => 230.0,
-                crate::config::SettingsTab::PixelArt => 300.0,
-                crate::config::SettingsTab::Shortcuts => 370.0,
-                crate::config::SettingsTab::Updates => 440.0,
-                crate::config::SettingsTab::About => 520.0,
+                crate::config::SettingsTab::General | crate::config::SettingsTab::Profiles
+                | crate::config::SettingsTab::Appearance => 0.0,
+                crate::config::SettingsTab::Typography => 70.0,
+                crate::config::SettingsTab::Scrolling => 150.0,
+                crate::config::SettingsTab::Window => 230.0,
+                crate::config::SettingsTab::Tools => 300.0,
+                crate::config::SettingsTab::PixelArt => 370.0,
+                crate::config::SettingsTab::Shortcuts => 440.0,
+                crate::config::SettingsTab::Updates => 520.0,
+                crate::config::SettingsTab::About => 590.0,
             };
             window.focus(&self.settings_focus);
         } else {
@@ -1026,6 +1070,7 @@ impl AtlasView {
                     cwd.clone(),
                     profile.clone(),
                     self.app_settings.scrollback_lines,
+                    self.app_settings.ssh_config_path.as_deref(),
                 ) {
                     Ok((session, rx)) => {
                         let session = Rc::new(RefCell::new(session));

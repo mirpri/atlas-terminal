@@ -6,7 +6,8 @@ pub fn run() {
     println!("\x1b[2m  ----------------------------------------------------------\x1b[0m");
 
     // 1. User Profile & Detected Shells
-    let profile = crate::discovery::UserProfile::load_or_init();
+    let settings = crate::config::load_app_settings();
+    let profile = crate::discovery::UserProfile::load_or_init(true, settings.ssh_config_path.as_deref());
     println!("  \x1b[1;37mInstalled Shells:\x1b[0m");
     for s in &profile.shells {
         println!("    • \x1b[1;32m{:<18}\x1b[0m \x1b[2m{}\x1b[0m", s.title, s.path);

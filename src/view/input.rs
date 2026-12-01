@@ -230,7 +230,7 @@ impl AtlasView {
     }
 
     pub fn get_default_profile(&self) -> Profile {
-        Profile::from_name(&self.user_profile.default_shell)
+        self.user_profile.default_profile()
     }
 
     pub fn adjust_font_size(&mut self, new_size: f32, cx: &mut Context<Self>) {

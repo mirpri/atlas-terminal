@@ -1,4 +1,4 @@
-//! Smart background update scheduler, GitHub Releases client,
+//! Startup update policy, GitHub Releases client,
 //! in-app background streaming downloader, zstd delta patcher, and seamless updater.
 //!
 //! Features:
@@ -37,17 +37,17 @@ impl UpdateChannel {
 }
 
 pub const INTERVAL_OPTIONS: &[(u32, &str)] = &[
-    (30, "30 min"),
-    (60, "1 hour"),
-    (360, "6 hours"),
-    (1440, "Daily"),
+    (0, "Every startup"),
+    (720, "12h"),
+    (1440, "1 day"),
+    (10080, "1 week"),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdaterSettings {
     #[serde(default = "default_auto_check")]
     pub auto_check_updates: bool,
-    #[serde(default = "default_interval_mins")]
+    #[serde(default = "default_interval_mins", deserialize_with = "deserialize_interval_mins")]
     pub update_check_interval_mins: u32,
     #[serde(default)]
     pub channel: UpdateChannel,
@@ -65,15 +65,33 @@ fn default_auto_check() -> bool {
     true
 }
 
-fn default_interval_mins() -> u32 {
-    60
+pub(crate) fn default_interval_mins() -> u32 {
+    720
+}
+
+pub(crate) fn deserialize_interval_mins<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+    let minutes = u32::deserialize(de)?;
+    Ok(if INTERVAL_OPTIONS.iter().any(|&(value, _)| value == minutes) {
+        minutes
+    } else {
+        default_interval_mins()
+    })
+}
+
+impl UpdaterSettings {
+    pub(crate) fn startup_check_due(&self, now_epoch: u64) -> bool {
+        let interval_secs = u64::from(self.update_check_interval_mins) * 60;
+        self.auto_check_updates && self.last_check_time.is_none_or(|last| {
+            now_epoch.saturating_sub(last) >= interval_secs
+        })
+    }
 }
 
 impl Default for UpdaterSettings {
     fn default() -> Self {
         Self {
             auto_check_updates: true,
-            update_check_interval_mins: 60,
+            update_check_interval_mins: default_interval_mins(),
             channel: UpdateChannel::default(),
             last_check_time: None,
             etag: None,
@@ -2162,6 +2180,25 @@ pub(crate) fn parse_github_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_update_check_respects_the_interval_and_opt_out() {
+        let now = 100_000;
+        let mut settings = UpdaterSettings::default();
+        assert!(settings.startup_check_due(now));
+        for &(minutes, _) in INTERVAL_OPTIONS {
+            let elapsed = u64::from(minutes) * 60;
+            settings.update_check_interval_mins = minutes;
+            settings.last_check_time = Some(now);
+            if elapsed > 0 {
+                assert!(!settings.startup_check_due(now + elapsed - 1));
+            }
+            assert!(settings.startup_check_due(now + elapsed));
+        }
+        settings.update_check_interval_mins = 0;
+        settings.auto_check_updates = false;
+        assert!(!settings.startup_check_due(now));
+    }
 
     #[test]
     fn test_sha256_empty() {

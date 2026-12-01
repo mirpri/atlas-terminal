@@ -326,7 +326,11 @@ pub fn open_url(url: &str) {
     });
 }
 
-pub fn open_target(target: &str, editor_pref: &str, cwd: Option<&std::path::Path>) {
+pub fn open_target(
+    target: &str,
+    settings: &crate::config::AppSettingsFile,
+    cwd: Option<&std::path::Path>,
+) -> crate::editor::OpenResult {
     if target.starts_with("http://")
         || target.starts_with("https://")
         || target.starts_with("mailto:")
@@ -334,144 +338,16 @@ pub fn open_target(target: &str, editor_pref: &str, cwd: Option<&std::path::Path
         || target.starts_with("ssh://")
     {
         open_url(target);
-        return;
+        return Ok(None);
     }
 
-    open_in_editor(target, editor_pref, cwd);
-}
-
-pub fn open_in_editor(target: &str, editor_pref: &str, cwd: Option<&std::path::Path>) {
-    let (file, line, col) = parse_file_line_col(target);
-    let path = if let Some(cwd) = cwd {
-        let p = std::path::Path::new(&file);
-        if p.is_relative() {
-            cwd.join(p).to_string_lossy().to_string()
-        } else {
-            file
-        }
-    } else {
-        file
+    let (file, line, column) = parse_file_line_col(target);
+    let file = std::path::Path::new(&file);
+    let path = match cwd {
+        Some(cwd) if file.is_relative() => cwd.join(file),
+        _ => std::path::absolute(file)?,
     };
-
-    let goto_arg = match (line, col) {
-        (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
-        (Some(l), None) => format!("{path}:{l}"),
-        _ => path.clone(),
-    };
-
-    let pref = editor_pref.trim().to_ascii_lowercase();
-    let editor_resolved = match pref.as_str() {
-        "vscode" | "code" => resolve_editor_path("code").or_else(|| Some(std::path::PathBuf::from("code"))),
-        "cursor" => resolve_editor_path("cursor").or_else(|| Some(std::path::PathBuf::from("cursor"))),
-        "zed" => resolve_editor_path("zed").or_else(|| Some(std::path::PathBuf::from("zed"))),
-        "system" | "default" => None,
-        _ => {
-            resolve_editor_path("code")
-                .or_else(|| resolve_editor_path("cursor"))
-                .or_else(|| resolve_editor_path("zed"))
-        }
-    };
-
-    if let Some(cmd_path) = editor_resolved {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let path_str = cmd_path.to_string_lossy().to_string();
-            let mut command = if path_str.ends_with(".cmd") || path_str.ends_with(".bat") {
-                let mut c = std::process::Command::new("cmd.exe");
-                c.args(["/c", &path_str, "--goto", &goto_arg]);
-                c
-            } else {
-                let mut c = std::process::Command::new(&cmd_path);
-                c.arg("--goto").arg(&goto_arg);
-                c
-            };
-            let _ = command.creation_flags(CREATE_NO_WINDOW).spawn();
-            return;
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new(&cmd_path)
-                .arg("--goto")
-                .arg(&goto_arg)
-                .spawn();
-            return;
-        }
-    }
-
-    open_url(&path);
-}
-
-fn resolve_editor_path(name: &str) -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let cmd = dir.join(format!("{name}.cmd"));
-                if cmd.is_file() {
-                    return Some(cmd);
-                }
-                let exe = dir.join(format!("{name}.exe"));
-                if exe.is_file() {
-                    return Some(exe);
-                }
-            }
-        }
-        if name == "code" {
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                let p = std::path::PathBuf::from(local)
-                    .join("Programs")
-                    .join("Microsoft VS Code")
-                    .join("bin")
-                    .join("code.cmd");
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-            let program_files = std::path::Path::new(r"C:\Program Files\Microsoft VS Code\bin\code.cmd");
-            if program_files.is_file() {
-                return Some(program_files.to_path_buf());
-            }
-        }
-        if name == "cursor" {
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                let p = std::path::PathBuf::from(local)
-                    .join("Programs")
-                    .join("cursor")
-                    .join("resources")
-                    .join("app")
-                    .join("bin")
-                    .join("cursor.cmd");
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        if name == "zed" {
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                let p = std::path::PathBuf::from(local)
-                    .join("Programs")
-                    .join("Zed")
-                    .join("bin")
-                    .join("zed.exe");
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = name;
-        None
-    }
-}
-
-#[allow(dead_code)]
-fn is_cmd_available(name: &str) -> bool {
-    resolve_editor_path(name).is_some()
+    crate::editor::open_file(&path, line, column, settings)
 }
 
 #[cfg(test)]

@@ -5,11 +5,11 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, ElementId, FontWeight, IntoElement,
-    MouseButton, Rgba, Window, canvas, div, px, relative, rgba,
+    MouseButton, Pixels, Rgba, Window, canvas, div, px, relative, rgba,
 };
 
+use crate::discovery::{Launcher, LauncherKind};
 use crate::icons;
-use crate::session::Profile;
 use crate::theme::Theme;
 use crate::view::AtlasView;
 use super::animation::{ease_apple_snappy, OVERLAY_IN_MS, OVERLAY_OUT_MS};
@@ -106,52 +106,13 @@ pub fn caption_spacer(slot: usize) -> impl IntoElement {
 }
 
 /// Unified Launch & Action Menu anchored under the left-side ( + │ ▾ ) capsule.
-pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Context<AtlasView>) -> AnyElement {
-    let mut shell_items: Vec<(String, Profile, &'static str)> = Vec::new();
-    for s in &view.user_profile.shells {
-        let prof = Profile::from_name(&s.id);
-        let icon = match s.id.as_str() {
-            "pwsh" | "powershell" => icons::POWERSHELL,
-            "cmd" => icons::CMD,
-            "gitbash" => icons::GIT,
-            _ => icons::TERMINAL,
-        };
-        shell_items.push((s.title.clone(), prof, icon));
-    }
-    if shell_items.is_empty() {
-        shell_items.push(("PowerShell".to_string(), Profile::PowerShell, icons::POWERSHELL));
-        shell_items.push(("Command Prompt".to_string(), Profile::Cmd, icons::CMD));
-    }
-
-    let mut wsl_items: Vec<(String, Profile, &'static str)> = Vec::new();
-    for d in &view.user_profile.wsl_distros {
-        let label = format!("{} (WSL)", d.title);
-        let prof = Profile::WslDistro(d.name.clone());
-        let icon = crate::wsl::icon_for_name(&d.name);
-        wsl_items.push((label, prof, icon));
-    }
-
-    let mut tool_items: Vec<(String, Profile, &'static str)> = Vec::new();
-    for t in &view.user_profile.tools {
-        let prof = match t.name.as_str() {
-            "agy" | "antigravity" => Profile::Antigravity,
-            "opencode" => Profile::OpenCode,
-            "claude" => Profile::Claude,
-            _ => Profile::CustomTool { name: t.title.clone(), path: t.path.clone() },
-        };
-        let icon = match t.name.as_str() {
-            "agy" | "antigravity" => icons::ANTIGRAVITY_MARK,
-            "opencode" => icons::OPENCODE_MARK,
-            "claude" => icons::CLAUDE_MARK,
-            "fastfetch" => icons::SPARKLE,
-            "cargo" => icons::CARGO,
-            "pnpm" | "npm" => icons::PACKAGE,
-            "lazygit" => icons::GIT,
-            _ => icons::TERMINAL,
-        };
-        tool_items.push((t.title.clone(), prof, icon));
-    }
-
+pub fn profile_menu(
+    view: &AtlasView,
+    theme: &Theme,
+    closing: bool,
+    viewport_height: Pixels,
+    cx: &mut Context<AtlasView>,
+) -> AnyElement {
     let item_hover = theme.card_hover;
     let zoomed = crate::rounded_corners::is_zoomed();
     let (menu_top, menu_left) = {
@@ -168,13 +129,14 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
             (px(34.0), px(12.0))
         }
     };
+    let available_height = (viewport_height - menu_top - px(8.0)).max(px(0.0));
     let mut menu = div()
         .id(ElementId::named_usize("launch-menu-dropdown", 0))
         .absolute()
         .top(menu_top)
         .left(menu_left)
         .w(px(256.0))
-        .max_h(px(490.0))
+        .max_h(available_height.min(px(490.0)))
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -188,6 +150,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
 
     let make_header = |title: &'static str| {
         div()
+            .flex_none()
             .px(px(8.0))
             .pt(px(6.0))
             .pb(px(2.0))
@@ -200,155 +163,109 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
     let make_divider = || {
         div()
             .h(px(1.0))
+            .flex_none()
             .my(px(3.0))
             .bg(theme.hairline)
     };
 
-    // --- Section 1: Shells & Distros ---
-    menu = menu.child(make_header("SHELLS & DISTROS"));
+    let menu_row = |id: ElementId| {
+        div()
+            .id(id)
+            .h(px(28.0))
+            .flex_none()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(item_hover))
+    };
+    let row_icon = |icon| {
+        div()
+            .w(px(18.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icons::icon(icon).size(px(15.0)).text_color(theme.chrome_fg))
+    };
+    menu = menu.child(
+        menu_row("manage-profiles".into())
+            .text_size(px(13.0))
+            .text_color(theme.chrome_fg_active)
+            .child(row_icon(icons::SLIDERS))
+            .child("Manage Profiles…")
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                view.dismiss_profile(cx);
+                view.open_profiles_settings(window, cx);
+            })),
+    );
 
-    for (index, (label, profile, icon)) in shell_items.into_iter().enumerate() {
-        menu = menu.child(
-            div()
-                .id(ElementId::named_usize("profile-shell-item", index))
-                .h(px(32.0))
-                .px(px(8.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .hover(move |style| style.bg(item_hover))
-                .child(
-                    div()
-                        .w(px(18.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icons::icon(icon).size(px(15.0)).text_color(theme.chrome_fg)),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme.chrome_fg_active)
-                        .child(label),
-                )
-                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                    view.new_tab(profile.clone(), cx);
-                    view.dismiss_profile(cx);
-                    window.focus(&view.focus);
-                })),
-        );
-    }
+    menu = menu.child(make_divider());
 
-    if !wsl_items.is_empty() {
-        for (index, (label, profile, icon)) in wsl_items.into_iter().enumerate() {
-            menu = menu.child(
-                div()
-                    .id(ElementId::named_usize("profile-wsl-item", index))
-                    .h(px(32.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(item_hover))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(icon).size(px(15.0)).text_color(theme.chrome_fg)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.chrome_fg_active)
-                            .child(label),
-                    )
-                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                        view.new_tab(profile.clone(), cx);
-                        view.dismiss_profile(cx);
-                        window.focus(&view.focus);
-                    })),
-            );
+    let launch_row = |id, launcher: Launcher<'_>, label: String| {
+        let profile = launcher.profile;
+        menu_row(id)
+            .text_size(px(13.0))
+            .text_color(theme.chrome_fg_active)
+            .child(row_icon(launcher.icon))
+            .child(label)
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.new_tab(profile.clone(), cx);
+                view.dismiss_profile(cx);
+                window.focus(&view.focus);
+            }))
+    };
+
+    let mut distros = view.user_profile.menu_launchers(LauncherKind::Distro).peekable();
+    let heading = if distros.peek().is_some() { "SHELLS & DISTROS" } else { "SHELLS" };
+    let mut shells = view.user_profile.menu_launchers(LauncherKind::Shell)
+        .map(|launcher| (launcher.title.to_owned(), launcher))
+        .chain(distros.map(|launcher| (format!("{} (WSL)", launcher.title), launcher)))
+        .peekable();
+    if shells.peek().is_some() {
+        menu = menu.child(make_header(heading));
+        for (index, (label, launcher)) in shells.enumerate() {
+            menu = menu.child(launch_row(ElementId::named_usize("profile-shell-item", index), launcher, label));
         }
-    }
-
-    // --- Section 2: AI Agents & Developer Tools ---
-    if !tool_items.is_empty() {
         menu = menu.child(make_divider());
-        menu = menu.child(make_header("AI & DEV TOOLS"));
+    }
 
-        for (index, (label, profile, icon)) in tool_items.into_iter().enumerate() {
-            menu = menu.child(
-                div()
-                    .id(ElementId::named_usize("profile-tool-item", index))
-                    .h(px(32.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(item_hover))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(icon).size(px(15.0)).text_color(theme.chrome_fg)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.chrome_fg_active)
-                            .child(label),
-                    )
-                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                        view.new_tab(profile.clone(), cx);
-                        view.dismiss_profile(cx);
-                        window.focus(&view.focus);
-                    })),
-            );
+    let mut ssh = view.user_profile.menu_launchers(LauncherKind::Ssh).peekable();
+    if ssh.peek().is_some() {
+        menu = menu.child(make_header("SSH HOSTS"));
+        for (index, launcher) in ssh.enumerate() {
+            let label = launcher.title.to_owned();
+            menu = menu.child(launch_row(ElementId::named_usize("profile-ssh-item", index), launcher, label));
         }
+        menu = menu.child(make_divider());
+    }
+
+    let mut tools = view.user_profile.menu_launchers(LauncherKind::Tool).peekable();
+    if tools.peek().is_some() {
+        menu = menu.child(make_header("AI & DEV TOOLS"));
+        for (index, launcher) in tools.enumerate() {
+            let label = launcher.title.to_owned();
+            menu = menu.child(launch_row(ElementId::named_usize("profile-tool-item", index), launcher, label));
+        }
+        menu = menu.child(make_divider());
     }
 
     // --- Section 3: Actions ---
-    menu = menu.child(make_divider());
     menu = menu.child(make_header("ACTIONS"));
 
     // New Window (Ctrl+Shift+N)
     menu = menu.child(
-        div()
-            .id(ElementId::named_usize("menu-item-new-window", 0))
-            .h(px(32.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
+        menu_row(ElementId::named_usize("menu-item-new-window", 0))
             .justify_between()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(move |style| style.bg(item_hover))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .w(px(18.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(icons::WINDOW_NEW).size(px(15.0)).text_color(theme.chrome_fg)),
+                        row_icon(icons::WINDOW_NEW),
                     )
                     .child(
                         div()
@@ -375,24 +292,9 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
 
     // Rescan Environment item
     menu = menu.child(
-        div()
-            .id(ElementId::named_usize("menu-item-rescan", 0))
-            .h(px(32.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(move |style| style.bg(item_hover))
+        menu_row(ElementId::named_usize("menu-item-rescan", 0))
             .child(
-                div()
-                    .w(px(18.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icons::icon(icons::RADAR).size(px(15.0)).text_color(theme.chrome_fg)),
+                row_icon(icons::RADAR),
             )
             .child(
                 div()
@@ -408,29 +310,15 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
 
     // Settings item (Ctrl+,)
     menu = menu.child(
-        div()
-            .id(ElementId::named_usize("menu-item-settings", 0))
-            .h(px(32.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
+        menu_row(ElementId::named_usize("menu-item-settings", 0))
             .justify_between()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(move |style| style.bg(item_hover))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .w(px(18.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(icons::SETTINGS).size(px(15.0)).text_color(theme.chrome_fg)),
+                        row_icon(icons::SETTINGS),
                     )
                     .child(
                         div()
@@ -461,24 +349,9 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
 
     // Check for updates item
     menu = menu.child(
-        div()
-            .id(ElementId::named_usize("menu-item-updates", 0))
-            .h(px(32.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(move |style| style.bg(item_hover))
+        menu_row(ElementId::named_usize("menu-item-updates", 0))
             .child(
-                div()
-                    .w(px(18.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icons::icon(icons::CLOUD_DOWNLOAD).size(px(15.0)).text_color(theme.chrome_fg)),
+                row_icon(icons::CLOUD_DOWNLOAD),
             )
             .child(
                 div()
@@ -494,29 +367,15 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
 
     // Command palette item (Ctrl+K)
     menu = menu.child(
-        div()
-            .id(ElementId::named_usize("menu-item-palette", 0))
-            .h(px(32.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
+        menu_row(ElementId::named_usize("menu-item-palette", 0))
             .justify_between()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(move |style| style.bg(item_hover))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .w(px(18.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(icons::SEARCH).size(px(15.0)).text_color(theme.chrome_fg)),
+                        row_icon(icons::SEARCH),
                     )
                     .child(
                         div()
@@ -551,7 +410,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
         .with_easing(ease_apple_snappy),
         move |el, delta| {
             let t = if closing { 1.0 - delta } else { delta };
-            el.opacity(t).top(px(40.0 - 6.0 * (1.0 - t)))
+            el.opacity(t).top(menu_top - px(6.0 * (1.0 - t)))
         },
     )
     .into_any_element()

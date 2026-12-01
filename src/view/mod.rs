@@ -185,8 +185,6 @@ pub struct AtlasView {
     pub(crate) is_checking_updates: bool,
     pub(crate) manual_status_message: Option<String>,
     pub(crate) last_manual_check: Option<std::time::Instant>,
-    pub(crate) current_backoff_secs: u64,
-    pub(crate) rate_limit_reset: Option<u64>,
     pub(crate) available_update: Option<ReleaseInfo>,
     pub(crate) update_panel_open: bool,
     pub(crate) update_panel_closing: bool,
@@ -197,6 +195,10 @@ pub struct AtlasView {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) settings_search_query: String,
     pub(crate) settings_search_active: bool,
+    pub(crate) editor_picker_open: bool,
+    pub(crate) editor_choices: Option<Vec<&'static crate::editor::Editor>>,
+    pub(crate) editor_arguments_focus: FocusHandle,
+    pub(crate) editor_arguments_draft: Option<crate::ui::editor::ArgumentDraft>,
     pub(crate) recording_shortcut: Option<String>,
     pub(crate) font_family: String,
     pub(crate) available_fonts: Vec<String>,
@@ -279,7 +281,11 @@ impl AtlasView {
             app_settings.last_version_run = Some(current_pkg_version.to_string());
             crate::config::save_app_settings(&app_settings);
         }
-        let mut user_profile = crate::discovery::UserProfile::load_or_init();
+        let mut user_profile = crate::discovery::UserProfile::load_or_init(
+            app_settings.scan_profiles_on_startup,
+            app_settings.ssh_config_path.as_deref(),
+        );
+        user_profile.reload_tool_preferences();
         if !app_settings.default_shell.is_empty() && app_settings.default_shell != "PowerShell" {
             user_profile.default_shell = app_settings.default_shell.clone();
         }
@@ -400,8 +406,6 @@ impl AtlasView {
             is_checking_updates: false,
             manual_status_message: None,
             last_manual_check: None,
-            current_backoff_secs: 3600,
-            rate_limit_reset: None,
             available_update: None,
             update_panel_open: false,
             update_panel_closing: false,
@@ -412,6 +416,10 @@ impl AtlasView {
             settings_tab: SettingsTab::from_str_name(&app_settings.last_settings_tab),
             settings_search_query: String::new(),
             settings_search_active: false,
+            editor_picker_open: false,
+            editor_choices: None,
+            editor_arguments_focus: cx.focus_handle(),
+            editor_arguments_draft: None,
             recording_shortcut: None,
             font_family,
             available_fonts: vec!["Cascadia Code".into(), "Cascadia Mono".into(), "JetBrains Mono".into(), "Fira Code".into(), "Consolas".into()],
@@ -453,22 +461,24 @@ impl AtlasView {
         crate::rounded_corners::set_dark_mode(is_dark);
         crate::rounded_corners::set_opacity(opacity);
 
-        // Stale-While-Revalidate: scan environment in background without blocking UI startup (<250ms)
-        cx.spawn(async move |this, cx| {
-            let (tx, rx) = smol::channel::bounded(1);
-            crate::discovery::scan_background(move |env| {
-                let _ = tx.try_send(env);
-            });
-            if let Ok(fresh_env) = rx.recv().await {
-                let _ = this.update(cx, |view, cx| {
-                    if view.user_profile.reconcile(fresh_env) {
-                        view.user_profile.save();
-                        crate::log_line("user profile & environment discovery reconciled from background scan");
-                        cx.notify();
-                    }
+        if view.app_settings.scan_profiles_on_startup {
+            let config_path = view.app_settings.ssh_config_path.clone();
+            cx.spawn(async move |this, cx| {
+                let (tx, rx) = smol::channel::bounded(1);
+                crate::discovery::scan_background(config_path, move |env| {
+                    let _ = tx.try_send(env);
                 });
-            }
-        }).detach();
+                if let Ok(fresh_env) = rx.recv().await {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.app_settings.scan_profiles_on_startup && view.reconcile_discovered_environment(fresh_env) {
+                            view.user_profile.save();
+                            crate::log_line("user profile & environment discovery reconciled from background scan");
+                            cx.notify();
+                        }
+                    });
+                }
+            }).detach();
+        }
         let default_shell_prof = view.get_default_profile();
         let mut restored = false;
         if initial_dir.is_none()
@@ -949,31 +959,7 @@ impl AtlasView {
         });
         cwd_poll.detach();
 
-        // Background updater scheduler: runs an initial check 4s after startup,
-        // and checks periodically every 60s against configured interval and backoff.
-        let update_scheduler = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(4))
-                .await;
-
-            let _ = this.update(cx, |view, cx| {
-                view.maybe_auto_check(false, cx);
-            });
-
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(60))
-                    .await;
-
-                let alive = this.update(cx, |view, cx| {
-                    view.maybe_auto_check(false, cx);
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
-        update_scheduler.detach();
+        view.check_updates_on_startup(cx);
 
         view
     }
@@ -1035,8 +1021,8 @@ impl Render for AtlasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_active = crate::rounded_corners::is_active();
         if is_active && !self.window_was_active {
-            self.maybe_auto_check(true, cx);
             self.check_settings_reload(cx);
+            self.user_profile.reload_tool_preferences();
         } else if !is_active && self.window_was_active {
             crate::session::trim_working_set();
         }
@@ -1121,7 +1107,7 @@ impl Render for AtlasView {
         let cur_bounds = window.bounds();
         let cur_w = f32::from(cur_bounds.size.width);
         let cur_h = f32::from(cur_bounds.size.height);
-        if !zoomed && !is_fullscreen && cur_w >= 480.0 && cur_h >= 280.0 {
+        if !zoomed && !is_fullscreen && cur_w >= crate::MIN_WINDOW_WIDTH && cur_h >= crate::MIN_WINDOW_HEIGHT {
             if (self.app_settings.window_width - cur_w).abs() > 25.0
                 || (self.app_settings.window_height - cur_h).abs() > 25.0
             {
@@ -1450,7 +1436,7 @@ impl Render for AtlasView {
             let controls = [
                 (icons::WINDOW_MINIMIZE, false),
                 (if zoomed { icons::WINDOW_RESTORE } else { icons::WINDOW_MAXIMIZE }, false),
-                (icons::CLOSE, true),
+                (icons::WINDOW_CLOSE, true),
             ];
             for (index, (icon_path, is_close)) in controls.into_iter().enumerate() {
                 let button_theme = theme.clone();
@@ -1476,9 +1462,7 @@ impl Render for AtlasView {
                         set_hover_mark(view, hover_id, *hovered, cx);
                     }))
                     .child(
-                        icons::icon(icon_path)
-                            .size(px(13.0))
-                            .text_color(ink),
+                        icons::window_control(icon_path).text_color(ink),
                     )
                     .on_click(cx.listener(move |_view, _: &ClickEvent, _window, cx| {
                         crate::rounded_corners::window_button(index);
@@ -1669,7 +1653,7 @@ impl Render for AtlasView {
                 },
                 cx,
             ));
-            root = root.child(profile_menu(self, &theme, closing, cx));
+            root = root.child(profile_menu(self, &theme, closing, window.viewport_size().height, cx));
         }
         if self.palette_open {
             root = root.child(crate::ui::overlay::overlay_backdrop_with_scrim(
@@ -1681,7 +1665,7 @@ impl Render for AtlasView {
                 },
                 cx,
             ));
-            root = root.child(self.palette(&theme, cx));
+            root = root.child(self.palette(&theme, window.viewport_size().height, cx));
         }
         if self.rename_open {
             root = root.child(overlay_backdrop(

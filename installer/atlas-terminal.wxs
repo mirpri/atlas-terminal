@@ -68,6 +68,9 @@
       <Component Id="LicenseDoc" Guid="*">
         <File Id="LicenseFile" Source="LICENSE" KeyPath="yes" />
       </Component>
+      <Component Id="ThirdPartyIconNotices" Guid="*">
+        <File Id="ThirdPartyIconNoticesFile" Source="assets\icons\THIRD-PARTY-ICONS.txt" KeyPath="yes" />
+      </Component>
       <Component Id="ReadmeDoc" Guid="*">
         <File Id="ReadmeFile" Source="README.md" KeyPath="yes" />
       </Component>

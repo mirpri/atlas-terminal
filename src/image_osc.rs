@@ -100,6 +100,7 @@ pub enum OscScannerEvent {
     Bytes(Vec<u8>),
     Image(DecodedImage),
     Kitty(KittyAction),
+    CellSizeRequest,
     SideBySideCompensation,
     HudNotification(String),
     CwdChanged(std::path::PathBuf),
@@ -109,6 +110,7 @@ pub enum OscScannerEvent {
 enum ScannerState {
     Ground,
     Escape,
+    Csi,
     Osc,
     Params,
     Payload,
@@ -225,28 +227,8 @@ impl Osc1337Scanner {
 
         for &byte in input {
             match self.state {
-                ScannerState::Ground => {
-                    if byte == 0x1B {
-                        self.state = ScannerState::Escape;
-                    } else {
-                        clean_bytes.push(byte);
-                    }
-                }
-                ScannerState::Escape => {
-                    if byte == b']' {
-                        self.state = ScannerState::Osc;
-                        self.header_buf.clear();
-                    } else if byte == b'_' {
-                        self.state = ScannerState::Apc;
-                    } else {
-                        clean_bytes.push(0x1B);
-                        if byte == 0x1B {
-                            // Stay in Escape if consecutive ESC
-                        } else {
-                            clean_bytes.push(byte);
-                            self.state = ScannerState::Ground;
-                        }
-                    }
+                ScannerState::Ground | ScannerState::Escape | ScannerState::Csi => {
+                    self.scan_prefix(byte, &mut clean_bytes, &mut events);
                 }
                 ScannerState::Osc => {
                     self.header_buf.push(byte);
@@ -429,31 +411,8 @@ impl Osc1337Scanner {
                         MatchResult::Mismatch => {
                             let buffered = std::mem::take(&mut self.post_image_buf);
                             self.state = ScannerState::Ground;
-                            for &b in &buffered {
-                                match self.state {
-                                    ScannerState::Ground => {
-                                        if b == 0x1B {
-                                            self.state = ScannerState::Escape;
-                                        } else {
-                                            clean_bytes.push(b);
-                                        }
-                                    }
-                                    ScannerState::Escape => {
-                                        if b == b']' {
-                                            self.state = ScannerState::Osc;
-                                            self.header_buf.clear();
-                                        } else {
-                                            clean_bytes.push(0x1B);
-                                            if b == 0x1B {
-                                                // Stay in Escape
-                                            } else {
-                                                clean_bytes.push(b);
-                                                self.state = ScannerState::Ground;
-                                            }
-                                        }
-                                    }
-                                    _ => clean_bytes.push(b),
-                                }
+                            for byte in buffered {
+                                self.scan_prefix(byte, &mut clean_bytes, &mut events);
                             }
                         }
                     }
@@ -533,6 +492,45 @@ impl Osc1337Scanner {
         }
 
         events
+    }
+
+    fn scan_prefix(&mut self, byte: u8, clean: &mut Vec<u8>, events: &mut Vec<OscScannerEvent>) {
+        match self.state {
+            ScannerState::Ground if byte == 0x1b => self.state = ScannerState::Escape,
+            ScannerState::Escape => match byte {
+                b']' | b'[' => {
+                    self.header_buf.clear();
+                    self.state = if byte == b']' { ScannerState::Osc } else { ScannerState::Csi };
+                }
+                b'_' => self.state = ScannerState::Apc,
+                0x1b => clean.push(0x1b),
+                _ => {
+                    clean.extend_from_slice(&[0x1b, byte]);
+                    self.state = ScannerState::Ground;
+                }
+            },
+            ScannerState::Csi => {
+                // Alacritty handles the rest of CSI, including other window queries.
+                const REQUEST: &[u8] = b"16t";
+                let index = self.header_buf.len();
+                if byte == REQUEST[index] {
+                    self.header_buf.push(byte);
+                    if self.header_buf.len() == REQUEST.len() {
+                        if !clean.is_empty() {
+                            events.push(OscScannerEvent::Bytes(std::mem::take(clean)));
+                        }
+                        events.push(OscScannerEvent::CellSizeRequest);
+                        self.state = ScannerState::Ground;
+                    }
+                } else {
+                    clean.extend_from_slice(b"\x1b[");
+                    clean.extend_from_slice(&self.header_buf);
+                    self.state = ScannerState::Ground;
+                    self.scan_prefix(byte, clean, events);
+                }
+            }
+            _ => clean.push(byte),
+        }
     }
 
     fn decode_current(&mut self) -> Option<DecodedImage> {
@@ -1027,6 +1025,24 @@ mod tests {
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
     #[test]
+    fn cell_size_request_preserves_surrounding_sequences_across_reads() {
+        let mut scanner = Osc1337Scanner::new();
+        let before = scanner.process(b"\x1b[14t\x1b[1");
+        assert!(matches!(before.as_slice(), [OscScannerEvent::Bytes(bytes)] if bytes == b"\x1b[14t"));
+        assert!(scanner.process(b"6").is_empty());
+        let after = scanner.process(b"t\x1b[18t");
+        assert!(matches!(after.as_slice(), [OscScannerEvent::CellSizeRequest, OscScannerEvent::Bytes(bytes)] if bytes == b"\x1b[18t"));
+    }
+
+    #[test]
+    fn cell_size_request_immediately_after_inline_image() {
+        let mut scanner = Osc1337Scanner::new();
+        let sequence = format!("\x1b]1337;File=inline=1:{TINY_PNG_B64}\x07\x1b[16t");
+        let events = scanner.process(sequence.as_bytes());
+        assert!(matches!(events.as_slice(), [OscScannerEvent::Image(_), OscScannerEvent::CellSizeRequest]));
+    }
+
+    #[test]
     fn test_normal_text_passthrough() {
         let mut scanner = Osc1337Scanner::new();
         let input = b"Hello, World!\r\n\x1b[32mGreen\x1b[0m";
@@ -1101,6 +1117,7 @@ mod tests {
                     OscScannerEvent::SideBySideCompensation => {}
                     OscScannerEvent::HudNotification(_)
                     | OscScannerEvent::Kitty(_)
+                    | OscScannerEvent::CellSizeRequest
                     | OscScannerEvent::CwdChanged(_) => {}
                 }
             }
@@ -1128,6 +1145,7 @@ mod tests {
                     OscScannerEvent::SideBySideCompensation => compensation_count += 1,
                     OscScannerEvent::HudNotification(_)
                     | OscScannerEvent::Kitty(_)
+                    | OscScannerEvent::CellSizeRequest
                     | OscScannerEvent::CwdChanged(_) => {}
                 }
             }

@@ -1,4 +1,4 @@
-//! Background update checks, GitHub release polling, delta downloading and restart management.
+//! Startup and manual update checks, delta downloading, and restart management.
 
 use std::time::Duration;
 
@@ -13,42 +13,15 @@ use crate::updater;
 use super::{AtlasView, UpdateDownloadState};
 
 impl AtlasView {
-    pub(crate) fn maybe_auto_check(&mut self, is_focus_event: bool, cx: &mut Context<Self>) {
-        if !self.updater_settings.auto_check_updates || self.is_checking_updates {
-            return;
-        }
-
+    pub(crate) fn check_updates_on_startup(&mut self, cx: &mut Context<Self>) {
         let now_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        // Rate limit pause: wait until GitHub quota resets
-        if let Some(reset) = self.rate_limit_reset {
-            if now_epoch < reset {
-                return;
-            }
+        if self.updater_settings.startup_check_due(now_epoch) {
+            self.trigger_update_check(false, cx);
         }
-
-        if is_focus_event {
-            // Window focus regain: only check if last check was > 1 hour ago
-            if let Some(last) = self.updater_settings.last_check_time {
-                if now_epoch.saturating_sub(last) < 3600 {
-                    return;
-                }
-            }
-        } else {
-            // Background periodic check: check against configured interval or exponential backoff
-            let interval_secs = (self.updater_settings.update_check_interval_mins as u64 * 60)
-                .max(self.current_backoff_secs);
-            if let Some(last) = self.updater_settings.last_check_time {
-                if now_epoch.saturating_sub(last) < interval_secs {
-                    return;
-                }
-            }
-        }
-
-        self.trigger_update_check(false, cx);
     }
 
     pub(crate) fn show_update_toast(&mut self, message: String, is_ok: bool, cx: &mut Context<Self>) {
@@ -287,8 +260,6 @@ impl AtlasView {
 
         match result {
             updater::UpdateCheckResult::UpdateAvailable(info) => {
-                self.current_backoff_secs = 3600;
-                self.rate_limit_reset = info.reset_epoch;
                 self.updater_settings.last_check_time = Some(now_epoch);
                 if let Some(ref e) = info.etag {
                     self.updater_settings.etag = Some(e.clone());
@@ -315,9 +286,7 @@ impl AtlasView {
                 }
                 self.sync_and_save_settings();
             }
-            updater::UpdateCheckResult::NotModified { etag, reset_epoch } => {
-                self.current_backoff_secs = 3600;
-                self.rate_limit_reset = reset_epoch;
+            updater::UpdateCheckResult::NotModified { etag, .. } => {
                 self.updater_settings.last_check_time = Some(now_epoch);
                 if let Some(e) = etag {
                     self.updater_settings.etag = Some(e);
@@ -329,9 +298,7 @@ impl AtlasView {
                 }
                 self.sync_and_save_settings();
             }
-            updater::UpdateCheckResult::UpToDate { etag, reset_epoch } => {
-                self.current_backoff_secs = 3600;
-                self.rate_limit_reset = reset_epoch;
+            updater::UpdateCheckResult::UpToDate { etag, .. } => {
                 self.updater_settings.last_check_time = Some(now_epoch);
                 if let Some(e) = etag {
                     self.updater_settings.etag = Some(e);
@@ -348,9 +315,6 @@ impl AtlasView {
                 self.sync_and_save_settings();
             }
             updater::UpdateCheckResult::RateLimited { reset_epoch } => {
-                self.rate_limit_reset = Some(reset_epoch);
-                // Back off exponentially: 1h -> 2h -> 4h max
-                self.current_backoff_secs = (self.current_backoff_secs * 2).min(14400);
                 if is_manual {
                     let time_str = updater::format_epoch_time(reset_epoch);
                     let msg = format!("Rate limited, try again at {time_str}");

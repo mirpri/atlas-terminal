@@ -6,9 +6,10 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, ElementId, IntoElement,
-    Keystroke, MouseButton, MouseDownEvent, Window, div, px,
+    Keystroke, MouseButton, MouseDownEvent, Pixels, Window, div, px, relative,
 };
 
+use crate::discovery::LauncherKind;
 use crate::icons;
 use crate::session::Profile;
 use crate::theme::Theme;
@@ -46,7 +47,7 @@ impl PaletteCategory {
         match self {
             Self::All => "Search commands, shells, and tools...",
             Self::Commands => "Search terminal commands & actions...",
-            Self::Shells => "Search installed shells & WSL distros...",
+            Self::Shells => "Search shells, WSL, and SSH hosts...",
             Self::Tools => "Search AI agents & developer tools...",
         }
     }
@@ -56,7 +57,7 @@ impl PaletteCategory {
             Self::All => icons::SEARCH,
             Self::Commands => icons::KEYBOARD,
             Self::Shells => icons::TERMINAL,
-            Self::Tools => icons::ANTIGRAVITY_MARK,
+            Self::Tools => icons::SATELLITE,
         }
     }
 
@@ -137,6 +138,7 @@ pub enum PaletteAction {
     #[allow(dead_code)]
     OpenRecentDirectory(PathBuf),
     RescanEnvironment,
+    ManageProfiles,
     SelectTheme(usize),
 }
 
@@ -156,7 +158,7 @@ pub fn command_subtitle(cmd: Command) -> &'static str {
         Command::NewWindow => "Window · Open a fresh Atlas window",
         Command::ToggleSidebar => "View · Toggle tab bar / sidebar mode",
         Command::FindInTerminal => "Search · Find text in terminal output",
-        Command::NewTab => "Shell · Launch default shell tab",
+        Command::NewTab => "Profiles · Open a tab with the default profile",
         Command::NewTabWsl => "WSL · Launch default WSL distribution",
         Command::NewTabCmd => "Shell · Launch Command Prompt tab",
         Command::NewTabGitBash => "Shell · Launch Git Bash session",
@@ -241,10 +243,10 @@ mod tests {
 
 /// Palette entries: command, vector icon path, label, shortcut hint.
 pub const COMMANDS: [(Command, &str, &str, &str); 40] = [
-    (Command::NewWindow, icons::ATLAS_MARK, "New window", "Ctrl Shift N"),
+    (Command::NewWindow, icons::WINDOW_NEW, "New window", "Ctrl Shift N"),
     (Command::ToggleSidebar, icons::SIDEBAR_LEFT, "Toggle Sidebar / Tab Bar", "Ctrl B"),
     (Command::FindInTerminal, icons::SEARCH, "Find in terminal...", "Ctrl F"),
-    (Command::NewTab, icons::PLUS, "New tab (PowerShell)", "Ctrl T / Ctrl Shift 1"),
+    (Command::NewTab, icons::PLUS, "New tab (Default Profile)", "Ctrl T"),
     (Command::NewTabWsl, icons::LINUX, "New WSL tab", "Ctrl Shift 2"),
     (Command::NewTabCmd, icons::CMD, "New Command Prompt tab", "Ctrl Shift 3"),
     (Command::NewTabGitBash, icons::GIT, "New Git Bash tab", "Ctrl Shift 4"),
@@ -310,7 +312,7 @@ pub const COMMANDS: [(Command, &str, &str, &str); 40] = [
 
 impl AtlasView {
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_profile.verify_installed();
+        self.refresh_launch_menu();
         self.palette_open = true;
         self.palette_closing = false;
         self.palette_orig_theme = Some((self.theme_dark_id, self.theme_light_id));
@@ -419,8 +421,25 @@ impl AtlasView {
     pub fn palette_matches(&self) -> Vec<PaletteItem> {
         let mut all_items = Vec::new();
 
+        let default_profile = self.get_default_profile();
+        let has_wsl = self.user_profile.preferred_distro().is_some();
+
         // 1. Built-in Commands
         for (cmd, icon, label, default_sc) in &COMMANDS {
+            let launcher_id = match cmd {
+                Command::NewTabCmd => Some("cmd"),
+                Command::NewTabGitBash => Some("gitbash"),
+                Command::NewTabOpenCode => Some("opencode"),
+                Command::NewTabAntigravity => Some("antigravity"),
+                _ => None,
+            };
+            if launcher_id.is_some_and(|id| self.user_profile.is_launcher_hidden(id))
+                || (!has_wsl && matches!(cmd, Command::NewTabWsl | Command::SplitPaneWsl | Command::SplitPaneDownWsl))
+                || (self.user_profile.is_group_hidden(LauncherKind::Tool)
+                    && matches!(cmd, Command::NewTabOpenCode | Command::NewTabAntigravity))
+            {
+                continue;
+            }
             let mut shortcut = self.shortcut_for_palette_command(*cmd);
             if shortcut.is_empty() && !default_sc.is_empty() {
                 shortcut = default_sc.to_string();
@@ -441,89 +460,83 @@ impl AtlasView {
             category: PaletteCategory::Commands,
             icon: icons::REFRESH,
             title: "Rescan Environment & Shells".to_string(),
-            subtitle: "System · Re-probe installed shells, WSL distros, and developer tools".to_string(),
+            subtitle: "System · Refresh shells, WSL distros, SSH hosts, and developer tools".to_string(),
             shortcut_or_badge: "Action".to_string(),
         });
 
-        // 2. Installed Shells
-        for s in &self.user_profile.shells {
-            let prof = Profile::from_name(&s.id);
-            let icon = match s.id.as_str() {
-                "pwsh" | "powershell" => icons::POWERSHELL,
-                "cmd" => icons::CMD,
-                "gitbash" => icons::GIT,
-                _ => icons::TERMINAL,
-            };
-            let badge = if s.is_default { "Default Shell" } else { "Shell" };
+        all_items.push(PaletteItem {
+            action: PaletteAction::ManageProfiles,
+            category: PaletteCategory::Commands,
+            icon: icons::SLIDERS,
+            title: "Manage Profiles".to_string(),
+            subtitle: "Settings · Shells, WSL distributions, SSH hosts, and tools".to_string(),
+            shortcut_or_badge: "Settings".to_string(),
+        });
+
+        for shell in self.user_profile.menu_launchers(LauncherKind::Shell) {
+            let badge = if shell.profile == default_profile { "Default" } else { "Shell" };
             all_items.push(PaletteItem {
-                action: PaletteAction::LaunchProfile(prof),
+                action: PaletteAction::LaunchProfile(shell.profile),
                 category: PaletteCategory::Shells,
-                icon,
-                title: format!("New tab: {}", s.title),
-                subtitle: format!("Windows Shell · {}", s.path),
+                icon: shell.icon,
+                title: format!("New tab: {}", shell.title),
+                subtitle: format!("Shell · {}", shell.path),
                 shortcut_or_badge: badge.to_string(),
             });
         }
 
-        // WSL distros
-        for d in &self.user_profile.wsl_distros {
-            let icon = crate::wsl::icon_for_name(&d.name);
-            let badge = if d.is_default { "Default WSL" } else { "WSL" };
+        for distro in self.user_profile.menu_launchers(LauncherKind::Distro) {
+            let badge = if distro.profile == default_profile { "Default" } else { "WSL" };
             all_items.push(PaletteItem {
-                action: PaletteAction::LaunchProfile(Profile::WslDistro(d.name.clone())),
+                action: PaletteAction::LaunchProfile(distro.profile.clone()),
                 category: PaletteCategory::Shells,
-                icon,
-                title: format!("New tab: {} (WSL)", d.title),
-                subtitle: format!("WSL Distro · {}", d.name),
+                icon: distro.icon,
+                title: format!("New tab: {} (WSL)", distro.title),
+                subtitle: format!("WSL Distro · {}", distro.path),
                 shortcut_or_badge: badge.to_string(),
             });
+            for (axis, icon, direction) in [
+                (SplitAxis::Columns, icons::SPLIT_COLUMNS, "right"),
+                (SplitAxis::Rows, icons::SPLIT_ROWS, "down"),
+            ] {
+                all_items.push(PaletteItem {
+                    action: PaletteAction::SplitProfile(axis, distro.profile.clone()),
+                    category: PaletteCategory::Shells,
+                    icon,
+                    title: format!("Split {direction} with {} (WSL)", distro.title),
+                    subtitle: format!("WSL Distro · {}", distro.path),
+                    shortcut_or_badge: "WSL Split".to_string(),
+                });
+            }
+        }
+
+        for host in self.user_profile.menu_launchers(LauncherKind::Ssh) {
+            let badge = if host.profile == default_profile { "Default" } else { "SSH" };
             all_items.push(PaletteItem {
-                action: PaletteAction::SplitProfile(SplitAxis::Columns, Profile::WslDistro(d.name.clone())),
+                action: PaletteAction::LaunchProfile(host.profile),
                 category: PaletteCategory::Shells,
-                icon: icons::SPLIT_COLUMNS,
-                title: format!("Split right with {} (WSL)", d.title),
-                subtitle: format!("WSL Distro · {}", d.name),
-                shortcut_or_badge: "WSL Split".to_string(),
-            });
-            all_items.push(PaletteItem {
-                action: PaletteAction::SplitProfile(SplitAxis::Rows, Profile::WslDistro(d.name.clone())),
-                category: PaletteCategory::Shells,
-                icon: icons::SPLIT_ROWS,
-                title: format!("Split down with {} (WSL)", d.title),
-                subtitle: format!("WSL Distro · {}", d.name),
-                shortcut_or_badge: "WSL Split".to_string(),
+                icon: host.icon,
+                title: format!("Connect to {}", host.title),
+                subtitle: format!("SSH · {}", host.title),
+                shortcut_or_badge: badge.to_string(),
             });
         }
 
         // 3. AI Agents & CLI Tools
-        for t in &self.user_profile.tools {
-            let (prof, icon, badge) = match t.name.as_str() {
-                "agy" | "antigravity" => (Profile::Antigravity, icons::ANTIGRAVITY_MARK, "AI Agent"),
-                "opencode" => (Profile::OpenCode, icons::OPENCODE_MARK, "AI Agent"),
-                "claude" => (Profile::Claude, icons::CLAUDE_MARK, "AI Agent"),
-                "lazygit" => (
-                    Profile::CustomTool {
-                        name: t.title.clone(),
-                        path: t.path.clone(),
-                    },
-                    icons::GIT,
-                    "CLI Tool",
-                ),
-                _ => (
-                    Profile::CustomTool {
-                        name: t.title.clone(),
-                        path: t.path.clone(),
-                    },
-                    icons::TERMINAL,
-                    "CLI Tool",
-                ),
+        for tool in self.user_profile.menu_launchers(LauncherKind::Tool) {
+            let badge = if tool.profile == default_profile {
+                "Default"
+            } else if tool.is_agent {
+                "AI Agent"
+            } else {
+                "CLI Tool"
             };
             all_items.push(PaletteItem {
-                action: PaletteAction::LaunchProfile(prof),
+                action: PaletteAction::LaunchProfile(tool.profile),
                 category: PaletteCategory::Tools,
-                icon,
-                title: format!("Launch {}", t.title),
-                subtitle: format!("Tool · {}", t.path),
+                icon: tool.icon,
+                title: format!("Launch {}", tool.title),
+                subtitle: format!("Tool · {}", tool.path),
                 shortcut_or_badge: badge.to_string(),
             });
         }
@@ -580,27 +593,6 @@ impl AtlasView {
             .collect()
     }
 
-    /// Keep active item in visible view while navigating up/down in the command palette.
-    fn scroll_palette_to_active(&mut self) {
-        let row_h = 46.0;
-        let gap = 3.0;
-        let slot_h = row_h + gap;
-        let viewport_h = 380.0;
-        let cur_offset_y = f32::from(self.palette_scroll_handle.offset().y);
-        let scroll_top = if cur_offset_y <= 0.0 { -cur_offset_y } else { cur_offset_y };
-        let scroll_bottom = scroll_top + viewport_h;
-        let item_top = self.palette_index as f32 * slot_h;
-        let item_bottom = item_top + row_h;
-
-        if item_top < scroll_top {
-            let new_y = -item_top;
-            self.palette_scroll_handle.set_offset(gpui::Point { x: px(0.0), y: px(new_y) });
-        } else if item_bottom > scroll_bottom {
-            let new_y = -(item_bottom - viewport_h + 12.0);
-            self.palette_scroll_handle.set_offset(gpui::Point { x: px(0.0), y: px(new_y) });
-        }
-    }
-
     /// Palette key routing: type to filter, Tab to cycle categories, ↑/↓ to move, Enter to run, Esc to dismiss.
     pub fn handle_palette_key(
         &mut self,
@@ -623,6 +615,9 @@ impl AtlasView {
                 } else {
                     self.palette_category = self.palette_category.next();
                 }
+                if self.palette_category == PaletteCategory::Tools && self.user_profile.is_group_hidden(LauncherKind::Tool) {
+                    self.palette_category = if ks.modifiers.shift { PaletteCategory::Shells } else { PaletteCategory::All };
+                }
                 self.palette_category_menu_open = false;
                 self.palette_index = 0;
                 self.palette_anim_index = 0.0;
@@ -639,14 +634,14 @@ impl AtlasView {
             }
             "up" => {
                 self.palette_index = self.palette_index.saturating_sub(1);
-                self.scroll_palette_to_active();
+                self.palette_scroll_handle.scroll_to_item(self.palette_index);
                 self.preview_palette_theme_if_selected(cx);
                 cx.notify();
             }
             "down" => {
                 let last = self.palette_matches().len().saturating_sub(1);
                 self.palette_index = (self.palette_index + 1).min(last);
-                self.scroll_palette_to_active();
+                self.palette_scroll_handle.scroll_to_item(self.palette_index);
                 self.preview_palette_theme_if_selected(cx);
                 cx.notify();
             }
@@ -757,6 +752,7 @@ impl AtlasView {
                 self.new_tab_with_cwd(prof, Some(dir), cx);
                 self.focus_main(window);
             }
+            PaletteAction::ManageProfiles => self.open_profiles_settings(window, cx),
             PaletteAction::RescanEnvironment => {
                 self.rescan_environment(cx);
                 self.focus_main(window);
@@ -780,7 +776,9 @@ impl AtlasView {
                 window.focus(&self.focus);
             }
             Command::NewTabWsl => {
-                self.new_tab(Profile::Wsl, cx);
+                if let Some(profile) = self.user_profile.preferred_distro() {
+                    self.new_tab(profile, cx);
+                }
                 window.focus(&self.focus);
             }
             Command::NewTabCmd => {
@@ -811,12 +809,16 @@ impl AtlasView {
             }
             Command::SplitPaneWsl => {
                 self.settings_open = false;
-                self.split_active_profile(SplitAxis::Columns, Profile::Wsl, cx);
+                if let Some(profile) = self.user_profile.preferred_distro() {
+                    self.split_active_profile(SplitAxis::Columns, profile, cx);
+                }
                 window.focus(&self.focus);
             }
             Command::SplitPaneDownWsl => {
                 self.settings_open = false;
-                self.split_active_profile(SplitAxis::Rows, Profile::Wsl, cx);
+                if let Some(profile) = self.user_profile.preferred_distro() {
+                    self.split_active_profile(SplitAxis::Rows, profile, cx);
+                }
                 window.focus(&self.focus);
             }
             Command::FocusNextPane => {
@@ -962,7 +964,14 @@ impl AtlasView {
         }
     }
 
-    pub fn palette(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn palette(&self, theme: &Theme, viewport_height: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let top = px(58.0);
+        let panel_max_height = (viewport_height - top - px(8.0)).max(px(0.0));
+        let input_height = px(48.0);
+        let divider_height = px(1.0);
+        let list_max_height = (panel_max_height - input_height - divider_height - px(2.0))
+            .max(px(0.0))
+            .min(px(380.0));
         let matches = self.palette_matches();
         let closing = self.palette_closing;
         let active_cat = self.palette_category;
@@ -1007,6 +1016,7 @@ impl AtlasView {
             .items_center()
             .gap(px(3.0))
             .flex_1()
+            .min_w(px(0.0))
             .text_size(px(14.0));
         if self.palette_query.is_empty() {
             if self.cursor_on {
@@ -1014,10 +1024,12 @@ impl AtlasView {
                     div().w(px(2.0)).h(px(18.0)).rounded_full().bg(theme.accent),
                 );
             }
-            text_row = text_row.child(div().text_color(theme.faint_fg).child(active_cat.placeholder()));
+            text_row = text_row.child(div().min_w(px(0.0)).truncate().text_color(theme.faint_fg).child(active_cat.placeholder()));
         } else {
             text_row = text_row.child(
                 div()
+                    .min_w(px(0.0))
+                    .truncate()
                     .text_color(theme.chrome_fg_active)
                     .child(self.palette_query.clone()),
             );
@@ -1072,7 +1084,8 @@ impl AtlasView {
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .h(px(48.0))
+            .h(input_height)
+            .flex_none()
             .px(px(14.0))
             .text_color(theme.chrome_fg)
             .child(cat_btn)
@@ -1087,7 +1100,8 @@ impl AtlasView {
             .py(px(8.0))
             .gap(px(4.0))
             .relative()
-            .max_h(px(380.0))
+            .min_h(px(0.0))
+            .max_h(list_max_height)
             .overflow_y_scroll()
             .track_scroll(&self.palette_scroll_handle);
 
@@ -1144,6 +1158,7 @@ impl AtlasView {
                 let row = div()
                     .id(ElementId::named_usize("palette-item", index))
                     .h(px(44.0))
+                    .flex_none()
                     .px(px(12.0))
                     .flex()
                     .flex_row()
@@ -1170,6 +1185,7 @@ impl AtlasView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .flex_col()
                             .justify_center()
@@ -1180,6 +1196,7 @@ impl AtlasView {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.chrome_fg_active)
                                     .line_height(px(16.0))
+                                    .truncate()
                                     .child(item.title),
                             )
                             .child(
@@ -1187,6 +1204,7 @@ impl AtlasView {
                                     .text_size(px(11.5))
                                     .text_color(if is_selected { theme.chrome_fg } else { theme.faint_fg })
                                     .line_height(px(14.0))
+                                    .truncate()
                                     .child(item.subtitle),
                             ),
                     )
@@ -1217,10 +1235,13 @@ impl AtlasView {
                     cx.notify();
                 }));
 
+            let category_top = px(44.0);
             let mut menu = div()
                 .id(ElementId::named_usize("palette-cat-menu", 0))
                 .absolute()
-                .top(px(44.0))
+                .top(category_top)
+                .max_h((panel_max_height - category_top - px(2.0)).max(px(0.0)))
+                .overflow_y_scroll()
                 .left(px(12.0))
                 .w(px(170.0))
                 .flex()
@@ -1232,14 +1253,14 @@ impl AtlasView {
                 .border_1()
                 .border_color(theme.elevated_border)
                 .shadow_xl()
-                .on_scroll_wheel(|_event, _window, cx| {
-                    cx.stop_propagation();
-                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 });
 
             for cat in PaletteCategory::ALL {
+                if cat == PaletteCategory::Tools && self.user_profile.is_group_hidden(LauncherKind::Tool) {
+                    continue;
+                }
                 let is_sel = cat == active_cat;
                 let hover = theme.card_hover;
                 let mut item = div()
@@ -1249,6 +1270,7 @@ impl AtlasView {
                     .items_center()
                     .justify_between()
                     .h(px(32.0))
+                    .flex_none()
                     .px(px(10.0))
                     .rounded(px(6.0))
                     .cursor_pointer();
@@ -1305,9 +1327,9 @@ impl AtlasView {
 
         div()
             .absolute()
-            .top(px(64.0))
-            .left(px(0.0))
-            .right(px(0.0))
+            .top(top)
+            .left(px(12.0))
+            .right(px(12.0))
             .flex()
             .flex_row()
             .justify_center()
@@ -1315,6 +1337,8 @@ impl AtlasView {
                 div()
                     .id(ElementId::named_usize("palette-panel", 0))
                     .w(px(600.0))
+                    .max_w(relative(1.0))
+                    .max_h(panel_max_height)
                     .flex()
                     .flex_col()
                     .relative()
@@ -1332,7 +1356,7 @@ impl AtlasView {
                         window.focus(&view.palette_focus);
                     }))
                     .child(input_row)
-                    .child(div().h(px(1.0)).bg(theme.hairline))
+                    .child(div().h(divider_height).flex_none().bg(theme.hairline))
                     .child(list)
                     .when_some(category_backdrop, |this, b| this.child(b))
                     .when_some(category_dropdown, |this, menu| this.child(menu)),
@@ -1347,7 +1371,7 @@ impl AtlasView {
                 .with_easing(ease_apple_snappy),
                 move |el, delta| {
                     let t = if closing { 1.0 - delta } else { delta };
-                    el.opacity(t).top(px(58.0 - 8.0 * (1.0 - t)))
+                    el.opacity(t).top(top - px(8.0 * (1.0 - t)))
                 },
             )
             .into_any_element()

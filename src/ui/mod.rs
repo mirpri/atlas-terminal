@@ -2,6 +2,7 @@
 
 pub mod animation;
 pub mod controls;
+pub(crate) mod editor;
 pub mod fonts;
 pub mod overlay;
 pub mod palette;

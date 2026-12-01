@@ -371,7 +371,9 @@ pub fn session_icon_for_pane(pane: &Pane) -> &'static str {
     }
     if let Some(ref cmd) = pane.running_cmd {
         let lower = cmd.to_ascii_lowercase();
-        if lower.contains("antigravity") || lower.contains("agy") {
+        if let Some((_, icon)) = lower.split_whitespace().next().and_then(icons::tool_brand) {
+            return icon;
+        } else if lower.contains("antigravity") || lower.contains("agy") {
             return icons::ANTIGRAVITY_MARK;
         } else if lower.contains("claude") {
             return icons::CLAUDE_MARK;
@@ -390,6 +392,15 @@ pub fn session_icon_for_pane(pane: &Pane) -> &'static str {
 /// Matches PowerShell, Ubuntu/WSL, CMD, Git Bash, OpenCode, Claude, Cursor, Antigravity.
 /// Never falls back to a folder icon.
 pub fn session_icon(title: &str, profile: &Profile) -> &'static str {
+    if matches!(profile, Profile::Neovim(_)) {
+        return icons::NEOVIM_MARK;
+    }
+    if matches!(profile, Profile::Ssh(_)) {
+        return icons::LINK;
+    }
+    if let Profile::CustomTool { path, .. } | Profile::CustomShell { path, .. } = profile {
+        return icons::executable_icon(path);
+    }
     let lower = title.to_ascii_lowercase();
     if lower.contains("claude") || matches!(profile, Profile::Claude) {
         icons::CLAUDE_MARK
@@ -412,7 +423,9 @@ pub fn session_icon(title: &str, profile: &Profile) -> &'static str {
         icons::CMD
     } else if matches!(profile, Profile::GitBash) {
         icons::GIT
-    } else if matches!(profile, Profile::PowerShell | Profile::Pwsh) {
+    } else if matches!(profile, Profile::Nu) {
+        icons::NUSHELL_MARK
+    } else if matches!(profile, Profile::PowerShell | Profile::Pwsh | Profile::WindowsPowerShell) {
         icons::POWERSHELL
     } else if lower.contains("ubuntu") {
         icons::UBUNTU
@@ -443,18 +456,22 @@ pub fn session_icon(title: &str, profile: &Profile) -> &'static str {
 pub fn profile_title(profile: &Profile) -> String {
     match profile {
         Profile::PowerShell => "PowerShell".to_string(),
+        Profile::WindowsPowerShell => "Windows PowerShell".to_string(),
         Profile::Pwsh => "PowerShell 7".to_string(),
         Profile::Cmd => "Command Prompt".to_string(),
         Profile::Wsl => wsl::default_distro()
             .map(|distro| distro.title.clone())
             .unwrap_or_else(|| "WSL".to_string()),
         Profile::WslDistro(name) => crate::wsl::title_for_name(name),
+        Profile::Ssh(host) => host.clone(),
         Profile::GitBash => "Git Bash".to_string(),
         Profile::Nu => "Nushell".to_string(),
         Profile::OpenCode => "OpenCode".to_string(),
         Profile::Claude => "Claude Code".to_string(),
         Profile::Antigravity => "Antigravity".to_string(),
-        Profile::CustomTool { name, .. } => name.clone(),
+        Profile::CustomTool { name, .. } | Profile::CustomShell { name, .. } => name.clone(),
+        Profile::Neovim(file) => file.path.file_name()
+            .map_or_else(|| "Neovim".into(), |name| name.to_string_lossy().into_owned()),
     }
 }
 

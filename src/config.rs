@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static LAST_SAVED_SETTINGS_HASH: AtomicU64 = AtomicU64::new(0);
@@ -232,6 +233,7 @@ pub fn pretty_shortcut(chord: &str) -> String {
 pub enum SettingsTab {
     About,
     General,
+    Profiles,
     Appearance,
     Typography,
     Scrolling,
@@ -247,6 +249,7 @@ impl SettingsTab {
         match self {
             Self::About => "about",
             Self::General => "general",
+            Self::Profiles => "profiles",
             Self::Appearance => "appearance",
             Self::Typography => "typography",
             Self::Scrolling => "scrolling",
@@ -261,6 +264,7 @@ impl SettingsTab {
     pub fn from_str_name(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "about" => Self::About,
+            "profiles" | "launchers" | "environment" => Self::Profiles,
             "appearance" | "themes" => Self::Appearance,
             "typography" | "font" | "caret" => Self::Typography,
             "scrolling" | "scroll" | "mouse" => Self::Scrolling,
@@ -321,6 +325,10 @@ pub struct AppSettingsFile {
 
     #[serde(default = "default_shell")]
     pub default_shell: String,
+    #[serde(default = "default_true")]
+    pub scan_profiles_on_startup: bool,
+    #[serde(default)]
+    pub ssh_config_path: Option<PathBuf>,
     #[serde(default = "default_start_dir")]
     pub start_directory: String,
     #[serde(default = "default_scrollback")]
@@ -333,6 +341,10 @@ pub struct AppSettingsFile {
     pub startup_mode: String,
     #[serde(default = "default_editor")]
     pub default_editor: String,
+    #[serde(default)]
+    pub custom_editor_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_editor_arguments: String,
     #[serde(default = "default_notify_on_complete")]
     pub notify_on_complete: bool,
     #[serde(default = "default_notify_threshold_secs")]
@@ -340,7 +352,10 @@ pub struct AppSettingsFile {
 
     #[serde(default = "default_auto_check")]
     pub auto_check_updates: bool,
-    #[serde(default = "default_interval_mins")]
+    #[serde(
+        default = "crate::updater::default_interval_mins",
+        deserialize_with = "crate::updater::deserialize_interval_mins"
+    )]
     pub update_check_interval_mins: u32,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
@@ -439,14 +454,11 @@ fn default_startup_mode() -> String {
 fn default_auto_check() -> bool {
     true
 }
-fn default_interval_mins() -> u32 {
-    60
-}
 fn default_update_channel() -> String {
     "stable".to_string()
 }
 fn default_editor() -> String {
-    "auto".to_string()
+    crate::editor::SYSTEM.into()
 }
 fn default_notify_on_complete() -> bool {
     true
@@ -500,16 +512,20 @@ impl Default for AppSettingsFile {
             shortcut_schema: 2,
             shortcuts: default_shortcuts(),
             default_shell: default_shell(),
+            scan_profiles_on_startup: true,
+            ssh_config_path: None,
             start_directory: default_start_dir(),
             scrollback_lines: default_scrollback(),
             confirm_close_process: default_confirm_close(),
             copy_on_select: default_copy_on_select(),
             startup_mode: default_startup_mode(),
             default_editor: default_editor(),
+            custom_editor_path: None,
+            custom_editor_arguments: String::new(),
             notify_on_complete: default_notify_on_complete(),
             notify_threshold_secs: default_notify_threshold_secs(),
             auto_check_updates: default_auto_check(),
-            update_check_interval_mins: default_interval_mins(),
+            update_check_interval_mins: crate::updater::default_interval_mins(),
             update_channel: default_update_channel(),
             window_width: default_window_width(),
             window_height: default_window_height(),
@@ -537,6 +553,7 @@ pub fn load_app_settings() -> AppSettingsFile {
 
     if let Ok(content) = content {
         if let Ok(mut s) = serde_json::from_str::<AppSettingsFile>(&content) {
+            s.default_editor = crate::editor::preference_id(&s.default_editor).to_owned();
             if s.theme_dark.is_empty() {
                 s.theme_dark = default_theme_dark();
             }
@@ -616,6 +633,17 @@ mod tests {
         assert_eq!(loaded.theme_light, "solarized");
         assert_eq!(loaded.theme, "atlas");
         assert_eq!(loaded.scrollbar_mode, "always");
+        assert!(loaded.scan_profiles_on_startup);
+        assert_eq!(loaded.update_check_interval_mins, 720);
+    }
+
+    #[test]
+    fn update_intervals_migrate_to_supported_settings() {
+        for (stored, expected) in [(0, 0), (720, 720), (1440, 1440), (10080, 10080), (60, 720), (240, 720)] {
+            let json = format!(r#"{{"update_check_interval_mins":{stored}}}"#);
+            let settings: AppSettingsFile = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.update_check_interval_mins, expected);
+        }
     }
 
     #[test]
@@ -623,6 +651,7 @@ mod tests {
         let tabs = [
             SettingsTab::About,
             SettingsTab::General,
+            SettingsTab::Profiles,
             SettingsTab::Appearance,
             SettingsTab::Typography,
             SettingsTab::Scrolling,
@@ -642,6 +671,8 @@ mod tests {
     fn test_app_settings_new_fields_roundtrip() {
         let mut settings = AppSettingsFile::default();
         settings.last_settings_tab = "scrolling".to_string();
+        settings.scan_profiles_on_startup = false;
+        settings.ssh_config_path = Some(PathBuf::from("custom ssh config"));
         settings.scroll_speed = 0.6;
         settings.scroll_to_bottom_on_input = false;
         settings.scrollbar_mode = "auto".to_string();
@@ -657,6 +688,8 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         let loaded: AppSettingsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.last_settings_tab, "scrolling");
+        assert!(!loaded.scan_profiles_on_startup);
+        assert_eq!(loaded.ssh_config_path, settings.ssh_config_path);
         assert_eq!(loaded.scroll_speed, 0.6);
         assert_eq!(loaded.scroll_to_bottom_on_input, false);
         assert_eq!(loaded.scrollbar_mode, "auto");

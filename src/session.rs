@@ -5,11 +5,13 @@
 //! state machine. Terminal events (title, exit) travel the same channel.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
@@ -31,6 +33,43 @@ pub struct PlacedImage {
     pub is_alt_screen: bool,
     pub kitty_id: Option<u32>,
     pub placement_id: Option<u32>,
+}
+
+fn inline_image_row_has_text(grid: &Grid<Cell>, line: Line, start: usize, end: usize) -> bool {
+    let row = &grid[line];
+    (start..end).any(|col| !matches!(row[Column(col)].c, ' ' | '\0'))
+}
+
+fn fit_preview_to_grid(
+    grid: &Grid<Cell>,
+    origin: Point,
+    (cols, rows): (usize, usize),
+    preserve_aspect_ratio: bool,
+) -> Option<(usize, usize)> {
+    let col = origin.column.0;
+    let line = origin.line.0 as usize;
+    let max_cols = grid.columns().saturating_sub(col).min(cols);
+    let max_rows = grid.screen_lines().saturating_sub(line).min(rows);
+    if max_cols == 0 || max_rows == 0 {
+        return None;
+    }
+
+    // A fixed-cursor preview shares the alternate screen with text such as a status bar.
+    let blank_rows = (line..line + max_rows)
+        .take_while(|&line| {
+            !inline_image_row_has_text(grid, Line(line as i32), col, col + max_cols)
+        })
+        .count();
+    if blank_rows == 0 {
+        return None;
+    }
+    if !preserve_aspect_ratio {
+        return Some((max_cols, blank_rows));
+    }
+    let scale = (max_cols as f64 / cols as f64).min(blank_rows as f64 / rows as f64);
+    let width = ((cols as f64 * scale).round() as usize).clamp(1, max_cols);
+    let height = ((rows as f64 * scale).round() as usize).clamp(1, blank_rows);
+    Some((width, height))
 }
 
 /// Screen layout metrics for the floating scrollbar indicator.
@@ -91,6 +130,8 @@ impl EventListener for EventProxy {
 pub enum Profile {
     /// PowerShell 7 (`pwsh`), falling back to Windows PowerShell.
     PowerShell,
+    /// Windows PowerShell 5.1 specifically.
+    WindowsPowerShell,
     /// PowerShell 7 specifically.
     Pwsh,
     /// Command Prompt (`cmd.exe`).
@@ -100,6 +141,8 @@ pub enum Profile {
     Wsl,
     /// `wsl.exe -d <distro>` — a specific registered WSL distro.
     WslDistro(String),
+    /// OpenSSH connection using a configured host alias.
+    Ssh(String),
     /// Git for Windows bash.
     GitBash,
     /// Nushell (`nu.exe`).
@@ -112,37 +155,73 @@ pub enum Profile {
     Antigravity,
     /// Custom tool session.
     CustomTool { name: String, path: String },
+    /// User-selected shell executable.
+    CustomShell { name: String, path: String },
+    /// A file opened in Neovim in its own terminal session.
+    Neovim(NeovimFile),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, serde::Deserialize, serde::Serialize)]
+pub struct NeovimFile {
+    #[serde(skip)]
+    pub executable: Option<PathBuf>,
+    pub path: PathBuf,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+impl NeovimFile {
+    fn arguments(&self) -> Vec<std::ffi::OsString> {
+        let mut args = Vec::new();
+        if let Some(line) = self.line {
+            let column = self.column.unwrap_or(1).max(1);
+            args.push("-c".into());
+            args.push(format!("call cursor({}, {column})", line.max(1)).into());
+        }
+        args.push("--".into());
+        args.push(self.path.as_os_str().to_owned());
+        args
+    }
 }
 
 impl Profile {
     pub fn as_str(&self) -> &'static str {
         match self {
             Profile::PowerShell => "powershell",
+            Profile::WindowsPowerShell => "windows-powershell",
             Profile::Pwsh => "pwsh",
             Profile::Cmd => "cmd",
             Profile::Wsl | Profile::WslDistro(_) => "wsl",
+            Profile::Ssh(_) => "ssh",
             Profile::GitBash => "gitbash",
             Profile::Nu => "nu",
             Profile::OpenCode => "opencode",
             Profile::Claude => "claude",
             Profile::Antigravity => "antigravity",
             Profile::CustomTool { .. } => "tool",
+            Profile::CustomShell { .. } => "custom-shell",
+            Profile::Neovim(_) => "nvim",
         }
     }
 
     pub fn to_serialized_id(&self) -> String {
         match self {
             Profile::PowerShell => "powershell".to_string(),
+            Profile::WindowsPowerShell => "windows-powershell".to_string(),
             Profile::Pwsh => "pwsh".to_string(),
             Profile::Cmd => "cmd".to_string(),
             Profile::Wsl => "wsl".to_string(),
             Profile::WslDistro(distro) => format!("wsl:{distro}"),
+            Profile::Ssh(host) => format!("ssh:{host}"),
             Profile::GitBash => "gitbash".to_string(),
             Profile::Nu => "nu".to_string(),
             Profile::OpenCode => "opencode".to_string(),
             Profile::Claude => "claude".to_string(),
             Profile::Antigravity => "antigravity".to_string(),
             Profile::CustomTool { name, .. } => format!("tool:{name}"),
+            Profile::CustomShell { path, .. } => format!("custom-shell:{path}"),
+            Profile::Neovim(file) => serde_json::to_string(file)
+                .map_or_else(|_| "powershell".into(), |json| format!("nvim:{json}")),
         }
     }
 
@@ -150,7 +229,18 @@ impl Profile {
         if let Some(distro) = s.strip_prefix("wsl:") {
             return Profile::WslDistro(distro.to_string());
         }
+        if let Some(host) = s.strip_prefix("ssh:") {
+            return Profile::Ssh(host.to_owned());
+        }
+        if let Some(path) = s.strip_prefix("custom-shell:") {
+            return Profile::CustomShell { name: crate::discovery::executable_title(path).to_string(), path: path.to_string() };
+        }
+        if let Some(file) = s.strip_prefix("nvim:") {
+            return serde_json::from_str(file).map_or(Profile::PowerShell, Profile::Neovim);
+        }
         match s.to_ascii_lowercase().as_str() {
+            "powershell" => Profile::PowerShell,
+            "windows-powershell" | "windows powershell" => Profile::WindowsPowerShell,
             "pwsh" | "powershell 7" => Profile::Pwsh,
             "cmd" | "command prompt" => Profile::Cmd,
             "wsl" => Profile::Wsl,
@@ -404,7 +494,11 @@ impl Session {
         cwd: Option<PathBuf>,
         profile: Profile,
         scrollback_lines: usize,
+        ssh_config_path: Option<&Path>,
     ) -> anyhow::Result<(Session, Receiver<SessionMsg>)> {
+        if let Profile::Ssh(host) = &profile {
+            anyhow::ensure!(crate::ssh_config::is_host_alias(host), "Invalid SSH host alias");
+        }
         let pty_system = native_pty_system();
         let pixel_width = (cols as f32 * 8.0).round() as u16;
         let pixel_height = (rows as f32 * 16.0).round() as u16;
@@ -432,9 +526,25 @@ impl Session {
         }
 
         let candidates_vec: Vec<String> = match &profile {
-            Profile::PowerShell | Profile::Pwsh => vec!["pwsh".into(), "powershell.exe".into()],
+            Profile::PowerShell | Profile::Pwsh | Profile::WindowsPowerShell => {
+                let pwsh = || crate::discovery::find_pwsh_path().unwrap_or_else(|| "pwsh.exe".into());
+                let windows_ps = || crate::discovery::find_windows_powershell_path()
+                    .unwrap_or_else(|| "powershell.exe".into());
+                match profile {
+                    Profile::Pwsh => vec![pwsh()],
+                    Profile::WindowsPowerShell => vec![windows_ps()],
+                    _ => vec![pwsh(), windows_ps()],
+                }
+            }
             Profile::Cmd => vec!["cmd.exe".into()],
             Profile::Wsl | Profile::WslDistro(_) => vec!["wsl.exe".into()],
+            Profile::Ssh(_) => {
+                #[cfg(windows)]
+                let binary = "ssh.exe";
+                #[cfg(not(windows))]
+                let binary = "ssh";
+                vec![crate::discovery::find_executable_on_path(binary).unwrap_or_else(|| binary.into())]
+            }
             // Never fall back to a bare `bash.exe`: on Windows that name is
             // usually the Microsoft Store WSL launcher (WindowsApps), not Git
             // for Windows. Resolve Git's own bash explicitly so the Git Bash
@@ -494,12 +604,20 @@ impl Session {
                 v.push("cmd.exe".into());
                 v
             }
-            Profile::CustomTool { path, .. } => {
-                if path.ends_with(".cmd") || path.ends_with(".bat") {
+            Profile::CustomTool { path, .. } | Profile::CustomShell { path, .. } => {
+                let is_batch = Path::new(path).extension().and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+                if cfg!(windows) && is_batch {
                     vec!["cmd.exe".into()]
                 } else {
                     vec![path.clone()]
                 }
+            }
+            Profile::Neovim(file) => {
+                let program = file.executable.clone()
+                    .or_else(crate::editor::resolve_neovim)
+                    .ok_or_else(|| anyhow::anyhow!("Could not find Neovim"))?;
+                vec![program.to_string_lossy().into_owned()]
             }
         };
         let mut child: Option<Box<dyn Child + Send + Sync>> = None;
@@ -507,7 +625,7 @@ impl Session {
         for shell in &candidates_vec {
             let mut cmd = CommandBuilder::new(shell);
             match &profile {
-                Profile::PowerShell | Profile::Pwsh => {
+                Profile::PowerShell | Profile::Pwsh | Profile::WindowsPowerShell => {
                     cmd.arg("-NoLogo");
                     cmd.arg("-NoExit");
                     cmd.arg("-Command");
@@ -589,6 +707,13 @@ impl Session {
                     cmd.arg("-d");
                     cmd.arg(distro);
                 }
+                Profile::Ssh(host) => {
+                    if let Some(path) = ssh_config_path {
+                        cmd.arg("-F");
+                        cmd.arg(path.as_os_str());
+                    }
+                    cmd.args(["--", host]);
+                }
                 Profile::GitBash => {
                     cmd.arg("--login");
                     cmd.arg("-i");
@@ -623,11 +748,15 @@ impl Session {
                         }
                     }
                 }
-                Profile::CustomTool { path, .. } => {
-                    if shell == "cmd.exe" {
-                        cmd.arg("/k");
-                        cmd.arg(path);
+                Profile::CustomTool { path, .. } | Profile::CustomShell { path, .. } => {
+                    if shell != path {
+                        // Expand a quoted path once so spaces and CMD metacharacters stay literal.
+                        cmd.args(["/d", "/v:off", "/k", "%ATLAS_TOOL_COMMAND%"]);
+                        cmd.env("ATLAS_TOOL_COMMAND", format!("\"{path}\""));
                     }
+                }
+                Profile::Neovim(file) => {
+                    cmd.args(file.arguments());
                 }
             }
             // Ensure package manager bins and developer tools are discoverable
@@ -657,7 +786,9 @@ impl Session {
             cmd.env("COLORTERM", "truecolor");
             cmd.env("LANG", "en_US.UTF-8");
             cmd.env("LC_ALL", "en_US.UTF-8");
-            cmd.env("WT_SESSION", "1");
+            cmd.env_remove("WT_SESSION");
+            cmd.env_remove("KITTY_WINDOW_ID");
+            cmd.env("ITERM_SESSION_ID", "1");
             cmd.env("TERM_PROGRAM", "Atlas");
             cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
             if matches!(profile, Profile::Wsl | Profile::WslDistro(_)) {
@@ -849,12 +980,13 @@ impl Session {
                                 if line_idx < 0 || line_idx >= self.rows as i32 {
                                     continue;
                                 }
-                                let row = &grid[alacritty_terminal::index::Line(line_idx)];
-                                for c in img.col..(img.col + img.cols).min(self.cols) {
-                                    let ch = row[alacritty_terminal::index::Column(c)].c;
-                                    if ch != ' ' && ch != '\0' {
-                                        return false;
-                                    }
+                                if inline_image_row_has_text(
+                                    grid,
+                                    Line(line_idx),
+                                    img.col,
+                                    (img.col + img.cols).min(self.cols),
+                                ) {
+                                    return false;
                                 }
                             }
                             true
@@ -870,9 +1002,15 @@ impl Session {
                 OscScannerEvent::CwdChanged(path) => {
                     self.reported_cwd = Some(path);
                 }
+                OscScannerEvent::CellSizeRequest => {
+                    // Report whole logical pixels, rounded down to fit the requested cell area.
+                    let width = (self.cell_width as u32).max(1);
+                    let height = (self.cell_height as u32).max(1);
+                    self.write_bytes(format!("\x1b[6;{height};{width}t").as_bytes());
+                }
                 OscScannerEvent::Image(decoded) => {
                     let is_alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
-                    let (img_cols, img_rows) = compute_image_grid_size(
+                    let mut image_size = compute_image_grid_size(
                         decoded.pixel_width,
                         decoded.pixel_height,
                         &decoded.params,
@@ -882,10 +1020,21 @@ impl Session {
                         self.rows,
                     );
 
-                    let (cursor_col, cursor_line) = {
-                        let cursor = self.term.renderable_content().cursor;
-                        (cursor.point.column.0, cursor.point.line.0)
-                    };
+                    let cursor = self.term.renderable_content().cursor.point;
+                    let cursor_col = cursor.column.0;
+                    let cursor_line = cursor.line.0;
+                    if is_alt_screen && decoded.params.do_not_move_cursor {
+                        let Some(fitted) = fit_preview_to_grid(
+                            self.term.grid(),
+                            cursor,
+                            image_size,
+                            decoded.params.preserve_aspect_ratio,
+                        ) else {
+                            continue;
+                        };
+                        image_size = fitted;
+                    }
+                    let (img_cols, img_rows) = image_size;
 
                     let (col, anchor_line) = if is_alt_screen {
                         let col = cursor_col;
@@ -1306,7 +1455,38 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alacritty_terminal::index::{Column, Line};
+
+    #[test]
+    fn neovim_file_session_round_trips_the_path_and_position() {
+        let file = NeovimFile {
+            executable: Some(PathBuf::from("nvim")),
+            path: PathBuf::from("project with spaces/source.rs"),
+            line: Some(12),
+            column: Some(5),
+        };
+        let args: Vec<_> = file.arguments().into_iter().map(|arg| arg.into_string().unwrap()).collect();
+        assert_eq!(args, ["-c", "call cursor(12, 5)", "--", "project with spaces/source.rs"]);
+        let profile = Profile::Neovim(file.clone());
+        assert_eq!(Profile::from_name(&profile.to_serialized_id()), Profile::Neovim(NeovimFile {
+            executable: None,
+            ..file
+        }));
+    }
+
+    #[test]
+    fn oversized_preview_fits_above_alt_screen_status_bar() {
+        let mut term = Term::new(
+            Config::default(),
+            &TermSize { cols: 100, rows: 30 },
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"\x1b[?1049h\x1b[30;65Hstatus\x1b[2;65H");
+        let cursor = term.renderable_content().cursor.point;
+        assert_eq!(fit_preview_to_grid(term.grid(), cursor, (6, 5), true), Some((6, 5)));
+        assert_eq!(fit_preview_to_grid(term.grid(), cursor, (50, 50), true), Some((28, 28)));
+        assert_eq!(fit_preview_to_grid(term.grid(), cursor, (50, 50), false), Some((36, 28)));
+    }
 
     #[test]
     fn test_resize_data_loss_prevention_logic() {

@@ -23,13 +23,188 @@ use crate::config::{
     ACTION_PROFILE_MENU, ACTION_NEW_TAB_WSL, ACTION_NEW_TAB_POWERSHELL, ACTION_NEW_TAB_CMD,
     ACTION_NEW_TAB_GITBASH, ACTION_NEW_TAB_OPENCODE,
 };
+use crate::discovery::{Launcher, LauncherKind};
 use crate::icons;
 use crate::motion::Motion;
 use crate::theme::Theme;
 use crate::view::AtlasView;
-use super::controls::{pill_button, segmented_control, stepper, toggle_pill};
+use super::controls::{pill_button, pill_button_with_window, segmented_control, stepper, toggle_pill};
 
 impl AtlasView {
+    fn pick_ssh_config(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = smol::unblock(|| {
+                rfd::FileDialog::new().set_title("Choose an OpenSSH configuration file").pick_file()
+            }).await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.set_ssh_config_path(Some(path), cx);
+                });
+            }
+        }).detach();
+    }
+
+    fn set_ssh_config_path(&mut self, path: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.app_settings.ssh_config_path = path;
+        self.sync_and_save_settings();
+        self.refresh_ssh_hosts(cx);
+        cx.notify();
+    }
+
+    fn pick_manual_launcher(kind: LauncherKind, cx: &mut Context<Self>) {
+        let title = if kind == LauncherKind::Shell { "Add a shell" } else { "Add a terminal tool" };
+        cx.spawn(async move |this, cx| {
+            let picked = smol::unblock(move || {
+                let dialog = rfd::FileDialog::new().set_title(title);
+                #[cfg(windows)]
+                let dialog = dialog.add_filter("Executables and batch files", &["exe", "cmd", "bat", "com"]);
+                dialog.pick_file()
+            }).await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Err(err) = view.user_profile.add_manual_launcher(kind, &path) {
+                        view.show_update_toast(format!("Could not add profile. {err}"), false, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
+
+    pub(crate) fn open_profiles_settings(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.settings_tab_open = true;
+        self.settings_open = true;
+        self.about_open = false;
+        self.settings_tab = SettingsTab::Profiles;
+        self.settings_search_query.clear();
+        self.settings_search_active = false;
+        self.settings_nav_scroll = 0.0;
+        self.settings_scroll_pos = 0.0;
+        self.settings_scroll_target = 0.0;
+        self.settings_scroll_handle.set_offset(gpui::Point::default());
+        self.sync_and_save_settings();
+        window.focus(&self.settings_focus);
+        cx.notify();
+    }
+
+    fn render_profile_row(
+        &self,
+        kind: LauncherKind,
+        launcher: Launcher<'_>,
+        default_profile: &crate::session::Profile,
+        row: usize,
+        (can_move_up, can_move_down): (bool, bool),
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = 10000 + row * 3;
+        let hidden = self.user_profile.is_launcher_hidden(&launcher.id);
+        let visible = !hidden && !self.user_profile.is_group_hidden(kind);
+        let installed = !launcher.is_manual || std::path::Path::new(launcher.path).is_file();
+        let in_use = &launcher.profile == default_profile && visible;
+        let selected = in_use && launcher.id == self.user_profile.default_shell;
+        let move_button = |up, enabled| {
+            let (label, arrow, offset) = if up {
+                ("move-profile-up", icons::CHEVRON_UP, -1)
+            } else {
+                ("move-profile-down", icons::CHEVRON_DOWN, 1)
+            };
+            let id = launcher.id.clone();
+            let hover = theme.card_hover;
+            div()
+                .id(ElementId::named_usize(label, row))
+                .w(px(22.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .opacity(if enabled { 1.0 } else { 0.35 })
+                .child(icons::icon(arrow).size(px(12.0)).text_color(theme.chrome_fg))
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                            if let Err(err) = view.user_profile.move_launcher(kind, &id, offset) {
+                                view.show_update_toast(format!("Could not reorder profile. {err}"), false, cx);
+                            }
+                            cx.notify();
+                        }))
+                })
+        };
+        let reorder = (kind != LauncherKind::Ssh).then(|| {
+            div().flex().items_center().flex_none()
+                .child(move_button(true, can_move_up))
+                .child(move_button(false, can_move_down))
+        });
+        let id = launcher.id.clone();
+        let visibility = (kind != LauncherKind::Ssh).then(|| pill_button(
+            if hidden { "Show" } else { "Hide" }.into(), key, false, theme,
+            move |view, cx| {
+                if let Err(err) = view.user_profile.set_launcher_hidden(&id, !hidden) {
+                    view.show_update_toast(format!("Could not update visibility. {err}"), false, cx);
+                }
+                cx.notify();
+            },
+            cx,
+        ));
+        let remove = launcher.is_manual.then(|| {
+            let path = launcher.path.to_owned();
+            pill_button("Remove".into(), key + 1, false, theme, move |view, cx| {
+                if let Err(err) = view.user_profile.remove_manual_launcher(kind, &path) {
+                    view.show_update_toast(format!("Could not remove profile. {err}"), false, cx);
+                }
+                cx.notify();
+            }, cx)
+        });
+        let set_default = if selected {
+            Some(div().text_size(px(12.0)).text_color(theme.accent).child("Default").into_any_element())
+        } else if visible && installed {
+            let id = launcher.id;
+            let label = if in_use { "Keep as default" } else { "Set default" };
+            Some(pill_button(label.into(), key + 2, false, theme, move |view, cx| {
+                view.user_profile.default_shell = id.clone();
+                view.user_profile.save();
+                view.app_settings.default_shell = id.clone();
+                view.sync_and_save_settings();
+                cx.notify();
+            }, cx))
+        } else {
+            None
+        };
+        let detail = if !installed {
+            format!("File not found · {}", launcher.path)
+        } else if kind == LauncherKind::Distro {
+            format!("WSL · {}", launcher.path)
+        } else if kind == LauncherKind::Ssh {
+            "OpenSSH config".to_owned()
+        } else {
+            launcher.path.to_owned()
+        };
+        div()
+            .flex()
+            .items_center()
+            .min_h(px(42.0))
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(4.0))
+            .border_t_1()
+            .border_color(theme.hairline)
+            .child(icons::icon(launcher.icon).size(px(18.0)).text_color(if in_use {
+                theme.accent
+            } else {
+                theme.chrome_fg
+            }))
+            .child(div().min_w(px(0.0)).flex_1().flex().flex_col().gap(px(1.0))
+                .child(div().truncate().text_size(px(14.0)).line_height(px(16.0)).text_color(theme.chrome_fg_active)
+                    .child(launcher.title.to_owned()))
+                .child(div().truncate().text_size(px(12.0)).line_height(px(14.0)).text_color(theme.faint_fg).child(detail)))
+            .child(div().flex().flex_none().items_center().gap(px(6.0))
+                .children(set_default).children(visibility).children(remove).children(reorder))
+            .into_any_element()
+    }
+
     pub fn sync_and_save_settings(&mut self) {
         let cursor_shape = match self.cursor_style {
             None => "auto".to_string(),
@@ -103,8 +278,17 @@ impl AtlasView {
             _ => None,
         };
         crate::rounded_corners::set_opacity(self.opacity);
+        self.updater_settings.auto_check_updates = loaded.auto_check_updates;
+        self.updater_settings.update_check_interval_mins = loaded.update_check_interval_mins;
         self.updater_settings.channel = crate::updater::UpdateChannel::Stable;
+        if !loaded.default_shell.is_empty() {
+            self.user_profile.default_shell = loaded.default_shell.clone();
+        }
+        let ssh_config_changed = self.app_settings.ssh_config_path != loaded.ssh_config_path;
         self.app_settings = loaded;
+        if ssh_config_changed {
+            self.refresh_ssh_hosts(cx);
+        }
         cx.notify();
     }
 
@@ -115,9 +299,6 @@ impl AtlasView {
         let sc_section = theme.accent;
         let sc_label = if is_dark { rgb(0xE2E8F0) } else { rgb(0x1E293B) };
         let sc_desc = if is_dark { rgb(0x94A3B8) } else { rgb(0x64748B) };
-        let sc_back_bg = if is_dark { rgba(0xFFFFFF0F) } else { rgba(0x0000000C) };
-        let sc_back_border = if is_dark { rgba(0xFFFFFF20) } else { rgba(0x00000018) };
-        let sc_back_fg = if is_dark { rgb(0xE2E8F0) } else { rgb(0x1E293B) };
         let sc_nav_idle_fg = if is_dark { rgb(0x94A3B8) } else { rgb(0x64748B) };
         let sc_nav_active_fg = if is_dark { rgb(0xFFFFFF) } else { rgb(0x0F172A) };
         let sc_nav_active_bg = if is_dark { rgba(0xFFFFFF18) } else { rgba(0x00000012) };
@@ -191,11 +372,12 @@ impl AtlasView {
                 // --- Horizontal Category Strip (Apple-Style Full-Width 2-Tier Header) ---
         let nav_items = [
             (SettingsTab::General, "General", icons::TERMINAL),
+            (SettingsTab::Profiles, "Profiles", icons::SLIDERS),
             (SettingsTab::Appearance, "Appearance", icons::SUN),
             (SettingsTab::Typography, "Typography", icons::PEN),
             (SettingsTab::Scrolling, "Scrolling", icons::REFRESH),
-            (SettingsTab::Window, "Window", icons::SLIDERS),
-            (SettingsTab::Tools, "Tools", icons::SATELLITE),
+            (SettingsTab::Window, "Window", icons::WINDOW),
+            (SettingsTab::Tools, "Satellites", icons::SATELLITE),
             (SettingsTab::PixelArt, "Pixel Art", icons::SPARKLE),
             (SettingsTab::Shortcuts, "Shortcuts", icons::KEYBOARD),
             (SettingsTab::Updates, "Updates", icons::CLOUD_DOWNLOAD),
@@ -204,6 +386,7 @@ impl AtlasView {
 
         let active_tab_title = match self.settings_tab {
             SettingsTab::General => "General Preferences",
+            SettingsTab::Profiles => "Launch Profiles",
             SettingsTab::Appearance => "Appearance & Themes",
             SettingsTab::Typography => "Typography & Font Scale",
             SettingsTab::Scrolling => "Scrolling & Physics",
@@ -273,6 +456,8 @@ impl AtlasView {
                     )
                     .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                         view.settings_tab = tab;
+                        view.editor_picker_open = false;
+                        view.editor_arguments_draft = None;
                         if tab == SettingsTab::PixelArt {
                             crate::ui::pixel_art::sync_sprites_cache(true);
                         }
@@ -320,6 +505,7 @@ impl AtlasView {
 
         let search_bar = div()
             .id(ElementId::named_usize("settings-top-search", 0))
+            .flex_shrink_0()
             .h(px(28.0))
             .w(if self.settings_search_active { px(200.0) } else { px(150.0) })
             .px(px(8.0))
@@ -369,48 +555,6 @@ impl AtlasView {
                 None
             });
 
-        let back_btn = div()
-            .id(ElementId::named_usize("settings-top-back-btn", 0))
-            .h(px(28.0))
-            .px(px(8.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(sc_back_border)
-            .bg(sc_back_bg)
-            .cursor_pointer()
-            .hover(move |s| s.bg(theme.card_hover).border_color(theme.accent))
-            .active(move |s| s.opacity(0.80))
-            .child(
-                icons::icon(icons::CLOSE)
-                    .size(px(12.0))
-                    .text_color(sc_back_fg),
-            )
-            .child(
-                div()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.5))
-                    .bg(if is_dark { rgba(0xFFFFFF14) } else { rgba(0x0000000C) })
-                    .border_1()
-                    .border_color(theme.hairline)
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(sc_back_fg)
-                    .child("Esc"),
-            )
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                view.settings_open = false;
-                view.settings_search_query.clear();
-                view.settings_search_active = false;
-                window.focus(&view.focus);
-                cx.notify();
-            }));
-
         let top_nav = div()
             .id(ElementId::named_usize("settings-top-nav", 0))
             .flex_shrink_0()
@@ -419,7 +563,7 @@ impl AtlasView {
             .flex_col()
             .border_b_1()
             .border_color(theme.hairline)
-            // Tier 1: Title, Active Category, Search Bar & Close Button
+            // Tier 1: Title, Active Category, and Search Bar
             .child(
                 div()
                     .h(px(42.0))
@@ -457,16 +601,7 @@ impl AtlasView {
                                     .child(active_tab_title),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(search_bar)
-                            .child(back_btn),
-                    ),
+                    .child(search_bar),
             )
             // Tier 2: Category Navigation Strip (Spans full width!)
             .child(
@@ -969,94 +1104,36 @@ impl AtlasView {
             light_theme_grid = light_theme_grid.child(theme_card);
         }
 
-        let font_list = self.available_fonts.clone();
         let is_font_open = self.font_picker_open;
-        let font_btn_bg = if is_dark { rgba(0xFFFFFF0D) } else { rgba(0x00000008) };
-        let font_btn_border = if is_font_open {
-            theme.accent
-        } else if is_dark {
-            rgba(0xFFFFFF18)
-        } else {
-            rgba(0x00000014)
-        };
-        let font_ctrl = div()
-            .id(ElementId::named_usize("settings-font-picker-btn", 0))
-            .px(px(10.0))
-            .py(px(5.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(6.0))
-            .bg(font_btn_bg)
-            .border_1()
-            .border_color(font_btn_border)
-            .hover(move |s| s.bg(theme.card_hover))
-            .cursor_pointer()
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(sc_title)
-                    .child(self.font_family.clone()),
-            )
-            .child(
-                icons::icon(if is_font_open { icons::CHEVRON_UP } else { icons::CHEVRON_DOWN })
-                    .size(px(11.0))
-                    .text_color(theme.chrome_fg),
-            )
-            .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                view.font_picker_open = !view.font_picker_open;
-                cx.notify();
-            }))
-            .into_any_element();
+        let font_ctrl = super::controls::picker_button(
+            ElementId::named_usize("settings-font-picker-btn", 0),
+            self.font_family.clone(),
+            is_font_open,
+            theme,
+        )
+        .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
+            view.font_picker_open = !view.font_picker_open;
+            cx.notify();
+        }))
+        .into_any_element();
 
-        let mut font_grid = div()
-            .w(relative(1.0))
-            .px(px(20.0))
-            .pt(px(12.0))
-            .pb(px(16.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(6.0))
-            .border_b_1()
-            .border_color(theme.hairline);
-        for (idx, fname) in font_list.iter().enumerate() {
-            let is_cur = fname.eq_ignore_ascii_case(&self.font_family);
-            let name_owned = fname.clone();
-            let mut chip = div()
-                .id(ElementId::named_usize("settings-font-opt", idx))
-                .px(px(10.0))
-                .py(px(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(6.0))
-                .bg(if is_cur { theme.card_active } else { font_btn_bg })
-                .border_1()
-                .border_color(if is_cur { theme.accent } else { theme.hairline })
-                .text_size(px(12.0))
-                .text_color(if is_cur { sc_title } else { theme.chrome_fg })
-                .hover(move |s| s.bg(theme.card_hover).text_color(sc_title))
-                .cursor_pointer()
-                .child(fname.clone());
-            if is_cur {
-                chip = chip.child(
-                    icons::icon(icons::CHECK)
-                        .size(px(11.0))
-                        .text_color(theme.accent),
-                );
+        let mut font_grid = super::controls::picker_grid(theme);
+        if is_font_open {
+            for (idx, family) in self.available_fonts.iter().enumerate() {
+                let selected = family.eq_ignore_ascii_case(&self.font_family);
+                let name = family.clone();
+                let chip = super::controls::picker_choice(
+                    ElementId::named_usize("settings-font-opt", idx), family.clone(), selected, theme,
+                )
+                .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
+                    view.font_family = name.clone();
+                    view.font = crate::view::resolve_terminal_font(&view.font_family);
+                    view.font_picker_open = false;
+                    view.sync_and_save_settings();
+                    cx.notify();
+                }));
+                font_grid = font_grid.child(chip);
             }
-            let chip = chip.on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
-                view.font_family = name_owned.clone();
-                view.font = crate::view::resolve_terminal_font(&view.font_family);
-                view.font_picker_open = false;
-                view.sync_and_save_settings();
-                cx.notify();
-            }));
-            font_grid = font_grid.child(chip);
         }
 
         let font_size_ctrl = stepper(
@@ -1460,27 +1537,6 @@ impl AtlasView {
 
 
 
-        let editor_options = vec![
-            ("auto".to_string(), "Auto".to_string()),
-            ("code".to_string(), "VS Code".to_string()),
-            ("cursor".to_string(), "Cursor".to_string()),
-            ("zed".to_string(), "Zed".to_string()),
-            ("system".to_string(), "Default".to_string()),
-        ];
-        let editor_ctrl = segmented_control(
-            "default-editor-ctrl",
-            editor_options,
-            &self.app_settings.default_editor,
-            theme,
-            |editor, view, cx| {
-                view.app_settings.default_editor = editor;
-                view.sync_and_save_settings();
-                cx.notify();
-            },
-            cx,
-        );
-
-
         let scroll_options = vec![
             (5000, "5,000".to_string()),
             (10000, "10,000".to_string()),
@@ -1563,7 +1619,14 @@ impl AtlasView {
             .child(
                 card()
                     .child(section_header("DEVELOPER & EDITOR"))
-                    .child(setting_row("Default Code Editor", Some("Application launched on Ctrl+Click file paths with line & col coordinates"), editor_ctrl, true)),
+                    .child(setting_row(
+                        "Default Code Editor",
+                        Some("Application used when you Ctrl+Click a file path."),
+                        self.render_editor_selector(theme, cx),
+                        !self.editor_picker_open,
+                    ))
+                    .children(self.render_editor_options(theme, cx))
+                    .children(self.render_editor_arguments(theme, cx)),
             );
 
         let scrolling_view = div()
@@ -1587,123 +1650,6 @@ impl AtlasView {
         // ==========================================
         // --- Tab 2: General Tab ---
         // ==========================================
-
-        // Visual Shell Selector Cards
-        let mut shell_list: Vec<(String, String, String, &'static str, bool)> = Vec::new();
-
-        for s in &self.user_profile.shells {
-            let (desc, icon) = match s.id.as_str() {
-                "pwsh" => ("PowerShell Core 7+", icons::POWERSHELL),
-                "powershell" => ("Windows PowerShell 5.1", icons::POWERSHELL),
-                "cmd" => ("Command Prompt", icons::CMD),
-                "gitbash" => ("MinGW Git for Windows", icons::GIT),
-                _ => ("System Shell", icons::TERMINAL),
-            };
-            shell_list.push((s.id.clone(), s.title.clone(), desc.to_string(), icon, true));
-        }
-        if shell_list.is_empty() {
-            shell_list.push(("powershell".to_string(), "PowerShell".to_string(), "Windows PowerShell".to_string(), icons::POWERSHELL, true));
-            shell_list.push(("cmd".to_string(), "CMD".to_string(), "Classic Command Prompt".to_string(), icons::CMD, true));
-        }
-
-        for d in &self.user_profile.wsl_distros {
-            let s_id = format!("wsl:{}", d.name);
-            let s_title = format!("{} (WSL)", d.title);
-            let s_desc = format!("WSL {} • {}", d.version, d.name);
-            let s_icon = crate::wsl::icon_for_name(&d.name);
-            shell_list.push((s_id, s_title, s_desc, s_icon, true));
-        }
-        if self.user_profile.wsl_distros.is_empty() {
-            shell_list.push(("wsl".to_string(), "WSL (Linux)".to_string(), "No WSL distributions detected".to_string(), icons::LINUX, false));
-        }
-
-        for t in &self.user_profile.tools {
-            if t.name == "opencode" {
-                shell_list.push(("opencode".to_string(), "OpenCode AI".to_string(), "Autonomous Agent CLI".to_string(), icons::OPENCODE_MARK, true));
-            } else if t.name == "claude" {
-                shell_list.push(("claude".to_string(), "Claude Code".to_string(), "Anthropic Claude Code CLI".to_string(), icons::CLAUDE_MARK, true));
-            }
-        }
-
-        let mut shell_cards = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(8.0))
-            .p(px(14.0));
-
-        for (idx, (s_id, s_title, s_desc, s_icon, is_available)) in shell_list.into_iter().enumerate() {
-            let is_sel = (self.app_settings.default_shell.eq_ignore_ascii_case(&s_id)
-                || self.user_profile.default_shell.eq_ignore_ascii_case(&s_id)
-                || (s_id == "powershell" && self.user_profile.default_shell.eq_ignore_ascii_case("PowerShell"))
-                || (s_id == "cmd" && self.user_profile.default_shell.eq_ignore_ascii_case("Command Prompt")))
-                && is_available;
-            let s_str = s_id.to_string();
-            let card_border = if is_sel {
-                theme.accent
-            } else if is_dark {
-                rgba(0xFFFFFF14)
-            } else {
-                rgba(0x00000010)
-            };
-            let card_bg = if is_sel {
-                Rgba { a: 0.12, ..theme.accent }
-            } else {
-                rgba(0x00000000)
-            };
-
-            let card_el = div()
-                .id(ElementId::named_usize("shell-card", idx))
-                .w(px(165.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(card_border)
-                .bg(card_bg)
-                .cursor_pointer()
-                .hover(move |s| if is_available { s.bg(theme.card_hover) } else { s })
-                .opacity(if is_available { 1.0 } else { 0.60 })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(icons::icon(s_icon).size(px(19.0)).text_color(if is_sel { theme.accent } else { sc_label }))
-                        .children(if is_sel {
-                            Some(icons::icon(icons::CHECK).size(px(14.0)).text_color(theme.accent))
-                        } else {
-                            None
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                        .text_color(if is_sel { sc_title } else { sc_label })
-                        .child(s_title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(sc_desc)
-                        .child(s_desc),
-                )
-                .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
-                    if is_available {
-                        view.user_profile.default_shell = s_str.clone();
-                        view.user_profile.save();
-                        view.app_settings.default_shell = s_str.clone();
-                        view.sync_and_save_settings();
-                        cx.notify();
-                    }
-                }));
-
-            shell_cards = shell_cards.child(card_el);
-        }
 
         let startup_options = vec![
             ("restore_session".to_string(), "Restore Session".to_string()),
@@ -1782,13 +1728,9 @@ impl AtlasView {
             cx,
         );
 
-        let interval_options = vec![
-            (15, "15m".to_string()),
-            (60, "1h".to_string()),
-            (240, "4h".to_string()),
-            (720, "12h".to_string()),
-            (1440, "24h".to_string()),
-        ];
+        let interval_options = crate::updater::INTERVAL_OPTIONS.iter()
+            .map(|&(minutes, label)| (minutes, label.to_owned()))
+            .collect();
         let interval_ctrl = segmented_control(
             "check-interval-ctrl",
             interval_options,
@@ -1830,7 +1772,12 @@ impl AtlasView {
             false,
             theme,
             |view, cx| {
+                let ssh_config_changed = view.app_settings.ssh_config_path.is_some();
                 view.app_settings = crate::config::AppSettingsFile::default();
+                view.updater_settings.auto_check_updates = view.app_settings.auto_check_updates;
+                view.updater_settings.update_check_interval_mins = view.app_settings.update_check_interval_mins;
+                view.user_profile.default_shell = view.app_settings.default_shell.clone();
+                view.user_profile.save();
                 view.theme_mode = view.app_settings.theme_mode.clone();
                 view.font_family = view.app_settings.font_family.clone();
                 view.font_size = view.app_settings.font_size;
@@ -1840,29 +1787,36 @@ impl AtlasView {
                 view.cursor_style = None;
                 view.cursor_blink = view.app_settings.cursor_blink;
                 view.sync_and_save_settings();
+                if ssh_config_changed {
+                    view.refresh_ssh_hosts(cx);
+                }
                 cx.notify();
             },
             cx,
         );
 
-        let edit_settings_btn = pill_button(
+        let edit_settings_btn = pill_button_with_window(
             "Edit settings.json".to_string(),
             381,
             false,
             theme,
-            |view, _cx| {
-                open_file(&crate::user_data_dir().join("settings.json"), &view.app_settings.default_editor);
+            |view, window, cx| {
+                view.open_with_editor(
+                    |settings| open_file(&crate::user_data_dir().join("settings.json"), settings),
+                    window,
+                    cx,
+                );
             },
             cx,
         );
 
-        let edit_profile_btn = pill_button(
+        let edit_profile_btn = pill_button_with_window(
             "Edit $PROFILE".to_string(),
             382,
             false,
             theme,
-            |view, _cx| {
-                open_file(&powershell_profile_path(), &view.app_settings.default_editor);
+            |view, window, cx| {
+                view.open_with_editor(|settings| open_file(&powershell_profile_path(), settings), window, cx);
             },
             cx,
         );
@@ -1890,36 +1844,26 @@ impl AtlasView {
         );
 
         let edit_fastfetch_btn = fastfetch_config_path().map(|ff_path| {
-            pill_button(
+            pill_button_with_window(
                 "Edit config.jsonc".to_string(),
                 385,
                 false,
                 theme,
-                move |view, _cx| {
-                    open_fastfetch_config(&ff_path, &view.app_settings.default_editor);
+                move |view, window, cx| {
+                    let path = ff_path.clone();
+                    view.open_with_editor(move |settings| open_fastfetch_config(&path, settings), window, cx);
                 },
                 cx,
             )
         });
 
-        let edit_profile_json_btn = pill_button(
+        let edit_profile_json_btn = pill_button_with_window(
             "Edit profile.json".to_string(),
             386,
             false,
             theme,
-            |view, _cx| {
-                open_file(&crate::discovery::profile_path(), &view.app_settings.default_editor);
-            },
-            cx,
-        );
-
-        let rescan_shells_btn = pill_button(
-            "Rescan Environment".to_string(),
-            387,
-            false,
-            theme,
-            |view, cx| {
-                view.rescan_environment(cx);
+            |view, window, cx| {
+                view.open_with_editor(|settings| open_file(&crate::discovery::profile_path(), settings), window, cx);
             },
             cx,
         );
@@ -1928,20 +1872,6 @@ impl AtlasView {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(
-                card()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .pr(px(14.0))
-                            .child(section_header("DEFAULT SHELL & ENVIRONMENT"))
-                            .child(rescan_shells_btn),
-                    )
-                    .child(shell_cards),
-            )
             .child(
                 card()
                     .child(section_header("STARTUP & WORKSPACE"))
@@ -1986,8 +1916,8 @@ impl AtlasView {
                             .into_any_element(),
                         false,
                     ))
-                    .child(setting_row("Automatic Checks", Some("Background release inspection on focus"), auto_check_ctrl, false))
-                    .child(setting_row("Check Frequency", Some("Interval between update scans"), interval_ctrl, false))
+                    .child(setting_row("Check on startup", Some("Automatically check for updates when Atlas opens."), auto_check_ctrl, false))
+                    .child(setting_row("Check interval", Some("Minimum time since the last check."), interval_ctrl, false))
                     .child(setting_row("Manual Check", Some("Poll GitHub releases immediately"), check_updates_btn, false))
                     .child(setting_row("About Atlas+", Some("Version, architecture, and project details"), view_about_btn, true)),
             )
@@ -2687,6 +2617,110 @@ impl AtlasView {
                     .into_any_element(),
                 true,
             ));
+
+        let profiles_view = (self.settings_tab == SettingsTab::Profiles).then(|| {
+            let scan_on_startup = toggle_pill(
+                8004,
+                self.app_settings.scan_profiles_on_startup,
+                theme,
+                |view, cx| {
+                    view.app_settings.scan_profiles_on_startup = !view.app_settings.scan_profiles_on_startup;
+                    view.sync_and_save_settings();
+                    cx.notify();
+                },
+                cx,
+            );
+            let rescan = pill_button(
+                "Rescan".into(), 8000, false, theme,
+                |view, cx| view.rescan_environment(cx), cx,
+            );
+            let default_profile = self.get_default_profile();
+            let mut groups = div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .child(card()
+                    .child(setting_row(
+                        "Scan on startup",
+                        Some("Refresh detected shells, WSL distros, SSH hosts, and tools when Atlas opens."),
+                        scan_on_startup,
+                        false,
+                    ))
+                    .child(setting_row(
+                        "Detected profiles",
+                        Some("Refresh the list of shells, WSL distros, SSH hosts, and tools."),
+                        rescan,
+                        true,
+                    )));
+            let mut row = 0;
+
+            for (index, (kind, title, add_label, empty)) in [
+                (LauncherKind::Shell, "Shells", Some("Add Shell…"), "No shells detected."),
+                (LauncherKind::Distro, "WSL Distributions", None, "No WSL distributions registered."),
+                (LauncherKind::Ssh, "SSH Hosts", None, "No named hosts found in the selected SSH config."),
+                (LauncherKind::Tool, "Tools", Some("Add Tool…"), "No tools detected or added."),
+            ].into_iter().enumerate() {
+                let launchers = self.user_profile.managed_launchers(kind);
+                let add = add_label.map(|label| pill_button(
+                    label.into(), 8001 + index, false, theme,
+                    move |_, cx| Self::pick_manual_launcher(kind, cx), cx,
+                ));
+                let group_visibility = (kind != LauncherKind::Shell).then(|| {
+                    let hidden = self.user_profile.is_group_hidden(kind);
+                    pill_button(
+                        if hidden { "Show group" } else { "Hide group" }.into(),
+                        8020 + index, false, theme,
+                        move |view, cx| {
+                            if let Err(err) = view.user_profile.set_group_hidden(kind, !hidden) {
+                                view.show_update_toast(format!("Could not update group visibility. {err}"), false, cx);
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    )
+                });
+                let mut group = card().child(
+                    div().flex().items_center().justify_between().pr(px(14.0))
+                        .child(section_header(title))
+                        .child(div().flex().gap(px(6.0)).children(group_visibility).children(add))
+                );
+                if kind == LauncherKind::Ssh {
+                    let config_path = self.app_settings.ssh_config_path.as_ref();
+                    let choose = pill_button(
+                        "Choose…".into(), 8030, false, theme, |_, cx| Self::pick_ssh_config(cx), cx,
+                    );
+                    let reset = config_path.is_some().then(|| pill_button(
+                        "Use default".into(), 8031, false, theme,
+                        |view, cx| view.set_ssh_config_path(None, cx), cx,
+                    ));
+                    let path = config_path.map_or_else(
+                        || "~/.ssh/config".to_owned(), |path| path.to_string_lossy().into_owned(),
+                    );
+                    group = group.child(
+                        div().flex().items_center().gap(px(12.0)).px(px(20.0)).pb(px(12.0))
+                            .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(3.0))
+                                .child(div().text_size(px(14.0)).text_color(sc_label).child("SSH config"))
+                                .child(div().truncate().text_size(px(12.0)).text_color(sc_desc).child(path)))
+                            .child(div().flex().flex_none().gap(px(6.0)).child(choose).children(reset)),
+                    );
+                }
+                if launchers.is_empty() {
+                    group = group.child(
+                        div().px(px(20.0)).pb(px(14.0)).text_size(px(12.0))
+                            .text_color(sc_desc).child(empty)
+                    );
+                }
+                let count = launchers.len();
+                for (index, launcher) in launchers.into_iter().enumerate() {
+                    group = group.child(self.render_profile_row(
+                        kind, launcher, &default_profile, row, (index > 0, index + 1 < count), theme, cx,
+                    ));
+                    row += 1;
+                }
+                groups = groups.child(group);
+            }
+            groups.into_any_element()
+        });
 
         let tools_view = div()
             .flex()
@@ -3443,11 +3477,16 @@ impl AtlasView {
                 ("Tab Bar Layout", "Window & Splits", SettingsTab::Window, "Top horizontal bar, vertical sidebar, or borderless"),
                 ("Split Window Gaps", "Window & Splits", SettingsTab::Window, "Spacing between split terminal panes"),
                 ("Default Code Editor", "Window & Splits", SettingsTab::Window, "Application launched on Ctrl+Click file paths"),
-                ("Default Shell", "General", SettingsTab::General, "PowerShell, WSL, or CMD startup profile"),
+                ("Default Profile", "Profiles", SettingsTab::Profiles, "Choose the default shell, WSL distribution, or tool opened in new tabs"),
+                ("Scan on startup", "Profiles", SettingsTab::Profiles, "Control automatic environment discovery for shells, WSL distributions, and tools"),
+                ("Manage Shells", "Profiles", SettingsTab::Profiles, "Add custom shells and show or hide shells in launch menus"),
+                ("Manage WSL Distributions", "Profiles", SettingsTab::Profiles, "Show, hide, or set an installed Linux distribution as the default"),
+                ("Manage SSH Hosts", "Profiles", SettingsTab::Profiles, "Choose the OpenSSH configuration file or hide the SSH group"),
                 ("Initial Directory", "General", SettingsTab::General, "Starting directory for freshly opened shells"),
                 ("Startup Fastfetch Banner", "General", SettingsTab::General, "Hardware specs card automatically displayed on startup"),
                 ("Confirm Process Exit", "General", SettingsTab::General, "Warn before closing tabs running foreground processes"),
                 ("Notify on Long Commands", "General", SettingsTab::General, "Trigger notification island when a background task finishes"),
+                ("Manage Tools", "Profiles", SettingsTab::Profiles, "Add, hide, or show programs in the terminal launch menu"),
                 ("Atlas Jump (z)", "Tools & Satellites", SettingsTab::Tools, "Frecency directory memory & ghost-text inline path suggestions"),
                 ("Atlas Serve (http)", "Tools & Satellites", SettingsTab::Tools, "Zero-dependency static HTTP file server with QR handoff"),
                 ("Atlas Hash (crypto)", "Tools & Satellites", SettingsTab::Tools, "Fast SHA-256 and MD5 checksums, Base64 & URL encoding"),
@@ -3571,7 +3610,8 @@ impl AtlasView {
                                 .gap(px(4.0))
                                 .text_size(px(12.0))
                                 .text_color(theme.accent)
-                                .child("Go to setting →")
+                                .child("Go to setting")
+                                .child(icons::icon(icons::ARROW_RIGHT).size(px(12.0)).text_color(theme.accent))
                         )
                         .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                             view.settings_tab = target_tab;
@@ -3596,6 +3636,7 @@ impl AtlasView {
                 .child(match self.settings_tab {
                     SettingsTab::About => self.render_about_settings_page(theme, is_dark, cx),
                     SettingsTab::General => general_view.into_any_element(),
+                    SettingsTab::Profiles => profiles_view.expect("Profiles tab is active"),
                     SettingsTab::Appearance => appearance_view.into_any_element(),
                     SettingsTab::Typography => typography_view.into_any_element(),
                     SettingsTab::Scrolling => scrolling_view.into_any_element(),
@@ -3625,6 +3666,7 @@ impl AtlasView {
                         match self.settings_tab {
                             SettingsTab::About => "About".to_string(),
                             SettingsTab::General => "General Preferences".to_string(),
+                            SettingsTab::Profiles => "Launch Profiles".to_string(),
                             SettingsTab::Appearance => "Appearance & Blur".to_string(),
                             SettingsTab::Typography => "Font & Caret".to_string(),
                             SettingsTab::Scrolling => "Scrolling & Mouse".to_string(),
@@ -3645,7 +3687,8 @@ impl AtlasView {
                     } else {
                         match self.settings_tab {
                             SettingsTab::About => "Version, architecture, and project details for Atlas+.".to_string(),
-                            SettingsTab::General => "Configure default shell, startup working directory, and execution safety.".to_string(),
+                            SettingsTab::General => "Configure startup behavior, working directory, and notifications.".to_string(),
+                            SettingsTab::Profiles => "Manage what appears in launch menus and opens in new tabs.".to_string(),
                             SettingsTab::Appearance => "Fluent acrylic glass translucency, color mode, and curated terminal themes.".to_string(),
                             SettingsTab::Typography => "Monospace typeface rendering, vertical cell line height, and smooth cursor glide.".to_string(),
                             SettingsTab::Scrolling => "Control scroll velocity, eliminate runaway acceleration, and manage clipboard buffers.".to_string(),
@@ -3653,7 +3696,7 @@ impl AtlasView {
                             SettingsTab::Tools => "Zero-dependency developer companions and CLI satellites.".to_string(),
                             SettingsTab::PixelArt => "Minimalist pixel companions and artist-made animated GIF / PNG sprites.".to_string(),
                             SettingsTab::Shortcuts => "Review native navigation keystrokes or record custom keybindings.".to_string(),
-                            SettingsTab::Updates => "Software release channels, background update checks, and configuration files.".to_string(),
+                            SettingsTab::Updates => "Startup update checks and configuration files.".to_string(),
                         }
                     }),
             );
@@ -3882,14 +3925,14 @@ impl AtlasView {
     }
 }
 
-pub fn open_file(path: &std::path::Path, editor_pref: &str) {
+fn open_file(path: &std::path::Path, settings: &crate::config::AppSettingsFile) -> crate::editor::OpenResult {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     if !path.exists() {
-        let _ = std::fs::write(path, "");
+        std::fs::write(path, "")?;
     }
-    crate::url::open_in_editor(&path.to_string_lossy(), editor_pref, None);
+    crate::editor::open_file(path, None, None, settings)
 }
 
 pub fn open_folder(path: &std::path::Path) {
@@ -3931,9 +3974,9 @@ pub fn powershell_profile_path() -> std::path::PathBuf {
     }
 }
 
-pub fn open_fastfetch_config(path: &std::path::Path, editor_pref: &str) {
+fn open_fastfetch_config(path: &std::path::Path, settings: &crate::config::AppSettingsFile) -> crate::editor::OpenResult {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     if !path.exists() {
         let default_config = r#"{
@@ -3963,9 +4006,9 @@ pub fn open_fastfetch_config(path: &std::path::Path, editor_pref: &str) {
     ]
 }
 "#;
-        let _ = std::fs::write(path, default_config);
+        std::fs::write(path, default_config)?;
     }
-    open_file(path, editor_pref);
+    open_file(path, settings)
 }
 
 pub fn is_fastfetch_installed() -> bool {
@@ -4079,11 +4122,12 @@ mod tests {
     fn test_settings_tab_order_and_general_landing() {
         let nav_items = [
             (SettingsTab::General, "General"),
+            (SettingsTab::Profiles, "Profiles"),
             (SettingsTab::Appearance, "Appearance"),
             (SettingsTab::Typography, "Typography"),
             (SettingsTab::Scrolling, "Scrolling"),
             (SettingsTab::Window, "Window"),
-            (SettingsTab::Tools, "Tools"),
+            (SettingsTab::Tools, "Satellites"),
             (SettingsTab::PixelArt, "Pixel Art"),
             (SettingsTab::Shortcuts, "Shortcuts"),
             (SettingsTab::Updates, "Updates"),

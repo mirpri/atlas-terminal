@@ -12,8 +12,8 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
     App, Bounds, ContentMask, Corners, Element, ElementId, Font, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, PathBuilder, Pixels, Rgba, StrikethroughStyle, Style, TextRun, UnderlineStyle,
-    Window, fill, point, px, relative, rgba,
+    IntoElement, LayoutId, LineLayout, PathBuilder, Pixels, Rgba, SharedString, StrikethroughStyle,
+    Style, TextRun, UnderlineStyle, Window, fill, point, px, relative, rgba,
 };
 
 use crate::session::Session;
@@ -63,12 +63,150 @@ struct Run {
     bytes: usize,
     cells: usize,
     style: CellStyle,
+    is_wide: bool,
 }
 
 #[derive(Default)]
 struct Row {
     text: String,
     runs: Vec<Run>,
+    has_letter_motion: bool,
+}
+
+impl Row {
+    fn extend_wide_cell(&mut self) -> bool {
+        let Some(run) = self.runs.last_mut().filter(|run| run.is_wide && run.cells == 1) else {
+            return false;
+        };
+        run.cells += 1;
+        true
+    }
+
+    fn push_cell(&mut self, ch: char, zerowidth: &[char], is_wide: bool, style: CellStyle) {
+        let start = self.text.len();
+        self.text.push(ch);
+        self.text.extend(zerowidth.iter().copied());
+        let bytes = self.text.len() - start;
+
+        // Keep wide cells intact, including their combining marks. Ordinary
+        // text can share a run so the shaper still sees ligature sequences.
+        if !is_wide
+            && !self.has_letter_motion
+            && !matches!(style.class, CharClass::Icon | CharClass::Block)
+            && let Some(run) = self.runs.last_mut()
+            && !run.is_wide
+            && run.style == style
+        {
+            run.bytes += bytes;
+            run.cells += 1;
+        } else {
+            self.runs.push(Run {
+                bytes,
+                cells: 1,
+                style,
+                is_wide,
+            });
+        }
+    }
+}
+
+pub struct GridLayout {
+    cell_width: f32,
+    cell_height: f32,
+    cols: usize,
+    rows: usize,
+    pad_x: f32,
+    pad_y: f32,
+    avail_w: f32,
+    avail_h: f32,
+    baseline_from_center: Pixels,
+}
+
+fn baseline_from_center(line: &LineLayout) -> Pixels {
+    // GPUI adds (line height + ascent - descent) / 2 to the paint origin.
+    (line.ascent - line.descent) / 2.0
+}
+
+fn align_text_baseline(row_top: f32, grid_baseline: Pixels, line: &LineLayout) -> Pixels {
+    px(row_top) + (grid_baseline - baseline_from_center(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_text_uses_the_grid_font_baseline() {
+        let grid = LineLayout {
+            ascent: px(12.0),
+            descent: px(4.0),
+            ..Default::default()
+        };
+        let fallback = LineLayout {
+            ascent: px(15.0),
+            descent: px(5.0),
+            ..Default::default()
+        };
+        let height = px(20.0);
+        let baseline = |row_top: Pixels, line: &LineLayout| {
+            row_top + (height - line.ascent - line.descent) / 2.0 + line.ascent
+        };
+
+        let grid_baseline = baseline_from_center(&grid);
+        let grid_y = align_text_baseline(40.0, grid_baseline, &grid);
+        let fallback_y = align_text_baseline(40.0, grid_baseline, &fallback);
+        assert_eq!(grid_y, px(40.0));
+        assert_eq!(baseline(fallback_y, &fallback), baseline(grid_y, &grid));
+    }
+
+    #[test]
+    fn wide_cells_keep_their_marks_and_leave_following_text_on_the_grid() {
+        let text = CellStyle {
+            fg: rgba(0xffffffff),
+            bg: rgba(0x000000ff),
+            bold: false,
+            italic: false,
+            underline: false,
+            undercurl: false,
+            is_link: false,
+            underline_color: None,
+            strike: false,
+            class: CharClass::Text,
+        };
+        let wide = CellStyle {
+            class: CharClass::Other,
+            ..text
+        };
+        let mut row = Row::default();
+        assert!(!row.extend_wide_cell());
+        row.push_cell('A', &[], false, text);
+        assert!(!row.extend_wide_cell());
+        row.push_cell('中', &['\u{fe00}'], true, wide);
+        assert!(row.extend_wide_cell());
+        assert!(!row.extend_wide_cell());
+        row.push_cell('文', &[], true, wide);
+        assert!(row.extend_wide_cell());
+        row.push_cell('-', &[], false, text);
+        row.push_cell('>', &[], false, text);
+
+        let mut byte = 0;
+        let mut col = 0;
+        let runs: Vec<_> = row
+            .runs
+            .iter()
+            .map(|run| {
+                let start_col = col;
+                let start_byte = byte;
+                byte += run.bytes;
+                col += run.cells;
+                (start_col, run.cells, &row.text[start_byte..byte])
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [(0, 1, "A"), (1, 2, "中\u{fe00}"), (3, 2, "文"), (5, 2, "->")]
+        );
+    }
 }
 
 impl TerminalElement {
@@ -86,7 +224,7 @@ impl IntoElement for TerminalElement {
 
 impl Element for TerminalElement {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = GridLayout;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -119,8 +257,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let text_system = window.text_system().clone();
-        let font_id = text_system.resolve_font(&self.font);
+        let text_system = window.text_system();
         let font_size = px(self.font_size);
         let test_run = TextRun {
             len: 10,
@@ -130,13 +267,13 @@ impl Element for TerminalElement {
             underline: None,
             strikethrough: None,
         };
-        let test_line = text_system.shape_line("0123456789".into(), font_size, &[test_run], None);
+        let test_line = text_system.layout_line("0123456789", font_size, &[test_run], None);
         let measured_advance = f32::from(test_line.width) / 10.0;
         let cell_width = if measured_advance > 2.0 {
             measured_advance
         } else {
             text_system
-                .em_advance(font_id, font_size)
+                .em_advance(text_system.resolve_font(&self.font), font_size)
                 .map(f32::from)
                 .unwrap_or(7.8)
                 .max(1.0)
@@ -155,6 +292,17 @@ impl Element for TerminalElement {
         let cols = (avail_w / cell_width).floor().max(1.0) as usize;
         let rows = (avail_h / cell_height).floor().max(1.0) as usize;
         self.session.borrow_mut().resize(cols, rows, cell_width, cell_height);
+        GridLayout {
+            cell_width,
+            cell_height,
+            cols,
+            rows,
+            pad_x,
+            pad_y,
+            avail_w,
+            avail_h,
+            baseline_from_center: baseline_from_center(&test_line),
+        }
     }
 
     fn paint(
@@ -163,7 +311,7 @@ impl Element for TerminalElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -184,37 +332,17 @@ impl Element for TerminalElement {
 
         let text_system = window.text_system().clone();
         let font_size = px(self.font_size);
-        let font_id = text_system.resolve_font(&self.font);
-        let test_run = TextRun {
-            len: 10,
-            font: self.font.clone(),
-            color: default_bg.into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let test_line = text_system.shape_line("0123456789".into(), font_size, &[test_run], None);
-        let measured_advance = f32::from(test_line.width) / 10.0;
-        let cell_width = if measured_advance > 2.0 {
-            measured_advance
-        } else {
-            text_system
-                .em_advance(font_id, font_size)
-                .map(f32::from)
-                .unwrap_or(7.8)
-                .max(1.0)
-        };
-        let cell_height = (f32::from(font_size) * self.line_height).round().max(1.0);
-        let is_tui = self.session.borrow().term.mode().contains(TermMode::ALT_SCREEN);
-        let (pad_x, pad_y) = if is_tui {
-            (0.0, 0.0)
-        } else {
-            (Self::PAD_X, Self::PAD_Y)
-        };
-        let avail_w = (f32::from(bounds.size.width) - pad_x * 2.0).max(cell_width);
-        let cols = (avail_w / cell_width).floor().max(1.0) as usize;
-        let avail_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(cell_height);
-        let max_rows = (avail_h / cell_height).floor().max(1.0) as usize;
+        let GridLayout {
+            cell_width,
+            cell_height,
+            cols,
+            rows: max_rows,
+            pad_x,
+            pad_y,
+            avail_w,
+            avail_h,
+            baseline_from_center: grid_baseline,
+        } = *prepaint;
         {
             let viewport = window.viewport_size();
             crate::rounded_corners::set_grid_snap(
@@ -276,20 +404,19 @@ impl Element for TerminalElement {
                 let col = point.column.0;
 
                 while rows.len() <= row_index {
-                    rows.push(Row::default());
+                    rows.push(Row {
+                        has_letter_motion: self.ascii_ink.has_letter_motion(rows.len()),
+                        ..Row::default()
+                    });
                 }
                 let row = &mut rows[row_index];
                 let flags = cell.flags;
-                if cursor_cell == Some((row_index, col)) && flags.contains(Flags::WIDE_CHAR) {
-                    is_target_wide = true;
-                }
-
-                // Second half of a wide char: belongs to the previous run.
-                if flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    if let Some(last) = row.runs.last_mut() {
-                        last.cells += 1;
-                    }
+                if flags.contains(Flags::WIDE_CHAR_SPACER) && row.extend_wide_cell() {
                     continue;
+                }
+                let is_wide = flags.contains(Flags::WIDE_CHAR);
+                if cursor_cell == Some((row_index, col)) && is_wide {
+                    is_target_wide = true;
                 }
 
                 let mut fg = theme.resolve(cell.fg, flags.contains(Flags::DIM), &over);
@@ -332,7 +459,7 @@ impl Element for TerminalElement {
                     fg = default_bg;
                 }
 
-                let ch = if flags.contains(Flags::HIDDEN)
+                let ch = if flags.intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER)
                     || (cell.c as u32) < 32
                     || cell.c == '\u{7f}'
                 {
@@ -340,15 +467,8 @@ impl Element for TerminalElement {
                 } else {
                     cell.c
                 };
-                let mut text = String::new();
-                text.push(ch);
-                if let Some(zerowidth) = cell.zerowidth() {
-                    for &z in zerowidth {
-                        text.push(z);
-                    }
-                }
-
-                let is_icon = char_class(ch) == CharClass::Icon;
+                let class = char_class(ch);
+                let is_icon = class == CharClass::Icon;
                 // High-contrast, fully opaque foreground ink prevents subpixel glyph edge erosion on transparent swapchains
                 fg.a = 1.0;
                 let is_undercurl = flags.contains(Flags::UNDERCURL);
@@ -366,23 +486,10 @@ impl Element for TerminalElement {
                     is_link: is_link_hovered,
                     underline_color,
                     strike: flags.contains(Flags::STRIKEOUT),
-                    class: char_class(ch),
+                    class,
                 };
 
-                if let Some(last) = row.runs.last_mut() {
-                    if last.style == style {
-                        last.bytes += text.len();
-                        last.cells += 1;
-                        row.text.push_str(&text);
-                        continue;
-                    }
-                }
-                row.runs.push(Run {
-                    bytes: text.len(),
-                    cells: 1,
-                    style,
-                });
-                row.text.push_str(&text);
+                row.push_cell(ch, cell.zerowidth().unwrap_or_default(), is_wide, style);
             }
             let last_content_row = rows.iter().rposition(|r| {
                 !r.text.trim().is_empty() || r.runs.iter().any(|run| run.style.bg != default_bg)
@@ -454,7 +561,7 @@ impl Element for TerminalElement {
                         Some(px(cell_w)),
                     );
                     let _ = line.paint(
-                        point(px(gx0), px(gy0)),
+                        point(px(gx0), align_text_baseline(gy0, grid_baseline, &line)),
                         px(cell_height),
                         window,
                         cx,
@@ -631,8 +738,6 @@ impl Element for TerminalElement {
         }
 
         // Smooth rigid cursor with clean glide and organic breathing alpha
-        let avail_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(cell_height);
-        let max_rows = (avail_h / cell_height).floor().max(1.0) as usize;
 
         if let Some((target_row, target_col)) = cursor_cell.filter(|_| self.cursor_on) {
             let target_col = target_col.min(cols.saturating_sub(1));
@@ -810,8 +915,13 @@ impl Element for TerminalElement {
                         underline: None,
                         strikethrough: None,
                     };
-                    let line = text_system.shape_line(s.to_string().into(), font_size, &[text_run], Some(px(cell_width)));
-                    let _ = line.paint(point(px(x0), px(y0)), px(cell_height), window, cx);
+                    let line = text_system.shape_line(SharedString::new(&*s), font_size, &[text_run], Some(px(cell_width)));
+                    let _ = line.paint(
+                        point(px(x0), align_text_baseline(y0, grid_baseline, &line)),
+                        px(cell_height),
+                        window,
+                        cx,
+                    );
                 }
             });
         }
@@ -819,69 +929,14 @@ impl Element for TerminalElement {
         for (row_index, row) in rows.iter().enumerate() {
             let y0 = top + cell_height * row_index as f32 + self.subpixel_y;
             let x = |col: usize| left + cell_width * col as f32;
-            let row_has_motion = self.ascii_ink.has_letter_motion(row_index);
-
-            // Text: one shaped line per segment, each pinned to its starting
-            // grid column, so glyph advances (emoji, CJK, Nerd icons) can
-            // never drag text — or the cursor — off the cell grid. Icon runs
-            // are split per glyph so every icon lands on its own cell.
-            struct Segment<'a> {
-                text: &'a str,
-                x0: f32,
-                col: usize,
-                /// Grid cells this segment covers (wide glyphs span two).
-                cells: usize,
-                font: Font,
-                style: &'a CellStyle,
-            }
-            let mut segments: Vec<Segment> = Vec::new();
             let mut byte = 0usize;
             let mut col = 0usize;
             for run in &row.runs {
-                let run_text = &row.text[byte..byte + run.bytes];
+                let text = &row.text[byte..byte + run.bytes];
+                let start_col = col;
                 byte += run.bytes;
-                let mut font = match run.style.class {
-                    CharClass::Icon => icon_font(),
-                    _ => self.font.clone(),
-                };
-                if run.style.bold && run.style.class != CharClass::Icon {
-                    font = font.bold();
-                }
-                if run.style.italic && run.style.class != CharClass::Icon {
-                    font = font.italic();
-                }
-                if matches!(run.style.class, CharClass::Icon | CharClass::Block) || row_has_motion {
-                    let mut cell = col;
-                    let mut offset = 0usize;
-                    let num_chars = run_text.chars().count();
-                    for c in run_text.chars() {
-                        let end = offset + c.len_utf8();
-                        let char_cells = if num_chars == 1 { run.cells } else { 1 };
-                        segments.push(Segment {
-                            text: &run_text[offset..end],
-                            x0: x(cell),
-                            col: cell,
-                            cells: char_cells,
-                            font: font.clone(),
-                            style: &run.style,
-                        });
-                        offset = end;
-                        cell += char_cells;
-                    }
-                } else {
-                    segments.push(Segment {
-                        text: run_text,
-                        x0: x(col),
-                        col,
-                        cells: run.cells,
-                        font,
-                        style: &run.style,
-                    });
-                }
                 col += run.cells;
-            }
-            for segment in &segments {
-                if segment.text.trim().is_empty() {
+                if text.trim().is_empty() {
                     continue;
                 }
                 // Do not paint text over placed inline images. In OSC 1337 image protocol,
@@ -898,11 +953,10 @@ impl Element for TerminalElement {
                     };
                     let screen_row = grid_line + offset;
                     let r = row_index as i32;
-                    let seg_end_col = segment.col + segment.cells;
                     r >= screen_row
                         && r < screen_row + img.rows as i32
-                        && segment.col < img.col + img.cols
-                        && seg_end_col > img.col
+                        && start_col < img.col + img.cols
+                        && col > img.col
                 });
                 if covered_by_image {
                     continue;
@@ -910,19 +964,22 @@ impl Element for TerminalElement {
                 // Block elements and box drawing: painted as quads on exact
                 // cell boundaries, never through a font glyph, so pixel-art
                 // logos and separator runs are 100% solid.
-                let dy = if row_has_motion {
-                    self.ascii_ink.letter_dy(segment.col, row_index, cell_height)
+                let x0 = x(start_col);
+                let dy = if row.has_letter_motion {
+                    self.ascii_ink.letter_dy(start_col, row_index, cell_height)
                 } else {
                     0.0
                 };
-                if matches!(segment.text, "\u{e0b4}" | "\u{e0b6}") {
-                    let px0 = segment.x0;
-                    let px1 = segment.x0 + cell_width;
+                let style = &run.style;
+                let ch = text.chars().next().unwrap();
+                if matches!(ch, '\u{e0b4}' | '\u{e0b6}') {
+                    let px0 = x0;
+                    let px1 = x0 + cell_width;
                     let py0 = y0 + dy;
                     let py1 = py0 + cell_height;
                     let pym = (py0 + py1) * 0.5;
                     let mut b = PathBuilder::fill();
-                    if segment.text == "\u{e0b6}" {
+                    if ch == '\u{e0b6}' {
                         b.move_to(point(px(px1), px(py0)));
                         b.curve_to(point(px(px0), px(pym)), point(px(px0), px(py0)));
                         b.curve_to(point(px(px1), px(py1)), point(px(px0), px(py1)));
@@ -933,85 +990,80 @@ impl Element for TerminalElement {
                     }
                     b.close();
                     if let Ok(path) = b.build() {
-                        window.paint_path(path, segment.style.fg);
+                        window.paint_path(path, style.fg);
                     }
                     continue;
                 }
-                if segment.style.class == CharClass::Block {
-                    if let Some(ch) = segment.text.chars().next() {
-                        match render_procedural(
-                            ch,
-                            segment.x0,
-                            y0 + dy,
-                            cell_width,
-                            cell_height,
-                            segment.style.fg,
-                        ) {
-                            Some(ProceduralDraw::Rects(rects, color)) => {
-                                for (rx0, ry0, rx1, ry1) in rects {
-                                    window.paint_quad(fill(
-                                        Bounds::from_corners(
-                                            point(px(segment.x0 + rx0), px(y0 + dy + ry0)),
-                                            point(px(segment.x0 + rx1), px(y0 + dy + ry1)),
-                                        ),
-                                        color,
-                                    ));
-                                }
+                if style.class == CharClass::Block {
+                    match render_procedural(ch, x0, y0 + dy, cell_width, cell_height, style.fg) {
+                        Some(ProceduralDraw::Rects(rects, color)) => {
+                            for (rx0, ry0, rx1, ry1) in rects {
+                                window.paint_quad(fill(
+                                    Bounds::from_corners(
+                                        point(px(x0 + rx0), px(y0 + dy + ry0)),
+                                        point(px(x0 + rx1), px(y0 + dy + ry1)),
+                                    ),
+                                    color,
+                                ));
                             }
-                            Some(ProceduralDraw::Path(path, color)) => {
-                                window.paint_path(path, color);
-                            }
-                            None => {}
                         }
+                        Some(ProceduralDraw::Path(path, color)) => {
+                            window.paint_path(path, color);
+                        }
+                        None => {}
                     }
                     continue;
                 }
-                let is_wavy = segment.style.undercurl && !segment.style.is_link;
-                let ul_color = segment.style.underline_color.unwrap_or(segment.style.fg);
+                let mut font = match style.class {
+                    CharClass::Icon => icon_font(),
+                    _ => self.font.clone(),
+                };
+                if style.bold {
+                    font = font.bold();
+                }
+                if style.italic {
+                    font = font.italic();
+                }
+                let is_wavy = style.undercurl && !style.is_link;
+                let ul_color = style.underline_color.unwrap_or(style.fg);
                 let text_run = TextRun {
-                    len: segment.text.len(),
-                    font: segment.font.clone(),
-                    color: segment.style.fg.into(),
+                    len: text.len(),
+                    font,
+                    color: style.fg.into(),
                     background_color: None,
-                    underline: (segment.style.is_link || segment.style.underline || segment.style.undercurl).then(|| UnderlineStyle {
+                    underline: (style.is_link || style.underline || style.undercurl).then(|| UnderlineStyle {
                         thickness: px(1.0),
                         color: Some(ul_color.into()),
                         wavy: is_wavy,
                     }),
-                    strikethrough: segment.style.strike.then(|| StrikethroughStyle {
+                    strikethrough: style.strike.then(|| StrikethroughStyle {
                         thickness: px(1.0),
-                        color: Some(segment.style.fg.into()),
+                        color: Some(style.fg.into()),
                     }),
                 };
-                // Strict cell-grid snapping: when a segment's glyphs map
-                // one-to-one onto cells, shaping with `force_width =
-                // cell_width` makes gpui pin glyph i to
-                // `start + i * cell_width` (it moves any glyph sitting more
-                // than 1px off its snapped spot), so long runs can neve
-                // accumulate drift off the grid. Segments with wide glyphs
-                // (CJK, emoji) or combining marks flow naturally — thei
-                // start is already pinned to the exact column.
-                // Keep per-cell snapping for icons/blocks, but let normal text
-                // shape freely so programming ligatures (`->`, `=>`, `===`) work.
-                let glyphs = segment.text.chars().count();
-                let force = if segment.style.class != CharClass::Text && glyphs == segment.cells {
-                    Some(px(cell_width))
-                } else {
-                    None
-                };
-                // Nerd Font icons shape at the exact text size — PUA glyphs
-                // are never downscaled, so fastfetch marks stay crisp and sit
-                // on the baseline. Per-glyph splitting plus `force_width`
-                // pins each icon's advance to its own cell, so oversized ink
-                // may fill the cell but can never drag the grid.
+                // Keep GPUI's per-cell snapping for narrow symbol runs.
+                let force = (!run.is_wide
+                    && style.class != CharClass::Text
+                    && text.chars().count() == run.cells)
+                    .then_some(px(cell_width));
                 let line = text_system.shape_line(
-                    segment.text.to_string().into(),
+                    SharedString::new(text),
                     font_size,
-                    &[text_run.clone()],
+                    &[text_run],
                     force,
                 );
+                let wide_offset = if run.is_wide && run.cells > 1 {
+                    ((cell_width * run.cells as f32 - f32::from(line.width)) * 0.5).max(0.0)
+                } else {
+                    0.0
+                };
+                let text_y = if style.class == CharClass::Icon {
+                    px(y0 + dy)
+                } else {
+                    align_text_baseline(y0 + dy, grid_baseline, &line)
+                };
                 let _ = line.paint(
-                    point(px(segment.x0), px(y0 + dy)),
+                    point(px(x0 + wide_offset), text_y),
                     px(cell_height),
                     window,
                     cx,
@@ -1048,7 +1100,7 @@ impl Element for TerminalElement {
                         theme.elevated_bg,
                     ));
                     let _ = line.paint(
-                        point(px(px0), px(py0)),
+                        point(px(px0), align_text_baseline(py0, grid_baseline, &line)),
                         px(cell_height),
                         window,
                         cx,
