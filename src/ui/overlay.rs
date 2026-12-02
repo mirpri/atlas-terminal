@@ -119,10 +119,10 @@ pub fn profile_menu(
     let (menu_top, menu_left) = {
         let is_sidebar_mode = view.app_settings.tab_bar_position == "sidebar";
         let sidebar_mode = view.sidebar_mode;
-        if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Expanded {
-            (px(38.0), px(12.0))
-        } else if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Compact {
-            (px(72.0), px(48.0))
+        if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Compact {
+            (px(if zoomed { 42.0 } else { 38.0 }), px(48.0))
+        } else if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Expanded {
+            (px(if zoomed { 42.0 } else { 38.0 }), px(12.0))
         } else if view.top_bar_visible() {
             (if zoomed { px(52.0) } else { px(44.0) }, if zoomed { px(18.0) } else { px(12.0) })
         } else {
@@ -232,22 +232,18 @@ pub fn profile_menu(
         menu = menu.child(make_divider());
     }
 
-    let mut ssh = view.user_profile.menu_launchers(LauncherKind::Ssh).peekable();
-    if ssh.peek().is_some() {
-        menu = menu.child(make_header("SSH HOSTS"));
-        for (index, launcher) in ssh.enumerate() {
-            let label = launcher.title.to_owned();
-            menu = menu.child(launch_row(ElementId::named_usize("profile-ssh-item", index), launcher, label));
+    for (kind, heading, row_id) in [
+        (LauncherKind::Tool, "AI & DEV TOOLS", "profile-tool-item"),
+        (LauncherKind::Ssh, "SSH HOSTS", "profile-ssh-item"),
+    ] {
+        let mut launchers = view.user_profile.menu_launchers(kind).peekable();
+        if launchers.peek().is_none() {
+            continue;
         }
-        menu = menu.child(make_divider());
-    }
-
-    let mut tools = view.user_profile.menu_launchers(LauncherKind::Tool).peekable();
-    if tools.peek().is_some() {
-        menu = menu.child(make_header("AI & DEV TOOLS"));
-        for (index, launcher) in tools.enumerate() {
+        menu = menu.child(make_header(heading));
+        for (index, launcher) in launchers.enumerate() {
             let label = launcher.title.to_owned();
-            menu = menu.child(launch_row(ElementId::named_usize("profile-tool-item", index), launcher, label));
+            menu = menu.child(launch_row(ElementId::named_usize(row_id, index), launcher, label));
         }
         menu = menu.child(make_divider());
     }

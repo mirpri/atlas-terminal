@@ -3,7 +3,10 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use gpui::{AssetSource, Result, SharedString, Styled, Svg, px, svg};
+use gpui::{
+    AssetSource, IntoElement, Result, Rgba, ScaledPixels, SharedString, Styled, Svg,
+    TransformationMatrix, canvas, px, svg,
+};
 
 macro_rules! icon_assets {
     ($(($const_name:ident, $path:literal)),+ $(,)?) => {
@@ -174,6 +177,47 @@ pub fn icon(path: &'static str) -> Svg {
     svg().path(path).flex_none()
 }
 
-pub fn window_control(path: &'static str) -> Svg {
-    icon(path).size(px(16.0))
+pub fn window_control(path: &'static str, color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            let scale = window.scale_factor();
+            let center = bounds.scale(scale).center();
+            let span = f32::from(bounds.size.width) * scale;
+            let offset = center.map(|axis| svg_center_offset(axis, span));
+            let transform = TransformationMatrix::unit().translate(offset);
+            if let Err(error) = window.paint_svg(bounds, path.into(), transform, color.into(), cx) {
+                eprintln!("Could not paint window control {path}: {error}");
+            }
+        },
+    )
+    .size(px(14.0))
+    .flex_none()
+}
+
+fn svg_center_offset(center: ScaledPixels, span: f32) -> ScaledPixels {
+    // GPUI rasterizes SVGs at 2×, then rounds the sprite origin and ceils its size.
+    let raster_span = (span * 2.0).ceil() / 2.0;
+    let snapped_origin = (center - ScaledPixels::from(raster_span / 2.0)).round();
+    center - snapped_origin - ScaledPixels::from(raster_span.ceil() / 2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScaledPixels, svg_center_offset};
+
+    #[test]
+    fn window_control_compensates_for_svg_rounding_at_fractional_dpi() {
+        for (center, span, expected_offset) in [
+            (20.0, 14.0, 0.0),
+            (27.5, 17.5, -0.5),
+            (30.0, 21.0, -0.5),
+            (35.0, 24.5, -0.5),
+        ] {
+            assert_eq!(
+                svg_center_offset(ScaledPixels::from(center), span),
+                ScaledPixels::from(expected_offset),
+            );
+        }
+    }
 }

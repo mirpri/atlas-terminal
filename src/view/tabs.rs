@@ -68,6 +68,10 @@ impl<'a> TabEntry<'a> {
     }
 }
 
+fn tab_scroll_child_index(slot: usize, has_separators: bool) -> usize {
+    if has_separators { slot * 2 } else { slot }
+}
+
 fn following_tab(tabs: &[TabKey], closing: TabKey) -> Option<TabKey> {
     let index = tabs.iter().position(|key| *key == closing)?;
     tabs.get(index + 1)
@@ -123,6 +127,7 @@ impl AtlasView {
     }
 
     pub(super) fn activate_tab(&mut self, key: TabKey, cx: &mut Context<Self>) -> bool {
+        let previous_tab = self.selected_tab();
         match key {
             TabKey::Terminal(id) => {
                 let Some(index) = self.terminal_index(id) else {
@@ -148,8 +153,13 @@ impl AtlasView {
                 self.settings_open = true;
             }
         }
+        if previous_tab != Some(key) {
+            self.mouse_down_pane = None;
+            self.mouse_down_point = None;
+        }
         self.about_open = false;
         self.focus_selected_tab_on_render = true;
+        self.reveal_selected_tab = true;
         self.reveal_borderless_top_bar(cx);
         true
     }
@@ -174,6 +184,7 @@ impl AtlasView {
     }
 
     pub(crate) fn open_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_settings_category();
         let tab = self
             .settings_workspace_tab
             .get_or_insert_with(|| SettingsWorkspaceTab {
@@ -298,7 +309,31 @@ impl AtlasView {
                 settings.slot = index;
             }
         }
+        self.reveal_selected_tab = true;
         cx.notify();
+    }
+
+    pub(super) fn reveal_selected_tab_in_chrome(&self) {
+        let entries = self.tab_entries();
+        let entry_slot = self
+            .selected_tab()
+            .and_then(|selected| entries.iter().position(|entry| entry.key() == selected));
+        let top_bar_slot = if self.about_open && self.about_tab_open {
+            Some(entries.len())
+        } else {
+            entry_slot
+        };
+        if self.top_bar_visible() {
+            if let Some(slot) = top_bar_slot {
+                self.tab_bar_scroll_handle.scroll_to_item(tab_scroll_child_index(slot, true));
+            }
+        }
+        if self.sidebar_visible() {
+            if let Some(slot) = entry_slot {
+                let is_compact = self.sidebar_current_width.round().max(0.0) < 100.0;
+                self.sidebar_scroll_handle.scroll_to_item(tab_scroll_child_index(slot, !is_compact));
+            }
+        }
     }
 
     pub(super) fn set_tab_hover(&mut self, key: TabKey, hovered: bool, cx: &mut Context<Self>) {
@@ -321,7 +356,7 @@ impl AtlasView {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabKey, following_tab, move_tab};
+    use super::{TabKey, following_tab, move_tab, tab_scroll_child_index};
     use TabKey::{Settings, Terminal};
 
     #[test]
@@ -341,5 +376,13 @@ mod tests {
         assert_eq!(following_tab(&tabs, Settings), Some(Terminal(2)));
         assert_eq!(following_tab(&tabs, Terminal(2)), Some(Settings));
         assert_eq!(following_tab(&[Settings], Settings), None);
+    }
+
+    #[test]
+    fn tab_scroll_child_index_accounts_for_separators() {
+        assert_eq!(tab_scroll_child_index(0, false), 0);
+        assert_eq!(tab_scroll_child_index(3, false), 3);
+        assert_eq!(tab_scroll_child_index(0, true), 0);
+        assert_eq!(tab_scroll_child_index(3, true), 6);
     }
 }

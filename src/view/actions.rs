@@ -86,6 +86,16 @@ impl AtlasView {
         cwd_override: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.new_tab_with_file(profile, cwd_override, None, cx);
+    }
+
+    pub(super) fn new_tab_with_file(
+        &mut self,
+        profile: Profile,
+        cwd_override: Option<PathBuf>,
+        startup_file: Option<&std::path::Path>,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.next_id;
         let epoch = self.next_epoch;
         self.next_id += 1;
@@ -115,6 +125,7 @@ impl AtlasView {
             profile.clone(),
             self.app_settings.scrollback_lines,
             self.app_settings.ssh_config_path.as_deref(),
+            startup_file,
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -255,6 +266,7 @@ impl AtlasView {
             profile.clone(),
             self.app_settings.scrollback_lines,
             self.app_settings.ssh_config_path.as_deref(),
+            None,
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -308,6 +320,7 @@ impl AtlasView {
             profile.clone(),
             self.app_settings.scrollback_lines,
             self.app_settings.ssh_config_path.as_deref(),
+            None,
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -729,6 +742,7 @@ impl AtlasView {
             self.app_settings.tab_bar_position = "sidebar".to_string();
             self.sidebar_mode = crate::view::sidebar::SidebarMode::Expanded;
             self.sidebar_open = true;
+            self.reveal_selected_tab = true;
             cx.notify();
             return;
         }
@@ -737,6 +751,7 @@ impl AtlasView {
             _ => crate::view::sidebar::SidebarMode::Expanded,
         };
         self.sidebar_open = true;
+        self.reveal_selected_tab = true;
         cx.notify();
     }
 
@@ -983,6 +998,7 @@ impl AtlasView {
                     profile.clone(),
                     self.app_settings.scrollback_lines,
                     self.app_settings.ssh_config_path.as_deref(),
+                    None,
                 ) {
                     Ok((session, rx)) => {
                         let session = Rc::new(RefCell::new(session));

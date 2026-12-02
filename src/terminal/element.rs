@@ -1362,44 +1362,24 @@ impl Element for TerminalElement {
             let thumb_top = f32::from(bounds.top()) + 4.0 + travel_space * scroll_ratio;
             let thumb_right = f32::from(bounds.right()) - 3.0;
             let thumb_left = thumb_right - 6.0;
+            let thumb_bounds = (effective_opacity > 0.01 && history > 0 && thumb_height > 0.0).then(|| {
+                Bounds::from_corners(
+                    point(px(thumb_left), px(thumb_top)),
+                    point(px(thumb_right), px(thumb_top + thumb_height)),
+                )
+            });
 
-            // Record geometry for mouse drag & click hit testing
             self.session.borrow_mut().scrollbar_geometry = Some(crate::session::ScrollbarGeometry {
                 bounds_right: f32::from(bounds.right()),
                 bounds_top: f32::from(bounds.top()),
                 bounds_bottom: f32::from(bounds.bottom()),
-                thumb_top,
-                thumb_height,
+                thumb_bounds,
                 travel_space,
                 history,
                 offset,
             });
 
-            if effective_opacity > 0.01 && history > 0 {
-                // Subtle track quad (Apple/macOS style) when hovered, dragging, or always-visible
-                if self.scrollbar_dragging || is_always || effective_opacity > 0.6 {
-                    let mut track_quad = fill(
-                        Bounds::from_corners(
-                            point(px(thumb_left - 1.0), px(f32::from(bounds.top()) + 4.0)),
-                            point(px(thumb_right + 1.0), px(f32::from(bounds.bottom()) - 4.0)),
-                        ),
-                        Rgba {
-                            r: theme.hairline.r,
-                            g: theme.hairline.g,
-                            b: theme.hairline.b,
-                            a: (0.15 * effective_opacity).clamp(0.0, 1.0),
-                        },
-                    );
-                    track_quad.corner_radii = Corners {
-                        top_left: px(3.0),
-                        top_right: px(3.0),
-                        bottom_left: px(3.0),
-                        bottom_right: px(3.0),
-                    };
-                    window.paint_quad(track_quad);
-                }
-
-                // Thumb quad
+            if let Some(thumb_bounds) = thumb_bounds {
                 let thumb_color = if self.scrollbar_dragging {
                     theme.accent
                 } else if theme.is_light() {
@@ -1418,13 +1398,7 @@ impl Element for TerminalElement {
                     }
                 };
 
-                let mut thumb_quad = fill(
-                    Bounds::from_corners(
-                        point(px(thumb_left), px(thumb_top)),
-                        point(px(thumb_right), px(thumb_top + thumb_height)),
-                    ),
-                    thumb_color,
-                );
+                let mut thumb_quad = fill(thumb_bounds, thumb_color);
                 thumb_quad.corner_radii = Corners {
                     top_left: px(3.0),
                     top_right: px(3.0),
@@ -1433,6 +1407,8 @@ impl Element for TerminalElement {
                 };
                 window.paint_quad(thumb_quad);
             }
+        } else {
+            self.session.borrow_mut().scrollbar_geometry = None;
         }
     }
 }

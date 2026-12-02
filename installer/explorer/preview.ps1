@@ -49,19 +49,27 @@ if ($distribution) {
         $identity.SetAttribute('Name', 'AtlasPlus.Explorer.Local')
         $identity.SetAttribute('Publisher', 'CN=Atlas Plus Explorer Local')
         $clsid = 'C599C479-349B-4A90-AAC5-CDE761D936C4'
+        $fileClsid = 'B8483FA6-38C1-4F32-B069-69598F6878BE'
     } else {
         if (!$SigningPfx -or !$SigningPassword) { throw 'Release builds require a signing PFX and password.' }
         $identity.SetAttribute('Name', 'AtlasPlus.Explorer')
         $identity.SetAttribute('Publisher', 'CN=Atlas Plus Explorer Extension')
         $clsid = 'F05AEDCC-A71E-43BB-87E9-BBE959B49395'
+        $fileClsid = '8AF6D957-020D-46ED-91DB-DFF209D574C5'
     }
-    $identity.SetAttribute('Version', "$($Version.Major).$($Version.Minor).$($Version.Build).0")
+    # Keep the package revision in sync with src/explorer_integration.rs.
+    $identity.SetAttribute('Version', "$($Version.Major).$($Version.Minor).$($Version.Build).2")
     $package.Package.Properties.DisplayName = 'Atlas+ Explorer Extension'
-    $class = $package.SelectSingleNode('//*[local-name()="SurrogateServer"]/*[local-name()="Class"]')
-    $class.SetAttribute('Id', $clsid)
-    $class.SetAttribute('Path', "Explorer\$($identity.Version)\atlas_explorer_command.dll")
+    $classes = @{
+        'D982643B-B588-41D9-9292-D00C485DE393' = $clsid
+        '084F6C9C-03B2-4213-8DEE-C4E6C17B5894' = $fileClsid
+    }
+    foreach ($class in $package.SelectNodes('//*[local-name()="SurrogateServer"]/*[local-name()="Class"]')) {
+        $class.SetAttribute('Id', $classes[$class.Id])
+        $class.SetAttribute('Path', "Explorer\$($identity.Version)\atlas_explorer_command.dll")
+    }
     foreach ($verb in $package.SelectNodes('//*[local-name()="Verb"]')) {
-        $verb.SetAttribute('Clsid', $clsid)
+        $verb.SetAttribute('Clsid', $classes[$verb.Clsid])
     }
 }
 $publisher = $identity.Publisher

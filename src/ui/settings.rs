@@ -1,13 +1,11 @@
 //! Application settings UI: appearance, shortcuts, profiles, and general configuration.
-//! Designed with macOS / Apple SF design language, pixel-perfect metric geometry,
-//! and native vector controls.
 
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::prelude::*;
 use gpui::{
     div, point, px, relative, rgb, rgba, AnyElement, ClickEvent, Context, ElementId,
     FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Rgba,
-    ScrollDelta, ScrollWheelEvent,
+    ScrollWheelEvent,
 };
 
 use crate::config::{
@@ -24,13 +22,36 @@ use crate::config::{
 };
 use crate::discovery::{Launcher, LauncherKind};
 use crate::explorer_integration::{self, Action as ExplorerAction, Status as ExplorerStatus};
+use crate::explorer_menu::{Choice as ExplorerChoice, DEFAULT_PROFILE_ID, Target as ExplorerTarget};
 use crate::icons;
 use crate::motion::Motion;
 use crate::theme::Theme;
 use crate::view::AtlasView;
 use super::controls::{pill_button, pill_button_with_window, segmented_control, stepper, toggle_pill};
 
+const SETTINGS_CATEGORIES: &[(SettingsTab, &str, &str)] = &[
+    (SettingsTab::General, "General", icons::TERMINAL),
+    (SettingsTab::Profiles, "Profiles", icons::SLIDERS),
+    (SettingsTab::Appearance, "Appearance", icons::SUN),
+    (SettingsTab::Typography, "Typography", icons::PEN),
+    (SettingsTab::Scrolling, "Scrolling", icons::REFRESH),
+    (SettingsTab::Window, "Window", icons::WINDOW),
+    (SettingsTab::Tools, "Satellites", icons::SATELLITE),
+    (SettingsTab::PixelArt, "Pixel Art", icons::SPARKLE),
+    (SettingsTab::Shortcuts, "Shortcuts", icons::KEYBOARD),
+    (SettingsTab::Updates, "Updates", icons::CLOUD_DOWNLOAD),
+    (SettingsTab::About, "About", icons::INFO),
+];
+const SECTION_GAP: f32 = 12.0;
+const ROW_INSET: f32 = 14.0;
+
 impl AtlasView {
+    pub(crate) fn reveal_settings_category(&self) {
+        if let Some(index) = SETTINGS_CATEGORIES.iter().position(|item| item.0 == self.settings_tab) {
+            self.settings_nav_scroll_handle.scroll_to_item(index);
+        }
+    }
+
     fn pick_ssh_config(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let picked = smol::unblock(|| {
@@ -75,7 +96,6 @@ impl AtlasView {
         self.settings_tab = SettingsTab::Profiles;
         self.settings_search_query.clear();
         self.settings_search_active = false;
-        self.settings_nav_scroll = 0.0;
         self.settings_scroll_pos = 0.0;
         self.settings_scroll_target = 0.0;
         self.settings_scroll_handle.set_offset(gpui::Point::default());
@@ -180,24 +200,42 @@ impl AtlasView {
         };
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .min_h(px(42.0))
-            .gap(px(8.0))
-            .px(px(16.0))
-            .py(px(4.0))
+            .min_h(px(38.0))
+            .gap_x(px(10.0))
+            .gap_y(px(4.0))
+            .px(px(ROW_INSET))
+            .py(px(5.0))
             .border_t_1()
             .border_color(theme.hairline)
-            .child(icons::icon(launcher.icon).size(px(18.0)).text_color(if in_use {
-                theme.accent
-            } else {
-                theme.chrome_fg
-            }))
-            .child(div().min_w(px(0.0)).flex_1().flex().flex_col().gap(px(1.0))
-                .child(div().truncate().text_size(px(14.0)).line_height(px(16.0)).text_color(theme.chrome_fg_active)
-                    .child(launcher.title.to_owned()))
-                .child(div().truncate().text_size(px(12.0)).line_height(px(14.0)).text_color(theme.faint_fg).child(detail)))
-            .child(div().flex().flex_none().items_center().gap(px(6.0))
-                .children(set_default).children(visibility).children(remove).children(reorder))
+            .child(
+                div()
+                    .flex_basis(px(148.0))
+                    .flex_grow()
+                    .flex_shrink()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icons::icon(launcher.icon).size(px(16.0)).text_color(if in_use {
+                        theme.accent
+                    } else {
+                        theme.chrome_fg
+                    }))
+                    .child(
+                        div().min_w(px(0.0)).flex_1().flex().flex_col().gap(px(1.0))
+                            .child(div().truncate().text_size(px(13.0)).line_height(px(16.0))
+                                .text_color(theme.chrome_fg_active).child(launcher.title.to_owned()))
+                            .child(div().truncate().text_size(px(12.0)).line_height(px(14.0))
+                                .text_color(theme.faint_fg).child(detail)),
+                    ),
+            )
+            .child(
+                div().ml_auto().max_w_full().flex_none().flex().flex_wrap()
+                    .items_center().justify_end().gap(px(5.0))
+                    .children(set_default).children(visibility).children(remove).children(reorder),
+            )
             .into_any_element()
     }
 
@@ -289,7 +327,6 @@ impl AtlasView {
         let lum = 0.2126 * theme.elevated_bg.r + 0.7152 * theme.elevated_bg.g + 0.0722 * theme.elevated_bg.b;
         let is_dark = lum < 0.45;
         let sc_title = if is_dark { rgb(0xFFFFFF) } else { rgb(0x0F172A) };
-        let sc_section = theme.accent;
         let sc_label = if is_dark { rgb(0xE2E8F0) } else { rgb(0x1E293B) };
         let sc_desc = if is_dark { rgb(0x94A3B8) } else { rgb(0x64748B) };
         let sc_nav_idle_fg = if is_dark { rgb(0x94A3B8) } else { rgb(0x64748B) };
@@ -300,7 +337,7 @@ impl AtlasView {
             div()
                 .flex()
                 .flex_col()
-                .rounded(px(10.0))
+                .rounded(px(8.0))
                 .bg(theme.elevated_bg)
                 .border_1()
                 .border_color(theme.elevated_border)
@@ -311,12 +348,13 @@ impl AtlasView {
 
         let section_header = |label: &'static str| -> AnyElement {
             div()
-                .px(px(20.0))
-                .pt(px(18.0))
-                .pb(px(10.0))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(sc_section)
+                .px(px(ROW_INSET))
+                .pt(px(10.0))
+                .pb(px(6.0))
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(sc_desc)
                 .child(label)
                 .into_any_element()
         };
@@ -324,32 +362,37 @@ impl AtlasView {
         let setting_row = |label: &'static str, desc: Option<&'static str>, control: AnyElement, is_last: bool| -> AnyElement {
             let mut row = div()
                 .flex()
-                .flex_row()
+                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .px(px(20.0))
-                .py(px(16.0))
-                .gap(px(18.0));
+                .min_h(px(42.0))
+                .px(px(ROW_INSET))
+                .py(px(7.0))
+                .gap_x(px(12.0))
+                .gap_y(px(6.0));
             if !is_last {
                 row = row.border_b_1().border_color(theme.hairline);
             }
             row.child(
                 div()
-                    .flex_1()
+                    .flex_basis(px(148.0))
+                    .flex_grow()
+                    .flex_shrink()
                     .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(1.0))
                     .child(
                         div()
-                            .text_size(px(14.5))
+                            .text_size(px(13.5))
+                            .line_height(px(17.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(sc_label)
                             .child(label),
                     )
                     .children(desc.map(|d| {
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
                             .text_color(sc_desc)
                             .child(d)
                     })),
@@ -357,50 +400,25 @@ impl AtlasView {
             .child(
                 div()
                     .flex_none()
+                    .ml_auto()
+                    .max_w_full()
                     .child(control)
             )
             .into_any_element()
         };
 
-                // --- Horizontal Category Strip (Apple-Style Full-Width 2-Tier Header) ---
-        let nav_items = [
-            (SettingsTab::General, "General", icons::TERMINAL),
-            (SettingsTab::Profiles, "Profiles", icons::SLIDERS),
-            (SettingsTab::Appearance, "Appearance", icons::SUN),
-            (SettingsTab::Typography, "Typography", icons::PEN),
-            (SettingsTab::Scrolling, "Scrolling", icons::REFRESH),
-            (SettingsTab::Window, "Window", icons::WINDOW),
-            (SettingsTab::Tools, "Satellites", icons::SATELLITE),
-            (SettingsTab::PixelArt, "Pixel Art", icons::SPARKLE),
-            (SettingsTab::Shortcuts, "Shortcuts", icons::KEYBOARD),
-            (SettingsTab::Updates, "Updates", icons::CLOUD_DOWNLOAD),
-            (SettingsTab::About, "About", icons::INFO),
-        ];
-
-        let active_tab_title = match self.settings_tab {
-            SettingsTab::General => "General Preferences",
-            SettingsTab::Profiles => "Launch Profiles",
-            SettingsTab::Appearance => "Appearance & Themes",
-            SettingsTab::Typography => "Typography & Font Scale",
-            SettingsTab::Scrolling => "Scrolling & Physics",
-            SettingsTab::Window => "Window & Glass Backdrop",
-            SettingsTab::Tools => "Satellites & Protocols",
-            SettingsTab::PixelArt => "Pixel Art Companion",
-            SettingsTab::Shortcuts => "Keyboard Shortcuts",
-            SettingsTab::Updates => "Updates & Release Channels",
-            SettingsTab::About => "About Atlas+",
-        };
-
-        let mut top_nav_pills = div()
+        let mut categories = div()
+            .id("settings-categories")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0()
-            .relative()
-            .left(px(-self.settings_nav_scroll));
+            .gap(px(2.0))
+            .overflow_x_scroll()
+            .track_scroll(&self.settings_nav_scroll_handle);
 
-        for (nav_idx, &(tab, label, icon)) in nav_items.iter().enumerate() {
+        for (nav_idx, &(tab, label, icon)) in SETTINGS_CATEGORIES.iter().enumerate() {
             let is_active = self.settings_tab == tab;
             let item_fg = if is_active {
                 sc_nav_active_fg
@@ -412,43 +430,33 @@ impl AtlasView {
             } else {
                 rgba(0x00000000)
             };
-            let item_border = if is_active {
-                theme.elevated_border
-            } else {
-                rgba(0x00000000)
-            };
             let hover_bg = theme.card_hover;
-            top_nav_pills = top_nav_pills.child(
+            categories = categories.child(
                 div()
                     .id(ElementId::named_usize("settings-top-nav-item", nav_idx))
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .flex_shrink_0()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(5.0))
-                    .rounded(px(6.0))
+                    .gap(px(4.0))
+                    .rounded(px(5.0))
                     .bg(item_bg)
-                    .border_1()
-                    .border_color(item_border)
                     .text_color(item_fg)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg).text_color(sc_nav_active_fg))
                     .active(move |s| s.opacity(0.80))
-                    .child(icons::icon(icon).size(px(13.5)).text_color(if is_active { theme.accent } else { item_fg }))
+                    .child(icons::icon(icon).size(px(13.0)).text_color(if is_active { theme.accent } else { item_fg }))
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
+                            .font_weight(FontWeight::MEDIUM)
                             .child(label),
                     )
                     .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                         view.settings_tab = tab;
+                        view.reveal_settings_category();
                         view.editor_picker_open = false;
                         view.editor_arguments_draft = None;
                         if tab == SettingsTab::PixelArt {
@@ -459,48 +467,23 @@ impl AtlasView {
                         view.settings_scroll_handle.set_offset(gpui::Point::default());
                         view.settings_search_query.clear();
                         view.settings_search_active = false;
-                        // STABLE POSITIONING: Never shift or re-rank buttons on click!
                         view.sync_and_save_settings();
                         cx.notify();
-                    }))
-                    .stagger_in(ElementId::named_usize("settings-nav-stagger", nav_idx), nav_idx),
+                    })),
             );
         }
 
-        let nav_scroll_area = div()
-            .id(ElementId::named_usize("settings-top-nav-scroll-area", 0))
-            .w(relative(1.0))
-            .h(px(32.0))
-            .overflow_hidden()
-            .flex()
-            .flex_row()
-            .items_center()
-            .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _window, cx| {
-                let delta = match event.delta {
-                    ScrollDelta::Lines(d) => {
-                        if d.x.abs() > 0.01 { d.x * 30.0 } else { d.y * 30.0 }
-                    }
-                    ScrollDelta::Pixels(d) => {
-                        let px_x = f32::from(d.x);
-                        let px_y = f32::from(d.y);
-                        if px_x.abs() > 0.01 { px_x } else { px_y }
-                    }
-                };
-                view.settings_nav_scroll = (view.settings_nav_scroll - delta).clamp(0.0, 300.0);
-                cx.notify();
-            }))
-            .child(top_nav_pills);
-
-        let is_searching = !self.settings_search_query.trim().is_empty();
         let search_query_lower = self.settings_search_query.trim().to_ascii_lowercase();
+        let is_searching = !search_query_lower.is_empty();
         let sc_search_bg = if is_dark { rgba(0xFFFFFF0D) } else { rgba(0x00000008) };
         let sc_search_border = if is_dark { rgba(0xFFFFFF18) } else { rgba(0x00000014) };
 
         let search_bar = div()
             .id(ElementId::named_usize("settings-top-search", 0))
-            .flex_shrink_0()
-            .h(px(28.0))
-            .w(if self.settings_search_active { px(200.0) } else { px(150.0) })
+            .flex_none()
+            .h(px(26.0))
+            .w(px(148.0))
+            .max_w(relative(0.45))
             .px(px(8.0))
             .flex()
             .flex_row()
@@ -522,7 +505,7 @@ impl AtlasView {
                     .min_w(px(0.0))
                     .text_size(px(12.0))
                     .text_color(if self.settings_search_query.is_empty() { sc_desc } else { sc_label })
-                    .overflow_hidden()
+                    .truncate()
                     .child(if self.settings_search_query.is_empty() {
                         "Search settings...".to_string()
                     } else {
@@ -534,11 +517,13 @@ impl AtlasView {
                     div()
                         .id(ElementId::named_usize("settings-clear-search", 0))
                         .cursor_pointer()
+                        .flex_none()
                         .p(px(2.0))
                         .text_color(sc_desc)
                         .hover(move |s| s.text_color(theme.chrome_fg_active))
                         .child(icons::icon(icons::CLOSE).size(px(12.0)))
                         .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
                             view.settings_search_query.clear();
                             view.settings_search_active = false;
                             cx.notify();
@@ -550,65 +535,18 @@ impl AtlasView {
 
         let top_nav = div()
             .id(ElementId::named_usize("settings-top-nav", 0))
-            .flex_shrink_0()
-            .w(relative(1.0))
+            .flex_none()
+            .w_full()
+            .h(px(36.0))
+            .px(px(12.0))
             .flex()
-            .flex_col()
+            .items_center()
+            .gap(px(10.0))
+            .bg(theme.panel_bg)
             .border_b_1()
             .border_color(theme.hairline)
-            // Tier 1: Title, Active Category, and Search Bar
-            .child(
-                div()
-                    .h(px(42.0))
-                    .px(px(16.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(icons::icon(icons::SETTINGS).size(px(15.0)).text_color(theme.accent))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(sc_title)
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(sc_desc)
-                                    .child("•"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(sc_desc)
-                                    .child(active_tab_title),
-                            ),
-                    )
-                    .child(search_bar),
-            )
-            // Tier 2: Category Navigation Strip (Spans full width!)
-            .child(
-                div()
-                    .h(px(36.0))
-                    .px(px(12.0))
-                    .bg(if is_dark { rgba(0x00000028) } else { rgba(0x00000006) })
-                    .border_t_1()
-                    .border_color(theme.hairline)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(nav_scroll_area),
-            );
+            .child(categories)
+            .child(search_bar);
 
         // ==========================================
         // --- Tab 1: Appearance Tab ---
@@ -634,8 +572,10 @@ impl AtlasView {
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(px(10.0))
-            .p(px(14.0));
+            .gap(px(8.0))
+            .px(px(ROW_INSET))
+            .pt(px(4.0))
+            .pb(px(12.0));
 
         for idx in 0..self.registry.len() {
             let preset = self.registry.preset(idx);
@@ -668,21 +608,22 @@ impl AtlasView {
 
             let theme_card = div()
                 .id(ElementId::named_usize("dark-theme-card", idx))
-                .w(px(195.0))
+                .w(px(180.0))
+                .max_w_full()
                 .flex()
                 .flex_col()
-                .rounded(px(10.0))
+                .rounded(px(7.0))
                 .border_1()
                 .border_color(card_border)
                 .bg(card_bg)
-                .p(px(8.0))
+                .p(px(6.0))
                 .overflow_hidden()
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.card_hover))
                 .child(
                     // Mini Window Mockup
                     div()
-                        .h(px(72.0))
+                        .h(px(64.0))
                         .w(relative(1.0))
                         .rounded(px(6.0))
                         .bg(preview_theme.bg)
@@ -749,7 +690,7 @@ impl AtlasView {
                 .child(
                     // Label & Indicator
                     div()
-                        .pt(px(8.0))
+                        .pt(px(6.0))
                         .px(px(4.0))
                         .flex()
                         .flex_col()
@@ -868,8 +809,10 @@ impl AtlasView {
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(px(10.0))
-            .p(px(14.0));
+            .gap(px(8.0))
+            .px(px(ROW_INSET))
+            .pt(px(4.0))
+            .pb(px(12.0));
 
         for idx in 0..self.registry.len() {
             let preset = self.registry.preset(idx);
@@ -902,21 +845,22 @@ impl AtlasView {
 
             let theme_card = div()
                 .id(ElementId::named_usize("light-theme-card", idx))
-                .w(px(195.0))
+                .w(px(180.0))
+                .max_w_full()
                 .flex()
                 .flex_col()
-                .rounded(px(10.0))
+                .rounded(px(7.0))
                 .border_1()
                 .border_color(card_border)
                 .bg(card_bg)
-                .p(px(8.0))
+                .p(px(6.0))
                 .overflow_hidden()
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.card_hover))
                 .child(
                     // Mini Window Mockup
                     div()
-                        .h(px(72.0))
+                        .h(px(64.0))
                         .w(relative(1.0))
                         .rounded(px(6.0))
                         .bg(preview_theme.bg)
@@ -983,7 +927,7 @@ impl AtlasView {
                 .child(
                     // Label & Indicator
                     div()
-                        .pt(px(8.0))
+                        .pt(px(6.0))
                         .px(px(4.0))
                         .flex()
                         .flex_col()
@@ -1262,6 +1206,7 @@ impl AtlasView {
                     view.sidebar_mode = crate::view::sidebar::SidebarMode::Hidden;
                     view.sidebar_open = false;
                 }
+                view.reveal_selected_tab = true;
                 view.sync_and_save_settings();
                 cx.notify();
             },
@@ -1430,25 +1375,25 @@ impl AtlasView {
         let appearance_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(
                 card()
-                    .child(section_header("COLOR MODE"))
+                    .child(section_header("Color mode"))
                     .child(setting_row("Theme Mode", Some("System automatic sync or manual light/dark override"), color_mode_ctrl, true)),
             )
             .child(
                 card()
-                    .child(section_header("DARK THEMES"))
+                    .child(section_header("Dark themes"))
                     .child(dark_theme_grid),
             )
             .child(
                 card()
-                    .child(section_header("LIGHT THEMES"))
+                    .child(section_header("Light themes"))
                     .child(light_theme_grid),
             )
             .child(
                 card()
-                    .child(section_header("CUSTOM THEMES"))
+                    .child(section_header("Custom themes"))
                     .child(setting_row(
                         "Themes Directory",
                         Some("Drop any .json theme file into ~/.config/atlas/themes or import via 'atlas theme install'"),
@@ -1486,7 +1431,7 @@ impl AtlasView {
             )
             .child(
                 card()
-                    .child(section_header("BACKGROUND & BLUR"))
+                    .child(section_header("Background & blur"))
                     .child(setting_row("Blur Background", Some("Fluent acrylic translucency (toggles desktop blur)"), blur_switch, false))
                     .child(setting_row(
                         "Window Opacity",
@@ -1503,10 +1448,10 @@ impl AtlasView {
         let typography_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child({
                 let mut typo_card = card()
-                    .child(section_header("TYPOGRAPHY"))
+                    .child(section_header("Typography"))
                     .child(setting_row("Active Typeface", Some("Click to choose an installed monospace font"), font_ctrl, !is_font_open));
                 if is_font_open {
                     typo_card = typo_card.child(font_grid);
@@ -1517,7 +1462,7 @@ impl AtlasView {
             })
             .child(
                 card()
-                    .child(section_header("TERMINAL CARET"))
+                    .child(section_header("Terminal caret"))
                     .child(setting_row("Caret Shape", Some("Visual style of input focus cursor"), cursor_shape_ctrl, false))
                     .child(setting_row("Smooth Cursor Glide", Some("Snappy hardware-accelerated spring glide between cells"), smooth_cursor_ctrl, false))
                     .child(setting_row("Breathing Animation", Some("Smooth cursor pulse when idle"), cursor_blink_ctrl, false))
@@ -1588,10 +1533,10 @@ impl AtlasView {
         let window_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(
                 card()
-                    .child(section_header("NAVIGATION & TABS"))
+                    .child(section_header("Navigation & tabs"))
                     .child(setting_row(
                         "Tab Bar Layout",
                         Some("In Borderless mode, use Show Top Bar under Shortcuts"),
@@ -1601,7 +1546,7 @@ impl AtlasView {
             )
             .child(
                 card()
-                    .child(section_header("TILING & SPLITS"))
+                    .child(section_header("Pane layout"))
                     .child(setting_row(
                         "Split Window Gaps",
                         Some("Hyprland-style pane gaps (0px = seamless full-bleed, 6px = default)"),
@@ -1611,7 +1556,7 @@ impl AtlasView {
             )
             .child(
                 card()
-                    .child(section_header("DEVELOPER & EDITOR"))
+                    .child(section_header("Editor"))
                     .child(setting_row(
                         "Default Code Editor",
                         Some("Application used when you Ctrl+Click a file path."),
@@ -1625,17 +1570,17 @@ impl AtlasView {
         let scrolling_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(
                 card()
-                    .child(section_header("SCROLL SENSITIVITY & PHYSICS"))
+                    .child(section_header("Scroll behavior"))
                     .child(setting_row("Scrollbar Visibility", Some("Choose whether the scrollbar is always visible, fades out automatically when idle, or hidden"), scrollbar_mode_ctrl, false))
                     .child(setting_row("Scroll Speed Multiplier", Some("Controls lines scrolled per mouse wheel notch. Balanced (1.0x) eliminates runaway speed"), scroll_speed_ctrl, false))
                     .child(setting_row("Scrollback History", Some("Maximum stored buffer lines per pane"), scroll_ctrl, true)),
             )
             .child(
                 card()
-                    .child(section_header("SELECTION & BUFFER"))
+                    .child(section_header("Selection & buffer"))
                     .child(setting_row("Copy on Select", Some("Automatically copy selected terminal text to clipboard"), copy_on_select_ctrl, false))
                     .child(setting_row("Scroll to Bottom on Key Input", Some("Immediately restore prompt view when typing while scrolled up in buffer"), scroll_to_bottom_ctrl, true)),
             );
@@ -1867,19 +1812,19 @@ impl AtlasView {
         } else {
             match explorer.status {
                 Some(ExplorerStatus::Available) => (
-                    "Installs Open in Atlas+ for folders. Administrator approval may be required to trust the Atlas+ extension certificate on this computer.",
+                    "Installs the Explorer extension for files and folders. Administrator approval may be required to trust its certificate.",
                     pill_button("Install".into(), 390, false, theme,
                         |view, cx| view.manage_explorer_integration(ExplorerAction::Install, cx), cx),
                 ),
                 Some(ExplorerStatus::Installed) => (
-                    "Installed. If Windows has an App extensions page, open Menu Settings and turn on Atlas+ to show it in the main menu.",
-                    div().flex().items_center().gap(px(8.0))
-                        .child(pill_button("Menu Settings".into(), 391, false, theme,
+                    "Installed. On supported Windows versions, open Personalization → Context menu → App extensions and turn on Atlas+.",
+                    div().flex().flex_wrap().items_center().justify_end().gap(px(6.0))
+                        .child(pill_button("Personalization".into(), 391, false, theme,
                             |_view, cx| {
                                 cx.spawn(async move |this, cx| {
-                                    if let Err(error) = smol::unblock(explorer_integration::open_windows_settings).await {
+                                    if let Err(error) = smol::unblock(explorer_integration::open_windows_personalization).await {
                                         let _ = this.update(cx, |view, cx| {
-                                            view.show_update_toast(format!("Could not open Windows menu settings. {error}"), false, cx);
+                                            view.show_update_toast(format!("Could not open Windows Personalization. {error}"), false, cx);
                                         });
                                     }
                                 }).detach();
@@ -1907,41 +1852,87 @@ impl AtlasView {
         let general_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(
                 card()
-                    .child(section_header("STARTUP & WORKSPACE"))
+                    .child(section_header("Startup & workspace"))
                     .child(setting_row("Startup Mode", Some("Restore previous workspace state or open clean tab"), startup_ctrl, false))
                     .child(setting_row("Initial Directory", Some("Starting working location for new shells"), start_dir_ctrl, false))
                     .child(setting_row("Startup Fastfetch Banner", Some("Display zero-latency hardware specs card automatically when opening the terminal"), startup_banner_ctrl, true)),
             )
             .child(
                 card()
-                    .child(section_header("SAFETY & NOTIFICATIONS"))
+                    .child(section_header("Notifications"))
                     .child(setting_row("Notify on Long Commands", Some("Send native Windows notification when a task finishes while Atlas is unfocused"), notify_ctrl, false))
                     .child(setting_row("Alert Threshold", Some("Minimum running duration before triggering an alert"), threshold_ctrl, true)),
             )
             .when(cfg!(windows), |view| {
-                view.child(card()
-                    .child(section_header("WINDOWS INTEGRATION"))
-                    .child(setting_row("Explorer Context Menu", Some(explorer_description), explorer_control, explorer.error.is_none()))
+                let mut integration = card()
+                    .child(section_header("Windows integration"))
+                    .child(setting_row("Explorer Context Menu", Some(explorer_description), explorer_control, !matches!(explorer.status, Some(ExplorerStatus::Available | ExplorerStatus::Installed)) && explorer.error.is_none()))
                     .when_some(explorer.error.clone(), |card, error| {
                         card.child(div().px(px(16.0)).py(px(8.0)).text_size(px(12.0)).child(error))
-                    }))
+                    });
+                if matches!(explorer.status, Some(ExplorerStatus::Available | ExplorerStatus::Installed)) {
+                    for (index, target, title, description) in [
+                        (0, ExplorerTarget::Files, "File menu", "Start in the file’s containing folder and pass the file to the selected profile."),
+                        (1, ExplorerTarget::Folders, "Folder menu", "Open the selected folder or the current folder from its background."),
+                    ] {
+                        let choices = explorer.profiles.choices(target);
+                        let expanded = explorer.editing_profiles == Some(target);
+                        let label = match choices.len() {
+                            0 => "None selected".into(),
+                            1 => if choices[0].id == DEFAULT_PROFILE_ID { "Default profile".into() } else { choices[0].title.clone() },
+                            count => format!("{count} selected"),
+                        };
+                        let control = pill_button(label, 396 + index, expanded, theme,
+                            move |view, cx| {
+                                let explorer = &mut view.explorer_integration;
+                                explorer.editing_profiles = if explorer.editing_profiles == Some(target) { None } else { Some(target) };
+                                if let Some(preferences) = crate::explorer_menu::path().and_then(|path| crate::explorer_menu::load(&path).ok()) {
+                                    explorer.profiles = preferences;
+                                }
+                                cx.notify();
+                            }, cx);
+                        integration = integration.child(setting_row(title, Some(description), control, index == 1 && !expanded));
+                        if expanded {
+                            let mut profiles = vec![ExplorerChoice::default()];
+                            for launcher in self.user_profile.explorer_launchers() {
+                                if !profiles.iter().any(|profile| profile.id == launcher.id) {
+                                    profiles.push(ExplorerChoice { id: launcher.id, title: launcher.title.into() });
+                                }
+                            }
+                            for choice in choices {
+                                if !profiles.iter().any(|profile| profile.id == choice.id) {
+                                    profiles.push(choice.clone());
+                                }
+                            }
+                            let mut picker = div().flex().flex_wrap().gap(px(5.0)).px(px(ROW_INSET)).pb(px(10.0));
+                            for (index, choice) in profiles.into_iter().enumerate() {
+                                let selected = choices.iter().any(|item| item.id == choice.id);
+                                let title = if choice.id == DEFAULT_PROFILE_ID { "Default profile".into() } else { choice.title.clone() };
+                                picker = picker.child(pill_button(title, 40_000 + index, selected, theme,
+                                    move |view, cx| view.toggle_explorer_profile(target, &choice, cx), cx));
+                            }
+                            integration = integration.child(picker);
+                        }
+                    }
+                }
+                view.child(integration)
             })
             .child(
                 card()
-                    .child(section_header("RESET CONFIGURATION"))
+                    .child(section_header("Reset settings"))
                     .child(setting_row("Factory Settings", Some("Revert all appearance, shortcuts, and behavior options"), reset_defaults_btn, true)),
             );
 
         let updates_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(
                 card()
-                    .child(section_header("SOFTWARE UPDATES"))
+                    .child(section_header("Software updates"))
                     .child(setting_row(
                         "Installed Version",
                         Some("Currently running Atlas Terminal build"),
@@ -1967,7 +1958,7 @@ impl AtlasView {
             )
             .child({
                 let mut config_card = card()
-                    .child(section_header("CONFIGURATION & PROMPT FILES"))
+                    .child(section_header("Configuration & prompt files"))
                     .child(setting_row("Atlas Config (settings.json)", Some("Font family, opacity %, custom themes, and keybindings"), edit_settings_btn, false))
                     .child(setting_row("Atlas Environment Profile (profile.json)", Some("Detected shells, WSL distros, and dev/AI CLI tool paths (%APPDATA%\\AtlasTerminal)"), edit_profile_json_btn, false))
                     .child(setting_row("PowerShell Profile ($PROFILE)", Some("Custom prompt name, Oh-My-Posh / Starship prompt, startup script"), edit_profile_btn, false));
@@ -1994,9 +1985,9 @@ impl AtlasView {
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .min_h(px(40.0))
-                .px(px(16.0))
-                .py(px(6.0))
+                .min_h(px(36.0))
+                .px(px(ROW_INSET))
+                .py(px(5.0))
                 .border_b_1()
                 .border_color(theme.hairline)
         };
@@ -2172,7 +2163,7 @@ impl AtlasView {
             ACTION_PREV_THEME,
             ACTION_TOGGLE_DARK_LIGHT,
         ];
-        let mut tab_window_card = card().child(section_header("TABS & WINDOW"));
+        let mut tab_window_card = card().child(section_header("Tabs & window"));
         for (i, &act) in tab_window_actions.iter().enumerate() {
             tab_window_card = tab_window_card.child(render_shortcut_row(100 + i, act));
         }
@@ -2194,7 +2185,7 @@ impl AtlasView {
                 )
         };
 
-        let mut built_in_card = card().child(section_header("BUILT-IN TILING SHORTCUTS"));
+        let mut built_in_card = card().child(section_header("Built-in tiling shortcuts"));
         let built_in_list = [
             ("Toggle Split Layout", "Alt+Space"),
             ("Focus Pane Above / Below", "Alt+Up / Alt+Down (or Alt+K / Alt+J)"),
@@ -2211,7 +2202,7 @@ impl AtlasView {
             ACTION_FOCUS_PREV_PANE,
             ACTION_TOGGLE_MAXIMIZE,
         ];
-        let mut split_pane_card = card().child(section_header("SPLIT PANES"));
+        let mut split_pane_card = card().child(section_header("Split panes"));
         for (i, &act) in split_actions.iter().enumerate() {
             split_pane_card = split_pane_card.child(render_shortcut_row(200 + i, act));
         }
@@ -2223,7 +2214,7 @@ impl AtlasView {
             ACTION_SCROLL_TO_BOTTOM,
             ACTION_CLEAR_SCROLLBACK,
         ];
-        let mut scroll_card = card().child(section_header("SCROLLING & BUFFER"));
+        let mut scroll_card = card().child(section_header("Scrolling & buffer"));
         for (i, &act) in scroll_actions.iter().enumerate() {
             scroll_card = scroll_card.child(render_shortcut_row(300 + i, act));
         }
@@ -2234,7 +2225,7 @@ impl AtlasView {
             ACTION_PASTE,
             ACTION_SELECT_ALL,
         ];
-        let mut text_card = card().child(section_header("TEXT & CLIPBOARD"));
+        let mut text_card = card().child(section_header("Text & clipboard"));
         for (i, &act) in text_actions.iter().enumerate() {
             text_card = text_card.child(render_shortcut_row(400 + i, act));
         }
@@ -2245,7 +2236,7 @@ impl AtlasView {
             ACTION_ZOOM_RESET,
             ACTION_OPEN_URL_PICKER,
         ];
-        let mut zoom_card = card().child(section_header("VIEWPORT & ZOOM"));
+        let mut zoom_card = card().child(section_header("Viewport & zoom"));
         for (i, &act) in zoom_actions.iter().enumerate() {
             zoom_card = zoom_card.child(render_shortcut_row(500 + i, act));
         }
@@ -2253,7 +2244,7 @@ impl AtlasView {
         let shortcuts_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(
                 div()
                     .flex()
@@ -2266,26 +2257,26 @@ impl AtlasView {
                             .text_size(px(11.5))
                             .text_color(sc_desc)
                             .child("Click any key binding to record a new key combination. Press Esc to cancel."),
-                    )
-                    .child(pill_button(
-                        "Reset All Shortcuts".to_string(),
-                        299,
-                        false,
-                        theme,
-                        |view, cx| {
-                            view.app_settings.shortcuts = default_shortcuts();
-                            view.sync_and_save_settings();
-                            cx.notify();
-                        },
-                        cx,
-                    )),
+                    ),
             )
             .child(tab_window_card)
             .child(built_in_card)
             .child(split_pane_card)
             .child(scroll_card)
             .child(text_card)
-            .child(zoom_card);
+            .child(zoom_card)
+            .child(pill_button(
+                "Reset All Shortcuts".to_string(),
+                299,
+                false,
+                theme,
+                |view, cx| {
+                    view.app_settings.shortcuts = default_shortcuts();
+                    view.sync_and_save_settings();
+                    cx.notify();
+                },
+                cx,
+            ));
 
         // ==========================================
         // --- Tab 4: Tools & Satellites Tab ---
@@ -2389,7 +2380,7 @@ impl AtlasView {
             .into_any_element();
 
         let tools_overview_card = card()
-            .child(section_header("CLI ARCHITECTURE & RUNTIME"))
+            .child(section_header("Command-line interface"))
             .child(setting_row(
                 "Satellite Status",
                 Some("Zero-overhead companion tools compiled directly into the core Atlas binary"),
@@ -2410,7 +2401,7 @@ impl AtlasView {
             ));
 
         let system_tools_card = card()
-            .child(section_header("SYSTEM TOOLS"))
+            .child(section_header("System tools"))
             .child(setting_row(
                 "System & Architecture Specs",
                 Some("Detailed system, GPU backend, memory & build specifications"),
@@ -2461,7 +2452,7 @@ impl AtlasView {
             ));
 
         let dev_tools_card = card()
-            .child(section_header("DEVELOPER PRODUCTIVITY TOOLS"))
+            .child(section_header("Developer tools"))
             .child(setting_row(
                 "Port Inspector & Killer",
                 Some("Inspect listening TCP ports or kill processes instantly (atlas port kill <port>)"),
@@ -2512,7 +2503,7 @@ impl AtlasView {
             ));
 
         let visual_tools_card = card()
-            .child(section_header("VISUAL SATELLITES"))
+            .child(section_header("Visual tools"))
             .child(setting_row(
                 "Inline Image Satellite",
                 Some("GPU-accelerated OSC 1337 image rendering with 24-bit half-block fallback"),
@@ -2533,7 +2524,7 @@ impl AtlasView {
             ));
 
         let net_tools_card = card()
-            .child(section_header("NETWORKING & CONNECTIVITY TOOLS"))
+            .child(section_header("Networking"))
             .child(setting_row(
                 "Network Connectivity Hub",
                 Some("Overview of network status, cloud connectivity health & quick utilities"),
@@ -2566,7 +2557,7 @@ impl AtlasView {
             ));
 
         let security_privacy_card = card()
-            .child(section_header("SECURITY & DATA PRIVACY PROTOCOLS"))
+            .child(section_header("Security & privacy"))
             .child(setting_row(
                 "Strict Localhost-First Sandboxing",
                 Some("atlas serve binds to 127.0.0.1 by default. Local network exposure (0.0.0.0) requires explicit '--lan' opt-in."),
@@ -2639,7 +2630,7 @@ impl AtlasView {
             let mut groups = div()
                 .flex()
                 .flex_col()
-                .gap(px(16.0))
+                .gap(px(SECTION_GAP))
                 .child(card()
                     .child(setting_row(
                         "Scan on startup",
@@ -2658,33 +2649,63 @@ impl AtlasView {
             for (index, (kind, title, add_label, empty)) in [
                 (LauncherKind::Shell, "Shells", Some("Add Shell…"), "No shells detected."),
                 (LauncherKind::Distro, "WSL Distributions", None, "No WSL distributions registered."),
-                (LauncherKind::Ssh, "SSH Hosts", None, "No named hosts found in the selected SSH config."),
                 (LauncherKind::Tool, "Tools", Some("Add Tool…"), "No tools detected or added."),
+                (LauncherKind::Ssh, "SSH Hosts", None, "No named hosts found in the selected SSH config."),
             ].into_iter().enumerate() {
                 let launchers = self.user_profile.managed_launchers(kind);
                 let add = add_label.map(|label| pill_button(
                     label.into(), 8001 + index, false, theme,
                     move |_, cx| Self::pick_manual_launcher(kind, cx), cx,
                 ));
+                let group_hidden = self.user_profile.is_group_hidden(kind);
                 let group_visibility = (kind != LauncherKind::Shell).then(|| {
-                    let hidden = self.user_profile.is_group_hidden(kind);
-                    pill_button(
-                        if hidden { "Show group" } else { "Hide group" }.into(),
-                        8020 + index, false, theme,
-                        move |view, cx| {
-                            if let Err(err) = view.user_profile.set_group_hidden(kind, !hidden) {
-                                view.show_update_toast(format!("Could not update group visibility. {err}"), false, cx);
-                            }
-                            cx.notify();
-                        },
-                        cx,
-                    )
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(toggle_pill(
+                            8020 + index,
+                            !group_hidden,
+                            theme,
+                            move |view, cx| {
+                                let next_hidden = !view.user_profile.is_group_hidden(kind);
+                                if let Err(err) = view.user_profile.set_group_hidden(kind, next_hidden) {
+                                    view.show_update_toast(format!("Could not update group visibility. {err}"), false, cx);
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
                 });
                 let mut group = card().child(
-                    div().flex().items_center().justify_between().pr(px(14.0))
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .py(px(2.0))
+                        .pr(px(ROW_INSET))
                         .child(section_header(title))
-                        .child(div().flex().gap(px(6.0)).children(group_visibility).children(add))
+                        .child(
+                            div()
+                                .ml_auto()
+                                .pl(px(ROW_INSET))
+                                .py(px(4.0))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .children(add)
+                                .children(group_visibility),
+                        ),
                 );
+                let mut group_body = div()
+                    .flex()
+                    .flex_col()
+                    .w(relative(1.0))
+                    .min_w(px(0.0))
+                    .when(group_hidden, |body| body.opacity(0.55));
                 if kind == LauncherKind::Ssh {
                     let config_path = self.app_settings.ssh_config_path.as_ref();
                     let choose = pill_button(
@@ -2697,27 +2718,47 @@ impl AtlasView {
                     let path = config_path.map_or_else(
                         || "~/.ssh/config".to_owned(), |path| path.to_string_lossy().into_owned(),
                     );
-                    group = group.child(
-                        div().flex().items_center().gap(px(12.0)).px(px(20.0)).pb(px(12.0))
-                            .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(3.0))
-                                .child(div().text_size(px(14.0)).text_color(sc_label).child("SSH config"))
-                                .child(div().truncate().text_size(px(12.0)).text_color(sc_desc).child(path)))
-                            .child(div().flex().flex_none().gap(px(6.0)).child(choose).children(reset)),
+                    group_body = group_body.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(10.0))
+                            .gap_y(px(4.0))
+                            .px(px(ROW_INSET))
+                            .py(px(3.0))
+                            .child(
+                                div()
+                                    .flex_basis(px(140.0))
+                                    .flex_grow()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.0))
+                                    .child(div().flex_none().text_color(sc_label).child("SSH config"))
+                                    .child(div().flex_1().min_w(px(0.0)).truncate().text_color(sc_desc).child(path)),
+                            )
+                            .child(
+                                div().ml_auto().flex_none().flex().items_center()
+                                    .gap(px(4.0)).child(choose).children(reset),
+                            ),
                     );
                 }
                 if launchers.is_empty() {
-                    group = group.child(
-                        div().px(px(20.0)).pb(px(14.0)).text_size(px(12.0))
+                    group_body = group_body.child(
+                        div().px(px(ROW_INSET)).pb(px(10.0)).text_size(px(12.0))
                             .text_color(sc_desc).child(empty)
                     );
                 }
                 let count = launchers.len();
                 for (index, launcher) in launchers.into_iter().enumerate() {
-                    group = group.child(self.render_profile_row(
+                    group_body = group_body.child(self.render_profile_row(
                         kind, launcher, &default_profile, row, (index > 0, index + 1 < count), theme, cx,
                     ));
                     row += 1;
                 }
+                group = group.child(group_body);
                 groups = groups.child(group);
             }
             groups.into_any_element()
@@ -2726,7 +2767,7 @@ impl AtlasView {
         let tools_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(tools_overview_card)
             .child(security_privacy_card)
             .child(system_tools_card)
@@ -2751,7 +2792,7 @@ impl AtlasView {
         );
 
         let pixel_master_card = card()
-            .child(section_header("TOP BAR COMPANION"))
+            .child(section_header("Top bar companion"))
             .child(setting_row(
                 "Enable Pixel Art Companion",
                 Some("Renders a live animated pixel companion widget in the top header bar beside Search"),
@@ -3398,7 +3439,7 @@ impl AtlasView {
         );
 
         let pixel_controls_card = card()
-            .child(section_header("KINEMATICS & COLOR TUNING"))
+            .child(section_header("Animation & color"))
             .child(setting_row(
                 "Animation Frame Rate",
                 Some("Static (still icon), Calm (2 FPS), Smooth (4 FPS), or Dynamic (8 FPS)"),
@@ -3421,7 +3462,7 @@ impl AtlasView {
         let pixel_art_view = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SECTION_GAP))
             .child(pixel_master_card)
             .child(
                 card()
@@ -3431,7 +3472,7 @@ impl AtlasView {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(section_header("ANIMATED PRESET LIBRARY"))
+                            .child(section_header("Animated presets"))
                             .child(
                                 div()
                                     .px(px(6.0))
@@ -3454,9 +3495,6 @@ impl AtlasView {
         // ==========================================
         // --- Body / Content Framing ---
         // ==========================================
-
-        let is_searching = !self.settings_search_query.trim().is_empty();
-        let search_query_lower = self.settings_search_query.trim().to_ascii_lowercase();
 
         let content_body: AnyElement = if is_searching {
             let searchable_items: &[(&'static str, &'static str, SettingsTab, &'static str)] = &[
@@ -3482,13 +3520,13 @@ impl AtlasView {
                 ("Scan on startup", "Profiles", SettingsTab::Profiles, "Control automatic environment discovery for shells, WSL distributions, and tools"),
                 ("Manage Shells", "Profiles", SettingsTab::Profiles, "Add custom shells and show or hide shells in launch menus"),
                 ("Manage WSL Distributions", "Profiles", SettingsTab::Profiles, "Show, hide, or set an installed Linux distribution as the default"),
+                ("Manage Tools", "Profiles", SettingsTab::Profiles, "Add, hide, or show programs in the terminal launch menu"),
                 ("Manage SSH Hosts", "Profiles", SettingsTab::Profiles, "Choose the OpenSSH configuration file or hide the SSH group"),
                 ("Initial Directory", "General", SettingsTab::General, "Starting directory for freshly opened shells"),
                 ("Startup Fastfetch Banner", "General", SettingsTab::General, "Hardware specs card automatically displayed on startup"),
                 ("Explorer Context Menu", "General", SettingsTab::General, "Install or remove Open in Atlas+ in Windows 11 File Explorer"),
                 ("Confirm Process Exit", "General", SettingsTab::General, "Warn before closing tabs running foreground processes"),
                 ("Notify on Long Commands", "General", SettingsTab::General, "Trigger notification island when a background task finishes"),
-                ("Manage Tools", "Profiles", SettingsTab::Profiles, "Add, hide, or show programs in the terminal launch menu"),
                 ("Atlas Jump (z)", "Tools & Satellites", SettingsTab::Tools, "Frecency directory memory & ghost-text inline path suggestions"),
                 ("Atlas Serve (http)", "Tools & Satellites", SettingsTab::Tools, "Zero-dependency static HTTP file server with QR handoff"),
                 ("Atlas Hash (crypto)", "Tools & Satellites", SettingsTab::Tools, "Fast SHA-256 and MD5 checksums, Base64 & URL encoding"),
@@ -3560,7 +3598,9 @@ impl AtlasView {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .p(px(16.0))
+                        .gap(px(12.0))
+                        .px(px(ROW_INSET))
+                        .py(px(9.0))
                         .rounded(px(8.0))
                         .bg(theme.elevated_bg)
                         .border_1()
@@ -3569,31 +3609,27 @@ impl AtlasView {
                         .hover(move |s| s.bg(theme.card_hover).border_color(theme.accent))
                         .child(
                             div()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(2.0))
                                 .child(
                                     div()
                                         .flex()
-                                        .flex_row()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(
                                             div()
-                                                .text_size(px(14.0))
+                                                .text_size(px(13.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(sc_label)
                                                 .child(*name)
                                         )
                                         .child(
                                             div()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(theme.soft_bg)
                                                 .text_size(px(11.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.accent)
+                                                .text_color(sc_desc)
                                                 .child(*cat)
                                         )
                                 )
@@ -3604,19 +3640,10 @@ impl AtlasView {
                                         .child(*desc)
                                 )
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(12.0))
-                                .text_color(theme.accent)
-                                .child("Go to setting")
-                                .child(icons::icon(icons::ARROW_RIGHT).size(px(12.0)).text_color(theme.accent))
-                        )
+                        .child(icons::icon(icons::ARROW_RIGHT).size(px(13.0)).text_color(theme.accent))
                         .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                             view.settings_tab = target_tab;
+                            view.reveal_settings_category();
                             view.settings_search_query.clear();
                             view.settings_search_active = false;
                             view.settings_scroll_pos = 0.0;
@@ -3651,57 +3678,6 @@ impl AtlasView {
                 .slide_up(ElementId::named_usize("settings-tab-pane", self.settings_tab as usize))
                 .into_any_element()
         };
-
-        let content_header = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .mb(px(22.0))
-            .child(
-                div()
-                    .text_size(px(22.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(sc_title)
-                    .child(if is_searching {
-                        format!("Search Results for \"{}\"", self.settings_search_query)
-                    } else {
-                        match self.settings_tab {
-                            SettingsTab::About => "About".to_string(),
-                            SettingsTab::General => "General Preferences".to_string(),
-                            SettingsTab::Profiles => "Launch Profiles".to_string(),
-                            SettingsTab::Appearance => "Appearance & Blur".to_string(),
-                            SettingsTab::Typography => "Font & Caret".to_string(),
-                            SettingsTab::Scrolling => "Scrolling & Mouse".to_string(),
-                            SettingsTab::Window => "Window & Splits".to_string(),
-                            SettingsTab::Tools => "Tools & Satellites".to_string(),
-                            SettingsTab::PixelArt => "Pixel Art Companion [BETA]".to_string(),
-                            SettingsTab::Shortcuts => "Keyboard Shortcuts".to_string(),
-                            SettingsTab::Updates => "Updates & Config".to_string(),
-                        }
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(sc_desc)
-                    .child(if is_searching {
-                        "Click any matching item to jump directly to its category.".to_string()
-                    } else {
-                        match self.settings_tab {
-                            SettingsTab::About => "Version, architecture, and project details for Atlas+.".to_string(),
-                            SettingsTab::General => "Configure startup behavior, working directory, and notifications.".to_string(),
-                            SettingsTab::Profiles => "Manage what appears in launch menus and opens in new tabs.".to_string(),
-                            SettingsTab::Appearance => "Fluent acrylic glass translucency, color mode, and curated terminal themes.".to_string(),
-                            SettingsTab::Typography => "Monospace typeface rendering, vertical cell line height, and smooth cursor glide.".to_string(),
-                            SettingsTab::Scrolling => "Control scroll velocity, eliminate runaway acceleration, and manage clipboard buffers.".to_string(),
-                            SettingsTab::Window => "Tab bar position, tiling split gaps, and window framing.".to_string(),
-                            SettingsTab::Tools => "Zero-dependency developer companions and CLI satellites.".to_string(),
-                            SettingsTab::PixelArt => "Minimalist pixel companions and artist-made animated GIF / PNG sprites.".to_string(),
-                            SettingsTab::Shortcuts => "Review native navigation keystrokes or record custom keybindings.".to_string(),
-                            SettingsTab::Updates => "Startup update checks and configuration files.".to_string(),
-                        }
-                    }),
-            );
 
         // Compute settings scrollbar geometry from settings_scroll_handle
         let bounds = self.settings_scroll_handle.bounds();
@@ -3746,8 +3722,6 @@ impl AtlasView {
                 rgba(0x00000066) // 0.40 black on light sheet
             };
 
-            let track_origin_y = f32::from(bounds.origin.y);
-
             Some(
                 div()
                     .id(ElementId::named_usize("settings-scrollbar-track", 0))
@@ -3765,32 +3739,6 @@ impl AtlasView {
                             cx.notify();
                         }
                     }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
-                            let my = f32::from(event.position.y);
-                            let thumb_screen_top = track_origin_y + thumb_top;
-                            let thumb_screen_bottom = thumb_screen_top + thumb_h;
-
-                            if my < thumb_screen_top {
-                                let new_top = (current_scroll_top - viewport_h * 0.85).max(0.0);
-                                view.settings_scroll_handle.set_offset(point(px(0.0), px(-new_top)));
-                            } else if my > thumb_screen_bottom {
-                                let new_top = (current_scroll_top + viewport_h * 0.85).min(max_scroll);
-                                view.settings_scroll_handle.set_offset(point(px(0.0), px(-new_top)));
-                            } else {
-                                view.settings_scrollbar_drag = Some(crate::view::SettingsScrollbarDragState {
-                                    start_mouse_y: my,
-                                    start_scroll_top: current_scroll_top,
-                                    travel_space,
-                                    max_scroll,
-                                });
-                            }
-                            view.settings_scrollbar_opacity = 1.0;
-                            view.settings_last_scroll_time = std::time::Instant::now();
-                            cx.notify();
-                        }),
-                    )
                     .child(
                         div()
                             .id(ElementId::named_usize("settings-scrollbar-thumb", 0))
@@ -3805,7 +3753,21 @@ impl AtlasView {
                             } else {
                                 thumb_base
                             })
-                            .hover(move |s| s.w(px(8.0)).bg(theme.accent)),
+                            .hover(move |s| s.w(px(8.0)).bg(theme.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
+                                    view.settings_scrollbar_drag = Some(crate::view::SettingsScrollbarDragState {
+                                        start_mouse_y: f32::from(event.position.y),
+                                        start_scroll_top: current_scroll_top,
+                                        travel_space,
+                                        max_scroll,
+                                    });
+                                    view.settings_scrollbar_opacity = 1.0;
+                                    view.settings_last_scroll_time = std::time::Instant::now();
+                                    cx.notify();
+                                }),
+                            ),
                     ),
             )
         } else {
@@ -3825,15 +3787,14 @@ impl AtlasView {
                 view.settings_last_scroll_time = std::time::Instant::now();
                 cx.notify();
             }))
-            .p(px(28.0))
-            .pb(px(88.0))
+            .p(px(16.0))
+            .pb(px(24.0))
             .child(
                 div()
                     .w(relative(1.0))
                     .max_w(px(880.0))
                     .min_w(px(0.0))
                     .mx_auto()
-                    .child(content_header)
                     .child(content_body),
             );
 
@@ -4116,24 +4077,8 @@ mod tests {
 
     #[test]
     fn test_settings_tab_order_and_general_landing() {
-        let nav_items = [
-            (SettingsTab::General, "General"),
-            (SettingsTab::Profiles, "Profiles"),
-            (SettingsTab::Appearance, "Appearance"),
-            (SettingsTab::Typography, "Typography"),
-            (SettingsTab::Scrolling, "Scrolling"),
-            (SettingsTab::Window, "Window"),
-            (SettingsTab::Tools, "Satellites"),
-            (SettingsTab::PixelArt, "Pixel Art"),
-            (SettingsTab::Shortcuts, "Shortcuts"),
-            (SettingsTab::Updates, "Updates"),
-            (SettingsTab::About, "About"),
-        ];
-
-        // Ensure General is the primary landing tab
-        assert_eq!(nav_items.first().unwrap().0, SettingsTab::General);
-        // Ensure What's New is positioned at the end
-        assert_eq!(nav_items.last().unwrap().0, SettingsTab::About);
+        assert_eq!(SETTINGS_CATEGORIES.first().unwrap().0, SettingsTab::General);
+        assert_eq!(SETTINGS_CATEGORIES.last().unwrap().0, SettingsTab::About);
     }
 
     #[test]

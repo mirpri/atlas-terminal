@@ -2,7 +2,6 @@ Third-party icon notices for Atlas+
 
 The UI uses selected Regular glyphs from Microsoft Fluent UI System Icons
 (@fluentui/svg-icons 1.1.347). https://github.com/microsoft/fluentui-system-icons
-The window control glyphs use thicker strokes.
 
 The PowerShell shell glyph is terminal-powershell from Microsoft Codicons,
 by Microsoft Corporation, licensed CC BY 4.0.

@@ -540,6 +540,13 @@ impl UserProfile {
         self.sort_launchers(kind, launchers)
     }
 
+    pub(crate) fn explorer_launchers(&self) -> impl Iterator<Item = Launcher<'_>> {
+        [LauncherKind::Shell, LauncherKind::Distro, LauncherKind::Tool]
+            .into_iter()
+            .flat_map(|kind| self.managed_launchers(kind))
+            .filter(|launcher| !launcher.is_manual || Path::new(launcher.path).is_file())
+    }
+
     pub fn menu_launchers(&self, kind: LauncherKind) -> impl Iterator<Item = Launcher<'_>> {
         let launchers = match kind {
             LauncherKind::Shell => self.shell_launchers().collect(),

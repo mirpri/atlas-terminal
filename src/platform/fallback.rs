@@ -20,6 +20,9 @@ pub fn begin_window_frame(_borderless: bool) {}
 pub(crate) fn window_move_resize() -> super::WindowMoveResize {
     super::WindowMoveResize::default()
 }
+pub(crate) fn pointer_over_window() -> bool {
+    false
+}
 pub fn set_window_title(_title: &str) {}
 pub fn send_desktop_notification(_title: &str, _message: &str) {}
 pub fn set_grid_snap_enabled(_enabled: bool) {}

@@ -6,7 +6,10 @@ use gpui::{
 use crate::icons;
 use crate::motion::Motion;
 use crate::theme::Theme;
+use crate::ui::overlay::caption_spacer;
 use super::AtlasView;
+
+pub(super) const COMPACT_WIDTH: f32 = 52.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarMode {
@@ -40,86 +43,94 @@ impl AtlasView {
         };
 
         let is_compact = sb_width < 100.0;
+        let tab_height = px(32.0);
+        let tab_gap = px(3.0);
+        let tab_list_padding = px(6.0);
+        let resize_handle_width = px(5.0);
+        let can_drag_window = !self.profile_menu
+            && !self.palette_open
+            && !self.rename_open
+            && self.pending_close_tab.is_none()
+            && !self.pending_close_window;
+
+        let header_button = |id: &'static str, glyph, size| {
+            div()
+                .id(id)
+                .flex_none()
+                .w(px(24.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .hover(move |style| style.bg(tb.card_hover))
+                .active(|style| style.opacity(0.75))
+                .cursor_pointer()
+                .child(icons::icon(glyph).size(px(size)).text_color(chrome_ink))
+        };
+        let cycle = header_button("sidebar-cycle", icons::SIDEBAR_LEFT, 15.0)
+            .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
+                view.cycle_sidebar_mode(cx);
+            }));
+        let new_tab = header_button("sidebar-new-tab", icons::PLUS, 14.0)
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                let profile = view.get_default_profile();
+                view.new_tab(profile, cx);
+                window.focus(&view.focus);
+            }));
+        let menu_bg = if self.profile_menu { tb.card_hover } else { rgba(0x00000000) };
+        let new_tab = new_tab.when(is_compact, |button| {
+            button.bg(menu_bg).on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _: &MouseDownEvent, _window, cx| {
+                    view.toggle_profile_menu(cx);
+                }),
+            )
+        });
+        let header = div()
+            .flex_none()
+            .h(px(if zoomed { 36.0 } else { 32.0 }))
+            .pt(px(if zoomed { 4.0 } else { 0.0 }))
+            .pl(px(2.0))
+            .pr(px(if is_compact { 2.0 } else { 6.0 }))
+            .flex()
+            .items_center()
+            .gap(px(if is_compact { 0.0 } else { 2.0 }))
+            .child(cycle)
+            .when(!is_compact, |row| {
+                row.child(div().flex_1().h_full().flex().when(can_drag_window, |spacer| {
+                    spacer.child(caption_spacer(2))
+                }))
+            })
+            .child(new_tab)
+            .when(!is_compact, |row| {
+                row.child(
+                    header_button("sidebar-profile-menu", icons::CHEVRON_DOWN, 12.0)
+                        .bg(menu_bg)
+                        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                            view.toggle_profile_menu(cx);
+                            window.focus(&view.focus);
+                        })),
+                )
+            });
 
         // =========================================================================
         // 1. COMPACT MODE (Icon Rail — 52px slim dock)
         // =========================================================================
         if is_compact {
-            let sb_header_h = if zoomed { px(36.0) } else { px(32.0) };
-            let sb_header_pt = if zoomed { px(4.0) } else { px(0.0) };
-
-            // Sidebar cycle button at top of rail (Compact -> Expanded -> Hidden)
-            let header = div()
-                .h(sb_header_h)
-                .pt(sb_header_pt)
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_b_1()
-                .border_color(tb.hairline)
-                .child(
-                    div()
-                        .id(ElementId::named_usize("sidebar-compact-cycle-btn", 0))
-                        .w(relative(1.0))
-                        .h(relative(1.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(move |s| s.bg(tb.card_hover))
-                        .active(|s| s.opacity(0.75))
-                        .cursor_pointer()
-                        .child(
-                            icons::icon(icons::SIDEBAR_LEFT)
-                                .size(px(14.0))
-                                .text_color(tb.accent),
-                        )
-                        .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                            view.cycle_sidebar_mode(cx);
-                        })),
-                );
-
-            // New Tab button below cycle header (left-click default profile, right-click menu)
-            let new_tab_btn = div()
-                .h(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .id(ElementId::named_usize("sidebar-compact-new-tab", 0))
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
-                        .hover(move |s| s.bg(tb.card_hover))
-                        .active(|s| s.opacity(0.75))
-                        .cursor_pointer()
-                        .child(icons::icon(icons::PLUS).size(px(13.0)).text_color(tb.chrome_fg))
-                        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                            let prof = view.get_default_profile();
-                            view.new_tab(prof, cx);
-                            window.focus(&view.focus);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|view, _: &MouseDownEvent, _window, cx| {
-                                view.toggle_profile_menu(cx);
-                            }),
-                        ),
-                );
-
             // Icon tiles stack
             let mut tab_list = div()
+                .id(ElementId::named_usize("sidebar-compact-tab-list", 0))
                 .flex_1()
+                .min_h(px(0.0))
                 .w(relative(1.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(tab_gap)
                 .pl(px(8.0))
-                .py(px(4.0))
-                .overflow_hidden();
+                .pb(tab_list_padding)
+                .overflow_y_scroll()
+                .track_scroll(&self.sidebar_scroll_handle);
 
             let selected_tab = self.selected_tab();
             for tab in self.tab_entries() {
@@ -141,7 +152,8 @@ impl AtlasView {
                     .id(ElementId::named_usize("sidebar-compact-tab", key.element_index()))
                     .relative()
                     .w(relative(1.0))
-                    .h(px(36.0))
+                    .h(tab_height)
+                    .flex_none()
                     .pr(px(8.0))
                     .flex()
                     .items_center()
@@ -172,9 +184,7 @@ impl AtlasView {
                 }
 
                 tile = tile.child(
-                    icons::icon(icon)
-                        .size(px(16.0))
-                        .text_color(icon_color),
+                    icons::icon(icon).size(px(16.0)).text_color(icon_color),
                 );
 
                 // Quick close button badge on hover
@@ -214,67 +224,6 @@ impl AtlasView {
                 tab_list = tab_list.child(tile);
             }
 
-            // Compact Footer
-            let is_settings_active = self.settings_open;
-            let mut footer = div()
-                .h(px(42.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(4.0))
-                .border_t_1()
-                .border_color(tb.hairline);
-
-            if self.about_tab_open {
-                let is_wn_active = self.about_open;
-                footer = footer.child(
-                    div()
-                        .id(ElementId::named_usize("sidebar-compact-about", 0))
-                        .w(px(32.0))
-                        .h(px(32.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .bg(if is_wn_active { sheet_bg } else { rgba(0x00000000) })
-                        .hover(move |s| s.bg(if is_wn_active { sheet_bg } else { tb.card_hover }))
-                        .active(|s| s.opacity(0.8))
-                        .cursor_pointer()
-                        .child(
-                            icons::icon(icons::SPARKLE)
-                                .size(px(16.0))
-                                .text_color(if is_wn_active { tb.accent } else { chrome_ink }),
-                        )
-                        .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                            view.open_about(cx);
-                        })),
-                );
-            }
-
-            footer = footer.child(
-                div()
-                    .id(ElementId::named_usize("sidebar-compact-settings", 0))
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .bg(if is_settings_active { sheet_bg } else { rgba(0x00000000) })
-                    .hover(move |s| s.bg(if is_settings_active { sheet_bg } else { tb.card_hover }))
-                    .active(|s| s.opacity(0.8))
-                    .cursor_pointer()
-                    .child(
-                        icons::icon(icons::SETTINGS)
-                            .size(px(16.0))
-                            .text_color(if is_settings_active { tb.accent } else { chrome_ink }),
-                    )
-                    .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                        view.open_settings_tab(window, cx);
-                    })),
-            );
-
             return div()
                 .id(ElementId::named_usize("vertical-sidebar-panel", 0))
                 .flex()
@@ -287,126 +236,28 @@ impl AtlasView {
                 .overflow_hidden()
                 .bg(sidebar_bg)
                 .child(header)
-                .child(new_tab_btn)
-                .child(tab_list)
-                .child(footer);
+                .child(
+                    div().h(tab_list_padding).flex_none().flex().when(can_drag_window, |spacer| {
+                        spacer.child(caption_spacer(2))
+                    }),
+                )
+                .child(tab_list.when(can_drag_window, |list| list.child(caption_spacer(3))));
         }
 
         // =========================================================================
         // 2. EXPANDED MODE (Full Workspace Sidebar with Titles and Resize Handle)
         // =========================================================================
-        let is_menu_open = self.profile_menu;
-
-        let plus_btn = div()
-            .id(ElementId::named_usize("sidebar-new-tab-btn", 0))
-            .w(px(26.0))
-            .h(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .hover(move |s| s.bg(tb.card_hover))
-            .active(|s| s.opacity(0.75))
-            .cursor_pointer()
-            .child(icons::icon(icons::PLUS).size(px(14.0)).text_color(tb.chrome_fg_active))
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                let prof = view.get_default_profile();
-                view.new_tab(prof, cx);
-                window.focus(&view.focus);
-            }));
-
-        let chevron_btn = div()
-            .id(ElementId::named_usize("sidebar-chevron-btn", 0))
-            .w(px(20.0))
-            .h(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .bg(if is_menu_open { tb.card_hover } else { rgba(0x00000000) })
-            .hover(move |s| s.bg(tb.card_hover))
-            .active(|s| s.opacity(0.75))
-            .cursor_pointer()
-            .child(icons::icon(icons::CHEVRON_DOWN).size(px(12.0)).text_color(tb.chrome_fg_active))
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                view.toggle_profile_menu(cx);
-                window.focus(&view.focus);
-            }));
-
-        let new_tab_capsule = div()
-            .id(ElementId::named_usize("sidebar-launch-capsule", 0))
-            .h(px(26.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .child(plus_btn)
-            .child(chevron_btn);
-
-        let sb_header_h = if zoomed { px(36.0) } else { px(32.0) };
-        let sb_header_pt = if zoomed { px(4.0) } else { px(0.0) };
-
-        let header = div()
-            .h(sb_header_h)
-            .pt(sb_header_pt)
-            .pr(px(10.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(tb.hairline)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id(ElementId::named_usize("sidebar-expanded-cycle-btn", 0))
-                            .w(px(36.0))
-                            .h(relative(1.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(tb.card_hover))
-                            .active(|s| s.opacity(0.75))
-                            .cursor_pointer()
-                            .child(
-                                icons::icon(icons::SIDEBAR_LEFT)
-                                    .size(px(15.0))
-                                    .text_color(tb.accent),
-                            )
-                            .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                                view.cycle_sidebar_mode(cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(tb.faint_fg)
-                            .child("TABS"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .h(relative(1.0))
-                    .flex()
-                    .child(crate::ui::overlay::caption_spacer(2)),
-            )
-            .child(new_tab_capsule);
-
         let mut tab_list = div()
+            .id(ElementId::named_usize("sidebar-tab-list", 0))
             .flex_1()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(0.0))
             .pl(px(6.0))
-            .py(px(6.0))
-            .overflow_hidden();
+            .py(tab_list_padding)
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll_handle);
         let mut prev_active = true;
 
         let selected_tab = self.selected_tab();
@@ -422,9 +273,11 @@ impl AtlasView {
                 tab_list = tab_list.child(
                     div()
                         .w(relative(1.0))
-                        .h(px(1.0))
+                        .h(tab_gap)
+                        .flex_none()
                         .px(px(8.0))
-                        .my(px(1.0))
+                        .flex()
+                        .items_center()
                         .child(
                             div()
                                 .w(relative(1.0))
@@ -445,8 +298,9 @@ impl AtlasView {
 
             let mut tab_row = div()
                 .id(ElementId::named_usize("sidebar-tab-row", key.element_index()))
-                .h(px(32.0))
+                .h(tab_height)
                 .w(relative(1.0))
+                .flex_none()
                 .pl(px(10.0))
                 .pr(px(8.0))
                 .flex()
@@ -561,116 +415,6 @@ impl AtlasView {
             tab_list = tab_list.child(row_element);
         }
 
-        // Footer with Settings and What's New items
-        let is_settings_active = self.settings_open;
-        let footer_pill_bg = if is_settings_active { sheet_bg } else { rgba(0x00000000) };
-        let footer_icon_color = if is_settings_active { tb.accent } else { chrome_ink };
-
-        let mut footer = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .p(px(6.0))
-            .border_t_1()
-            .border_color(tb.hairline);
-
-        if self.about_tab_open {
-            let is_wn_active = self.about_open;
-            let wn_pill_bg = if is_wn_active { sheet_bg } else { rgba(0x00000000) };
-            let wn_icon_color = if is_wn_active { tb.accent } else { chrome_ink };
-
-            footer = footer.child(
-                div()
-                    .id(ElementId::named_usize("sidebar-about-btn", 0))
-                    .h(px(30.0))
-                    .w(relative(1.0))
-                    .px(px(8.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(6.0))
-                    .bg(wn_pill_bg)
-                    .text_color(if is_wn_active { tb.chrome_fg_active } else { chrome_ink })
-                    .hover(move |s| s.bg(if is_wn_active { sheet_bg } else { tb.card_hover }).text_color(tb.chrome_fg_active))
-                    .active(|s| s.opacity(0.8))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                icons::icon(icons::SPARKLE)
-                                    .size(px(15.0))
-                                    .text_color(wn_icon_color),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .child("About"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::named_usize("sidebar-close-about", 0))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.0))
-                            .hover(move |s| s.bg(tb.card_hover))
-                            .child(
-                                icons::icon(icons::CLOSE)
-                                    .size(px(10.0))
-                                    .text_color(tb.faint_fg),
-                            )
-                            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                view.close_about(window, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
-                        view.open_about(cx);
-                    })),
-            );
-        }
-
-        footer = footer.child(
-            div()
-                .id(ElementId::named_usize("sidebar-settings-btn", 0))
-                .h(px(30.0))
-                .w(relative(1.0))
-                .px(px(8.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .rounded(px(6.0))
-                .bg(footer_pill_bg)
-                .text_color(if is_settings_active { tb.chrome_fg_active } else { chrome_ink })
-                .hover(move |s| s.bg(if is_settings_active { sheet_bg } else { tb.card_hover }).text_color(tb.chrome_fg_active))
-                .active(|s| s.opacity(0.8))
-                .cursor_pointer()
-                .child(
-                    icons::icon(icons::SETTINGS)
-                        .size(px(15.0))
-                        .text_color(footer_icon_color),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::NORMAL)
-                        .child("Settings"),
-                )
-                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                    view.open_settings_tab(window, cx);
-                })),
-        );
-
         // Interactive right-edge resize handle
         let resize_handle = div()
             .id(ElementId::named_usize("sidebar-resize-handle", 0))
@@ -678,7 +422,7 @@ impl AtlasView {
             .top_0()
             .bottom_0()
             .right_0()
-            .w(px(5.0))
+            .w(resize_handle_width)
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -701,8 +445,12 @@ impl AtlasView {
             .overflow_hidden()
             .bg(sidebar_bg)
             .child(header)
-            .child(tab_list)
-            .child(footer)
+            .child(tab_list.when(can_drag_window, |list| {
+                list.child(
+                    div().flex_1().min_h(px(0.0)).pr(resize_handle_width).flex()
+                        .child(caption_spacer(3)),
+                )
+            }))
             .child(resize_handle)
     }
 }

@@ -10,6 +10,8 @@ use crate::icons;
 use crate::theme::Theme;
 use crate::view::AtlasView;
 
+const CONTROL_HEIGHT: f32 = 28.0;
+
 fn is_dark(theme: &Theme) -> bool {
     let lum = 0.2126 * theme.elevated_bg.r + 0.7152 * theme.elevated_bg.g + 0.0722 * theme.elevated_bg.b;
     lum < 0.45
@@ -40,11 +42,11 @@ pub(crate) fn picker_button(
     let hover = theme.card_hover;
     div()
         .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
+        .min_h(px(CONTROL_HEIGHT))
+        .px(px(9.0))
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .rounded(px(6.0))
         .bg(bg)
         .border_1()
@@ -70,12 +72,12 @@ pub(crate) fn picker_button(
 pub(crate) fn picker_grid(theme: &Theme) -> Div {
     div()
         .w(relative(1.0))
-        .px(px(20.0))
-        .pt(px(12.0))
-        .pb(px(16.0))
+        .px(px(14.0))
+        .pt(px(8.0))
+        .pb(px(10.0))
         .flex()
         .flex_wrap()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .border_b_1()
         .border_color(theme.hairline)
 }
@@ -91,8 +93,8 @@ pub(crate) fn picker_choice(
     div()
         .id(id)
         .max_w(relative(1.0))
-        .px(px(10.0))
-        .py(px(6.0))
+        .px(px(8.0))
+        .py(px(4.0))
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -110,7 +112,7 @@ pub(crate) fn picker_choice(
         })
 }
 
-/// Numerical stepper with native SVG minus and plus icons (zero unicode icons).
+/// Numerical stepper with decrease and increase buttons around the value.
 pub fn stepper(
     id: usize,
     val_text: String,
@@ -125,62 +127,53 @@ pub fn stepper(
     let btn_bg = if dark { rgba(0xFFFFFF0D) } else { rgba(0x00000008) };
     let border_c = if dark { rgba(0xFFFFFF18) } else { rgba(0x00000014) };
     let active_press_bg = if dark { rgba(0xFFFFFF22) } else { rgba(0x0000001A) };
+    let adjust = |name, icon| {
+        div()
+            .id(ElementId::named_usize(name, id))
+            .w(px(28.0))
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .active(move |style| style.bg(active_press_bg))
+            .child(icons::icon(icon).size(px(12.0)).text_color(fg))
+    };
     div()
+        .h(px(CONTROL_HEIGHT))
         .flex()
-        .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .rounded(px(6.0))
+        .bg(btn_bg)
+        .border_1()
+        .border_color(border_c)
+        .overflow_hidden()
         .child(
-            div()
-                .id(ElementId::named_usize("stepper-dec", id))
-                .w(px(32.0))
-                .h(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .bg(btn_bg)
-                .border_1()
-                .border_color(border_c)
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_press_bg).opacity(0.82))
-                .child(icons::icon(icons::MINUS).size(px(12.5)).text_color(fg))
+            adjust("stepper-dec", icons::MINUS)
                 .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                     on_dec(view, cx);
                 })),
         )
         .child(
             div()
-                .min_w(px(72.0))
-                .h(px(32.0))
-                .px(px(10.0))
+                .min_w(px(54.0))
+                .h_full()
+                .px(px(8.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
-                .bg(btn_bg)
-                .border_1()
+                .border_l_1()
+                .border_r_1()
                 .border_color(border_c)
-                .text_size(px(13.5))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
                 .child(val_text),
         )
         .child(
-            div()
-                .id(ElementId::named_usize("stepper-inc", id))
-                .w(px(32.0))
-                .h(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .bg(btn_bg)
-                .border_1()
-                .border_color(border_c)
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_press_bg).opacity(0.82))
-                .child(icons::icon(icons::PLUS).size(px(12.5)).text_color(fg))
+            adjust("stepper-inc", icons::PLUS)
                 .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
                     on_inc(view, cx);
                 })),
@@ -198,7 +191,6 @@ pub fn toggle_pill(
 ) -> AnyElement {
     let dark = is_dark(theme);
 
-    // Track styles (44×26 capsule)
     let track_bg = if enabled {
         theme.accent
     } else if dark {
@@ -224,7 +216,6 @@ pub fn toggle_pill(
         rgba(0x00000026)
     };
 
-    // Thumb styles (20×20 white circular knob)
     let thumb_bg = if enabled {
         rgb(0xFFFFFF)
     } else if dark {
@@ -240,9 +231,9 @@ pub fn toggle_pill(
 
     let mut track = div()
         .id(ElementId::named_usize("settings-toggle", id))
-        .w(px(44.0))
-        .h(px(26.0))
-        .p(px(2.5))
+        .w(px(36.0))
+        .h(px(22.0))
+        .p(px(2.0))
         .flex()
         .items_center()
         .rounded_full()
@@ -261,8 +252,8 @@ pub fn toggle_pill(
 
     track = track.child(
         div()
-            .w(px(20.0))
-            .h(px(20.0))
+            .w(px(16.0))
+            .h(px(16.0))
             .rounded_full()
             .border_1()
             .border_color(thumb_border)
@@ -333,21 +324,23 @@ pub fn pill_button_with_window(
 
     let button = div()
         .id(ElementId::named_usize("settings-pill", id))
-        .h(px(32.0))
-        .px(px(14.0))
+        .h(px(CONTROL_HEIGHT))
+        .max_w(relative(1.0))
+        .px(px(10.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
+        .rounded(px(6.0))
         .border_1()
         .border_color(border_color)
         .bg(bg)
-        .text_size(px(13.5))
+        .text_size(px(12.0))
         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
         .text_color(fg)
+        .cursor_pointer()
         .hover(move |style| style.bg(if active { bg } else { hover_bg }))
         .active(move |style| style.bg(active_press_bg).opacity(0.82))
-        .child(label)
+        .child(div().min_w(px(0.0)).truncate().child(label))
         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
             on_click(view, window, cx);
         }));
@@ -368,13 +361,17 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
     let container_bg = if dark { rgba(0xFFFFFF0F) } else { rgba(0x0000000A) };
     let container_border = if dark { rgba(0xFFFFFF14) } else { rgba(0x00000012) };
 
+    // Keep the options in one row. The setting row can move the whole control
+    // beneath its label when it runs out of room.
     let mut container = div()
+        .id(name)
         .flex()
         .flex_row()
+        .overflow_x_scroll()
         .items_center()
-        .p(px(3.0))
-        .gap(px(3.0))
-        .rounded(px(8.0))
+        .p(px(2.0))
+        .gap(px(2.0))
+        .rounded(px(6.0))
         .bg(container_bg)
         .border_1()
         .border_color(container_border);
@@ -405,16 +402,18 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
 
         let item = div()
             .id(ElementId::named_usize(name, idx))
-            .h(px(30.0))
-            .px(px(14.0))
+            .h(px(24.0))
+            .px(px(8.0))
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
+            .rounded(px(4.0))
             .bg(sel_bg)
             .border_1()
             .border_color(sel_border)
-            .text_size(px(13.0))
+            .text_size(px(12.0))
+            .whitespace_nowrap()
             .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
             .text_color(sel_fg)
             .cursor_pointer()

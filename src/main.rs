@@ -7,6 +7,7 @@ mod cwd;
 pub mod discovery;
 mod editor;
 mod explorer_integration;
+mod explorer_menu;
 mod icons;
 pub mod image_osc;
 mod keymap;
@@ -30,8 +31,8 @@ use gpui::{
     WindowDecorations, WindowOptions, px, size,
 };
 
-pub(crate) const MIN_WINDOW_WIDTH: f32 = 480.0;
-pub(crate) const MIN_WINDOW_HEIGHT: f32 = 280.0;
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 200.0;
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 200.0;
 
 pub(crate) fn user_data_dir() -> std::path::PathBuf {
     // 1. Portable mode: if portable.txt or settings.json exists right next to the executable,
@@ -193,7 +194,8 @@ fn main() {
     session::init_process_job_object();
 
     // Atlas Satellites: subterminal tools dispatcher (atlas -v, atlas port, atlas img, etc.)
-    if tools::maybe_handle_cli() {
+    let from_explorer = std::env::args_os().nth(1).is_some_and(|arg| arg == explorer_menu::PROFILE_ARGUMENT);
+    if !from_explorer && tools::maybe_handle_cli() {
         std::process::exit(0);
     }
 
@@ -263,14 +265,19 @@ fn main() {
             Err(err) => log_line(&format!("nerd symbols font failed: {err:#}")),
         }
 
-        let initial_dir = std::env::args().nth(1).and_then(|arg| {
-            let p = std::path::PathBuf::from(&arg);
-            if p.is_dir() {
-                Some(p)
+        let mut args = std::env::args_os().skip(1);
+        let first = args.next();
+        let (initial_profile, directory, initial_file) =
+            if first.as_deref() == Some(std::ffi::OsStr::new(explorer_menu::PROFILE_ARGUMENT)) {
+                (
+                    args.next().and_then(|id| id.into_string().ok()),
+                    args.next(),
+                    args.next().map(std::path::PathBuf::from),
+                )
             } else {
-                None
-            }
-        });
+                (None, first, None)
+            };
+        let initial_dir = directory.map(std::path::PathBuf::from).filter(|path| path.is_dir());
 
         let loaded_settings = config::load_app_settings();
         if let Ok(content) = std::fs::read_to_string(user_data_dir().join("settings.json")) {
@@ -304,7 +311,7 @@ fn main() {
                 is_minimizable: true,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| view::AtlasView::new(window, initial_dir, cx)),
+            |window, cx| cx.new(|cx| view::AtlasView::new(window, initial_dir, initial_profile, initial_file, cx)),
         )
         .expect("failed to open Atlas window");
         log_line("window opened");

@@ -23,6 +23,8 @@ use crate::workspace::format_tab_title;
 use super::AtlasView;
 
 pub(super) const TOP_BAR_HEIGHT: f32 = 40.0;
+const WINDOW_CONTROL_WIDTH: f32 = 44.0;
+pub(super) const WINDOW_CONTROLS_WIDTH: f32 = 3.0 * WINDOW_CONTROL_WIDTH;
 const BORDERLESS_TOP_BAR_TIMEOUT: Duration = Duration::from_millis(1000);
 const BORDERLESS_TOP_BAR_SLIDE: Duration = Duration::from_millis(50);
 
@@ -226,7 +228,8 @@ impl AtlasView {
             .flex_row()
             .items_end()
             .gap(px(0.0))
-            .overflow_hidden();
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_bar_scroll_handle);
 
         let tab_h = bar_h - bar_pt - px(6.0);
         let active_tab_bg = if sheet_bg.a < 0.999 {
@@ -283,11 +286,11 @@ impl AtlasView {
                 (180.0 * scale, 0.0, 8.0 * scale, scale)
             } else if is_dragged {
                 // Squeezed Uno Card in-hand state: visibly contracts
-                (130.0, 48.0, 6.0, 0.95)
+                (130.0, 72.0, 6.0, 0.95)
             } else if active {
-                (180.0, 68.0, 10.0, 1.0)
+                (180.0, 108.0, 10.0, 1.0)
             } else {
-                (160.0, 40.0, 6.0, 1.0)
+                (160.0, 92.0, 6.0, 1.0)
             };
 
             let mut pill = div()
@@ -424,9 +427,9 @@ impl AtlasView {
         if self.about_tab_open {
             let active = self.about_open;
             let (max_w, min_w) = if active {
-                (180.0, 68.0)
+                (180.0, 108.0)
             } else {
-                (160.0, 40.0)
+                (160.0, 92.0)
             };
             let (pill_bg, pill_border, pill_fg, pill_icon) = pill_colors(active);
             let pill_hover = if active {
@@ -600,20 +603,6 @@ impl AtlasView {
                 view.toggle_theme(cx);
             }));
 
-        // Window controls: clean 44px wide native vector controls filling top bar height
-        let controls = [
-            (icons::WINDOW_MINIMIZE, false),
-            (
-                if zoomed {
-                    icons::WINDOW_RESTORE
-                } else {
-                    icons::WINDOW_MAXIMIZE
-                },
-                false,
-            ),
-            (icons::WINDOW_CLOSE, true),
-        ];
-
         let mut right_cluster = div()
             .id(ElementId::named_usize("topbar-right-cluster", 0))
             .flex_none()
@@ -662,28 +651,46 @@ impl AtlasView {
 
         let _ = (search_capsule, theme_btn);
 
-        for (index, (icon_path, is_close)) in controls.into_iter().enumerate() {
-            let button_theme = theme.clone();
+        bar.child(right_cluster.child(self.render_window_controls(theme, zoomed, cx)))
+    }
+
+    pub(super) fn render_window_controls(
+        &self,
+        theme: &Theme,
+        zoomed: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut row = div()
+            .id("window-controls")
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center();
+
+        let maximize = if zoomed { icons::WINDOW_RESTORE } else { icons::WINDOW_MAXIMIZE };
+        let controls = [icons::WINDOW_MINIMIZE, maximize, icons::WINDOW_CLOSE];
+        for (index, icon_path) in controls.into_iter().enumerate() {
+            let is_close = icon_path == icons::WINDOW_CLOSE;
             let hover_id = HOVER_MARK_WINDOW + index as u64;
             let is_hovered = self.hover_mark == Some(hover_id);
             let hover_bg = if is_close {
                 rgb(0xC42B1C)
             } else {
-                button_theme.card_hover
+                theme.card_hover
             };
             let hover_fg = if is_close {
                 rgb(0xFFFFFF)
             } else {
-                button_theme.chrome_fg_active
+                theme.chrome_fg_active
             };
-            let default_fg = button_theme.chrome_fg;
-            let btn_fg = if is_hovered { hover_fg } else { default_fg };
+            let btn_fg = if is_hovered { hover_fg } else { theme.chrome_fg };
             let btn_bg = if is_hovered { hover_bg } else { rgba(0x00000000) };
 
             let ctrl = div()
-                .id(ElementId::named_usize("topbar-window-control", index))
-                .w(px(44.0))
-                .h(bar_h)
+                .id(ElementId::named_usize("window-control", index))
+                .w(px(WINDOW_CONTROL_WIDTH))
+                .h(px(TOP_BAR_HEIGHT))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -692,19 +699,15 @@ impl AtlasView {
                 .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
                     set_hover_mark(view, hover_id, *hovered, cx);
                 }))
-                .child(
-                    icons::window_control(icon_path).text_color(btn_fg),
-                )
+                .child(icons::window_control(icon_path, btn_fg))
                 .on_click(cx.listener(move |_view, _: &ClickEvent, _window, cx| {
                     crate::rounded_corners::window_button(index);
                     cx.notify();
                 }));
-            right_cluster = right_cluster.child(ctrl);
+            row = row.child(ctrl);
         }
 
-        bar = bar.child(right_cluster);
-
-        bar
+        row
     }
 }
 

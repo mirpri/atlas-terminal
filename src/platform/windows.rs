@@ -554,6 +554,18 @@ pub(crate) fn window_move_resize() -> super::WindowMoveResize {
     }
 }
 
+pub(crate) fn pointer_over_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+
+    let hwnd = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut position = Default::default();
+    // Safety: `position` is writable and WindowFromPoint uses screen coordinates.
+    unsafe { GetCursorPos(&mut position) != 0 && WindowFromPoint(position) == hwnd }
+}
+
 /// Clear drag bands before the current frame reports its visible caption spacers.
 pub fn begin_window_frame(borderless: bool) {
     IS_BORDERLESS.store(borderless, Ordering::Relaxed);

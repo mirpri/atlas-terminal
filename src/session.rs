@@ -78,8 +78,7 @@ pub struct ScrollbarGeometry {
     pub bounds_right: f32,
     pub bounds_top: f32,
     pub bounds_bottom: f32,
-    pub thumb_top: f32,
-    pub thumb_height: f32,
+    pub thumb_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     pub travel_space: f32,
     pub history: usize,
     pub offset: usize,
@@ -461,7 +460,7 @@ pub struct Session {
     scrollback_limit: usize,
     /// Last painted grid layout: (left, top, cell_width, cell_height).
     pub grid_bounds: Option<(f32, f32, f32, f32)>,
-    /// Last painted scrollbar geometry for mouse drag & click hit testing.
+    /// Last painted scrollbar geometry for hover and thumb dragging.
     pub scrollbar_geometry: Option<ScrollbarGeometry>,
     /// Highest row on the visible screen containing active text or the prompt cursor.
     pub max_active_row: usize,
@@ -482,6 +481,19 @@ pub struct Session {
     _job: Option<JobObject>,
 }
 
+fn cmd_tool(cmd: &mut CommandBuilder, program: &str, file: Option<&Path>) {
+    // Expand the quoted values once and keep delayed expansion disabled.
+    cmd.args(["/d", "/v:off", "/k", "%ATLAS_TOOL_COMMAND%"]);
+    cmd.env("ATLAS_TOOL_COMMAND", format!("\"{program}\""));
+    if let Some(file) = file {
+        let mut quoted = std::ffi::OsString::from("\"");
+        quoted.push(file.as_os_str());
+        quoted.push("\"");
+        cmd.env("ATLAS_TOOL_FILE_ARG", quoted);
+        cmd.arg("%ATLAS_TOOL_FILE_ARG%");
+    }
+}
+
 impl Session {
     /// Spawn a shell in a new PTY for the given profile.
     ///
@@ -495,6 +507,7 @@ impl Session {
         profile: Profile,
         scrollback_lines: usize,
         ssh_config_path: Option<&Path>,
+        startup_file: Option<&Path>,
     ) -> anyhow::Result<(Session, Receiver<SessionMsg>)> {
         if let Profile::Ssh(host) = &profile {
             anyhow::ensure!(crate::ssh_config::is_host_alias(host), "Invalid SSH host alias");
@@ -624,13 +637,16 @@ impl Session {
         let mut shell_used = candidates_vec.last().cloned().unwrap_or_else(|| "powershell.exe".into());
         for shell in &candidates_vec {
             let mut cmd = CommandBuilder::new(shell);
+            let mut file_argument = startup_file;
+            if let Some(file) = startup_file {
+                cmd.env("ATLAS_EXPLORER_FILE", file.as_os_str());
+            }
             match &profile {
                 Profile::PowerShell | Profile::Pwsh | Profile::WindowsPowerShell => {
                     cmd.arg("-NoLogo");
                     cmd.arg("-NoExit");
                     cmd.arg("-Command");
-                    cmd.arg(
-                        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+                    let initialize = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
                          $OutputEncoding=[System.Text.Encoding]::UTF8; \
                          [Console]::InputEncoding=[System.Text.Encoding]::UTF8; \
                          try { if ($PSStyle.Progress) { $PSStyle.Progress.View = 'Classic' } } catch {}; \
@@ -697,15 +713,27 @@ impl Session {
                              } else { \
                                  opencode upgrade \
                              } \
-                         };"
-                    );
+                         };";
+                    if file_argument.take().is_some() {
+                        // PowerShell interprets text after -Command as code.
+                        cmd.arg(format!("$global:args = @($env:ATLAS_EXPLORER_FILE); {initialize}"));
+                    } else {
+                        cmd.arg(initialize);
+                    }
                 }
                 Profile::Cmd => {}
                 Profile::Nu => {}
-                Profile::Wsl => {}
-                Profile::WslDistro(distro) => {
-                    cmd.arg("-d");
-                    cmd.arg(distro);
+                Profile::Wsl | Profile::WslDistro(_) => {
+                    if let Profile::WslDistro(distro) = &profile {
+                        cmd.args(["-d", distro]);
+                    }
+                    if file_argument.take().is_some() {
+                        // WSL translates the file path via WSLENV before passing it to the distro's shell.
+                        cmd.args([
+                            "--exec", "sh", "-c",
+                            "exec \"${SHELL:-/bin/sh}\" -- \"$ATLAS_EXPLORER_FILE\"",
+                        ]);
+                    }
                 }
                 Profile::Ssh(host) => {
                     if let Some(path) = ssh_config_path {
@@ -713,51 +741,41 @@ impl Session {
                         cmd.arg(path.as_os_str());
                     }
                     cmd.args(["--", host]);
+                    file_argument = None;
                 }
                 Profile::GitBash => {
                     cmd.arg("--login");
                     cmd.arg("-i");
-                }
-                Profile::OpenCode => {
-                    if shell == "cmd.exe" {
-                        cmd.arg("/k");
-                        if let Some(ref path) = opencode_path {
-                            cmd.arg(path);
-                        } else {
-                            cmd.arg("opencode");
-                        }
+                    if file_argument.is_some() {
+                        cmd.env("CHERE_INVOKING", "1");
+                        cmd.args(["-s", "--"]);
                     }
                 }
-                Profile::Claude => {
+                Profile::OpenCode | Profile::Claude | Profile::Antigravity => {
                     if shell == "cmd.exe" {
-                        cmd.arg("/k");
-                        if let Some(ref path) = claude_path {
-                            cmd.arg(path);
+                        let program = match &profile {
+                            Profile::OpenCode => opencode_path.as_deref().unwrap_or("opencode"),
+                            Profile::Claude => claude_path.as_deref().unwrap_or("claude"),
+                            _ => agy_path.as_deref().unwrap_or("agy"),
+                        };
+                        if let Some(file) = file_argument.take() {
+                            cmd_tool(&mut cmd, program, Some(file));
                         } else {
-                            cmd.arg("claude");
-                        }
-                    }
-                }
-                Profile::Antigravity => {
-                    if shell == "cmd.exe" {
-                        cmd.arg("/k");
-                        if let Some(ref path) = agy_path {
-                            cmd.arg(path);
-                        } else {
-                            cmd.arg("agy");
+                            cmd.args(["/k", program]);
                         }
                     }
                 }
                 Profile::CustomTool { path, .. } | Profile::CustomShell { path, .. } => {
                     if shell != path {
-                        // Expand a quoted path once so spaces and CMD metacharacters stay literal.
-                        cmd.args(["/d", "/v:off", "/k", "%ATLAS_TOOL_COMMAND%"]);
-                        cmd.env("ATLAS_TOOL_COMMAND", format!("\"{path}\""));
+                        cmd_tool(&mut cmd, path, file_argument.take());
                     }
                 }
                 Profile::Neovim(file) => {
                     cmd.args(file.arguments());
                 }
+            }
+            if let Some(file) = file_argument {
+                cmd.arg(file.as_os_str());
             }
             // Ensure package manager bins and developer tools are discoverable
             if let Ok(exe) = std::env::current_exe() {
@@ -797,7 +815,10 @@ impl Session {
                 // this, fastfetch and other CLIs inside WSL see no terminal
                 // identity at all (TERM_PROGRAM is what they report).
                 let mut wsl_env = std::env::var("WSLENV").unwrap_or_default();
-                for var in ["TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "TERM", "ATLAS_EXE", "ATLAS_DIR"] {
+                let forwarded = ["TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "TERM", "ATLAS_EXE", "ATLAS_DIR"]
+                    .into_iter().map(|var| (var, "/u"))
+                    .chain(startup_file.map(|_| ("ATLAS_EXPLORER_FILE", "/up")));
+                for (var, flags) in forwarded {
                     // Already listed, with or without a WSLENV flag (`/p`, `/u`…).
                     let listed = wsl_env
                         .split(':')
@@ -809,7 +830,7 @@ impl Session {
                         wsl_env.push(':');
                     }
                     wsl_env.push_str(var);
-                    wsl_env.push_str("/u");
+                    wsl_env.push_str(flags);
                 }
                 cmd.env("WSLENV", wsl_env);
             }
@@ -1455,6 +1476,18 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_wrapper_passes_the_file_as_one_quoted_argument() {
+        let file = Path::new(r"C:\A & B\echo %PATH%! 文件.txt");
+        let mut command = CommandBuilder::new("cmd.exe");
+        cmd_tool(&mut command, r"C:\Tools\editor.cmd", Some(file));
+        assert_eq!(command.get_argv().last().unwrap(), "%ATLAS_TOOL_FILE_ARG%");
+        assert_eq!(
+            command.get_env("ATLAS_TOOL_FILE_ARG"),
+            Some(std::ffi::OsStr::new(r#""C:\A & B\echo %PATH%! 文件.txt""#)),
+        );
+    }
 
     #[test]
     fn neovim_file_session_round_trips_the_path_and_position() {

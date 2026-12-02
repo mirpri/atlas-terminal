@@ -106,12 +106,14 @@ impl AtlasView {
 
         let info_row = |label: &'static str, value: &'static str, is_last: bool| -> AnyElement {
             let mut row = div()
-                .px(px(20.0))
-                .py(px(13.0))
+                .px(px(14.0))
+                .py(px(8.0))
                 .flex()
-                .flex_row()
+                .flex_wrap()
                 .items_center()
-                .justify_between();
+                .justify_between()
+                .gap_x(px(12.0))
+                .gap_y(px(2.0));
             if !is_last {
                 row = row.border_b_1().border_color(theme.hairline);
             }
@@ -134,31 +136,31 @@ impl AtlasView {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .w(relative(1.0))
             .child(
                 div()
-                    .p(px(20.0))
-                    .rounded(px(10.0))
+                    .p(px(14.0))
+                    .rounded(px(8.0))
                     .bg(theme.elevated_bg)
                     .border_1()
                     .border_color(theme.elevated_border)
                     .flex()
-                    .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(16.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(14.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .w(px(44.0))
-                                    .h(px(44.0))
-                                    .rounded(px(10.0))
+                                    .size(px(36.0))
+                                    .flex_none()
+                                    .rounded(px(8.0))
                                     .bg(Rgba { a: 0.14, ..theme.accent })
                                     .flex()
                                     .items_center()
@@ -210,8 +212,8 @@ impl AtlasView {
                     .child(
                         div()
                             .id(ElementId::named_usize("about-gh-link", 0))
-                            .h(px(30.0))
-                            .px(px(12.0))
+                            .h(px(28.0))
+                            .px(px(10.0))
                             .rounded(px(6.0))
                             .border_1()
                             .border_color(theme.elevated_border)
@@ -239,7 +241,7 @@ impl AtlasView {
             )
             .child(
                 div()
-                    .rounded(px(10.0))
+                    .rounded(px(8.0))
                     .bg(theme.elevated_bg)
                     .border_1()
                     .border_color(theme.elevated_border)

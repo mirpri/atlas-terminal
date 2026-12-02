@@ -55,9 +55,10 @@ pub(crate) fn run(action: Action) -> Result<Status, String> {
     } else {
         ""
     };
-    let version = env!("CARGO_PKG_VERSION");
+    // Keep the revision in sync with the distribution manifest in preview.ps1.
+    let version = concat!(env!("CARGO_PKG_VERSION"), ".2");
     let script = format!(
-        "$certificateData = '{certificate}'\n$name = '{name}'\n$publisher = '{publisher}'\n$action = '{action}'\n$version = '{version}.0'\n$directoryData = '{directory}'\n$trustScript = @'\n{trust_script}\n'@\n{}\n{}",
+        "$certificateData = '{certificate}'\n$name = '{name}'\n$publisher = '{publisher}'\n$action = '{action}'\n$version = '{version}'\n$directoryData = '{directory}'\n$trustScript = @'\n{trust_script}\n'@\n{}\n{}",
         include_str!("../installer/explorer/classic-menu.ps1"),
         include_str!("../installer/explorer/manage.ps1")
     );
@@ -65,18 +66,7 @@ pub(crate) fn run(action: Action) -> Result<Status, String> {
     let output = run_powershell(&script)?;
     if matches!(action, "install" | "remove" | "remove-for-msi") {
         // Cleanup can still report an error after the extension was unregistered.
-        use windows_sys::Win32::UI::Shell::{
-            SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, SHChangeNotify,
-        };
-
-        unsafe {
-            SHChangeNotify(
-                SHCNE_ASSOCCHANGED as i32,
-                SHCNF_FLUSHNOWAIT,
-                std::ptr::null(),
-                std::ptr::null(),
-            );
-        }
+        notify_shell_menu();
     }
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
@@ -94,6 +84,23 @@ pub(crate) fn run(action: Action) -> Result<Status, String> {
         _ => Status::Unavailable,
     })
 }
+
+#[cfg(windows)]
+pub(crate) fn notify_shell_menu() {
+    use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, SHChangeNotify};
+
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_FLUSHNOWAIT,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn notify_shell_menu() {}
 
 #[cfg(windows)]
 fn run_powershell(script: &str) -> Result<std::process::Output, String> {
@@ -163,17 +170,17 @@ pub(crate) fn run(_: Action) -> Result<Status, String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn open_windows_settings() -> std::io::Result<()> {
+pub(crate) fn open_windows_personalization() -> std::io::Result<()> {
     // Delegate URI activation to Explorer so Shell extensions stay outside Atlas.
     let explorer = system_directory()?.with_file_name("explorer.exe");
     std::process::Command::new(explorer)
-        .arg("ms-settings:personalization-60813048-extensions")
+        .arg("ms-settings:personalization")
         .spawn()?;
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub(crate) fn open_windows_settings() -> std::io::Result<()> {
+pub(crate) fn open_windows_personalization() -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

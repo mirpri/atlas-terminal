@@ -408,43 +408,28 @@ impl AtlasView {
                     }
                     window.focus(&view.focus);
 
-                    // Scrollbar hit testing: track click (page up/down) or thumb drag
                     let scrollbar_geom = view
                         .tabs
                         .get(view.active)
                         .and_then(|tab| tab.panes.get(pane_down))
                         .and_then(|pane| pane.session.borrow().scrollbar_geometry);
 
-                    if let Some(geom) = scrollbar_geom {
-                        let mx = f32::from(event.position.x);
-                        let my = f32::from(event.position.y);
-                        if mx >= geom.bounds_right - 16.0
-                            && mx <= geom.bounds_right + 4.0
-                            && my >= geom.bounds_top
-                            && my <= geom.bounds_bottom
-                        {
-                            if geom.history > 0 {
-                                if my < geom.thumb_top {
-                                    view.scroll(15);
-                                } else if my > geom.thumb_top + geom.thumb_height {
-                                    view.scroll(-15);
-                                } else {
-                                    let scroll_ratio = (geom.history.saturating_sub(geom.offset)) as f32 / geom.history.max(1) as f32;
-                                    view.scrollbar_drag = Some(crate::view::ScrollbarDragState {
-                                        pane_ix: pane_down,
-                                        start_mouse_y: my,
-                                        start_scroll_ratio: scroll_ratio,
-                                        travel_space: geom.travel_space,
-                                        history: geom.history,
-                                    });
-                                }
-                                view.scrollbar_opacity = 1.0;
-                                view.last_scroll_time = std::time::Instant::now();
-                                cx.notify();
-                            }
-                            view.mouse_down_pane = None;
-                            return;
-                        }
+                    if let Some(geom) = scrollbar_geom
+                        && geom.thumb_bounds.is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        let scroll_ratio = geom.history.saturating_sub(geom.offset) as f32 / geom.history.max(1) as f32;
+                        view.scrollbar_drag = Some(crate::view::ScrollbarDragState {
+                            pane_ix: pane_down,
+                            start_mouse_y: f32::from(event.position.y),
+                            start_scroll_ratio: scroll_ratio,
+                            travel_space: geom.travel_space,
+                            history: geom.history,
+                        });
+                        view.scrollbar_opacity = 1.0;
+                        view.last_scroll_time = std::time::Instant::now();
+                        view.mouse_down_pane = None;
+                        cx.notify();
+                        return;
                     }
 
                     // Ctrl+Click uses the same hit test as link hover.

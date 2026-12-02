@@ -35,4 +35,6 @@ Use **Uninstall** in Atlas+ to remove the registration and request cleanup of an
 
 While the extension is registered, Atlas+ hides the original folder and folder-background entries to avoid duplicates. Uninstalling the extension restores those entries.
 
+In **Settings → General → Windows Integration**, select profiles separately for the file and folder menus. A file launch starts in the containing folder and passes the file to the profile. Interactive shells also receive the path in `ATLAS_EXPLORER_FILE`. The folder choices also apply when right-clicking the folder background. One choice produces a direct command, several choices appear under **Atlas+**, and an empty selection hides the command. The initial configuration keeps **Open in Atlas+** for folders and leaves the file menu empty.
+
 For release verification, install the MSI in each native architecture, enable the extension, and test both a folder and a folder background. Upgrade through the in-app MSI updater and check that the menu setting and directory launch behavior persist. Then remove the extension and verify certificate cleanup.

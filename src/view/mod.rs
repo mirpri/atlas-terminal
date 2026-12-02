@@ -24,7 +24,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context,
     ElementId, FocusHandle, Font, FontFallbacks, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Rgba, ScrollHandle,
-    SharedString, Window, div, px, relative, rgb, rgba,
+    SharedString, Window, div, px, relative, rgba,
 };
 
 use crate::config::{load_app_settings, AppSettingsFile, SettingsTab};
@@ -33,10 +33,7 @@ use crate::motion::Motion;
 use crate::session::Session;
 use crate::theme::{Theme, ThemeRegistry};
 use crate::ui::animation::{ease_apple_snappy, BODY_IN_MS, EASE_OUT};
-use crate::ui::overlay::{
-    caption_spacer, overlay_backdrop, profile_menu, set_hover_mark,
-    HOVER_MARK_WINDOW,
-};
+use crate::ui::overlay::{overlay_backdrop, profile_menu};
 use crate::updater::{self, ReleaseInfo, UpdaterSettings};
 use crate::workspace::{
     git_branch, git_cwd,
@@ -45,6 +42,27 @@ use crate::workspace::{
 
 use self::tab_bar::BorderlessTopBar;
 use self::tabs::{SettingsWorkspaceTab, TabKey};
+
+const FLOATING_SIDEBAR_BUTTON_WIDTH: f32 = 26.0;
+const FLOATING_SIDEBAR_BUTTON_GAP: f32 = 6.0;
+
+fn in_floating_controls_area(visible: bool, sidebar_toggle: bool, right_inset: f32, y: f32) -> bool {
+    let (width, height) = if visible {
+        let sidebar_width = if sidebar_toggle {
+            FLOATING_SIDEBAR_BUTTON_WIDTH + FLOATING_SIDEBAR_BUTTON_GAP
+        } else {
+            0.0
+        };
+        let hover_padding = 4.0;
+        (
+            tab_bar::WINDOW_CONTROLS_WIDTH + sidebar_width + hover_padding,
+            tab_bar::TOP_BAR_HEIGHT + hover_padding,
+        )
+    } else {
+        (42.0, 24.0)
+    };
+    (0.0..width).contains(&right_inset) && (0.0..height).contains(&y)
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -114,6 +132,7 @@ pub struct AtlasView {
     pub(crate) about_open: bool,
     settings_workspace_tab: Option<SettingsWorkspaceTab>,
     focus_selected_tab_on_render: bool,
+    pub(crate) reveal_selected_tab: bool,
     /// What's New tab mounted on top bar (stays until closed).
     pub(crate) about_tab_open: bool,
     /// Workspace (new-tab profile) menu visibility.
@@ -223,7 +242,9 @@ pub struct AtlasView {
     pub(crate) palette_scroll_handle: ScrollHandle,
     pub(crate) settings_scroll_pos: f32,
     pub(crate) settings_scroll_target: f32,
-    pub(crate) settings_nav_scroll: f32,
+    pub(crate) settings_nav_scroll_handle: ScrollHandle,
+    pub(crate) tab_bar_scroll_handle: ScrollHandle,
+    pub(crate) sidebar_scroll_handle: ScrollHandle,
     pub(crate) active_ghost_suggestion: std::cell::RefCell<Option<String>>,
     pub(crate) hovered_link: Option<(u64, crate::url::DetectedUrl)>,
     pub(crate) sidebar_open: bool,
@@ -232,6 +253,7 @@ pub struct AtlasView {
     pub(crate) sidebar_width: f32,
     pub(crate) sidebar_current_width: f32,
     pub(crate) sidebar_is_resizing: bool,
+    floating_controls_visible: bool,
     pub(crate) active_split_resize: Option<(u64, crate::tiling::SplitAxis, f32, f32, f32)>,
     pub(crate) last_settings_mtime: Option<std::time::SystemTime>,
     pub(crate) user_profile: crate::discovery::UserProfile,
@@ -272,7 +294,13 @@ pub(crate) fn normalize_opacity(saved: f32) -> f32 {
 }
 
 impl AtlasView {
-    pub fn new(window: &mut Window, initial_dir: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        initial_dir: Option<PathBuf>,
+        initial_profile: Option<String>,
+        initial_file: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let registry = ThemeRegistry::standard();
@@ -335,6 +363,13 @@ impl AtlasView {
 
         let font = resolve_terminal_font(&font_family);
 
+        let sidebar_width = 210.0;
+        let (sidebar_mode, sidebar_current_width) = if app_settings.tab_bar_position == "sidebar" {
+            (sidebar::SidebarMode::Compact, sidebar::COMPACT_WIDTH)
+        } else {
+            (sidebar::SidebarMode::Expanded, sidebar_width)
+        };
+
         let mut view = Self {
             tabs: Vec::new(),
             active: 0,
@@ -354,6 +389,7 @@ impl AtlasView {
             about_open,
             settings_workspace_tab: None,
             focus_selected_tab_on_render: false,
+            reveal_selected_tab: false,
             about_tab_open: about_open,
             profile_menu: false,
             palette_open: false,
@@ -405,7 +441,10 @@ impl AtlasView {
                 skipped_version: app_settings.skipped_version.clone(),
             },
             is_checking_updates: false,
-            explorer_integration: explorer::Integration::default(),
+            explorer_integration: explorer::Integration {
+                profiles: crate::explorer_menu::path().and_then(|path| crate::explorer_menu::load(&path).ok()).unwrap_or_default(),
+                ..Default::default()
+            },
             manual_status_message: None,
             last_manual_check: None,
             available_update: None,
@@ -443,15 +482,18 @@ impl AtlasView {
             palette_scroll_handle: ScrollHandle::new(),
             settings_scroll_pos: 0.0,
             settings_scroll_target: 0.0,
-            settings_nav_scroll: 0.0,
+            settings_nav_scroll_handle: ScrollHandle::new(),
+            tab_bar_scroll_handle: ScrollHandle::new(),
+            sidebar_scroll_handle: ScrollHandle::new(),
             active_ghost_suggestion: std::cell::RefCell::new(None),
             hovered_link: None,
             sidebar_open: true,
-            sidebar_expansion: 1.0,
-            sidebar_mode: sidebar::SidebarMode::Expanded,
-            sidebar_width: 210.0,
-            sidebar_current_width: 210.0,
+            sidebar_expansion: sidebar_current_width / sidebar_width,
+            sidebar_mode,
+            sidebar_width,
+            sidebar_current_width,
             sidebar_is_resizing: false,
+            floating_controls_visible: false,
             active_split_resize: None,
             last_settings_mtime: std::fs::metadata(crate::user_data_dir().join("settings.json")).and_then(|m| m.modified()).ok(),
             user_profile,
@@ -481,9 +523,16 @@ impl AtlasView {
                 }
             }).detach();
         }
-        let default_shell_prof = view.get_default_profile();
+        let selected_profile = initial_profile.as_deref()
+            .filter(|id| *id != crate::explorer_menu::DEFAULT_PROFILE_ID);
+        let launcher = selected_profile.and_then(|id| {
+            view.user_profile.explorer_launchers().find(|launcher| launcher.id == id)
+        });
+        let profile_missing = selected_profile.is_some() && launcher.is_none();
+        let startup_profile = launcher.map(|launcher| launcher.profile)
+            .unwrap_or_else(|| view.get_default_profile());
         let mut restored = false;
-        if initial_dir.is_none()
+        if initial_profile.is_none() && initial_dir.is_none()
             && view
                 .app_settings
                 .startup_mode
@@ -492,11 +541,15 @@ impl AtlasView {
             restored = view.restore_session(cx);
         }
         if !restored {
-            let startup_cwd = crate::workspace::resolve_start_directory(
-                &view.app_settings.start_directory,
-                initial_dir,
-            );
-            view.new_tab_with_cwd(default_shell_prof, startup_cwd, cx);
+            let startup_cwd = if initial_profile.is_some() {
+                initial_dir
+            } else {
+                crate::workspace::resolve_start_directory(&view.app_settings.start_directory, initial_dir)
+            };
+            view.new_tab_with_file(startup_profile, startup_cwd, initial_file.as_deref(), cx);
+            if profile_missing {
+                view.show_update_toast("Explorer profile unavailable. Opened the default profile.".into(), false, cx);
+            }
             view.borderless_top_bar = BorderlessTopBar::Hidden;
         }
         window.focus(&view.focus);
@@ -844,10 +897,11 @@ impl AtlasView {
                     } else {
                         match view.sidebar_mode {
                             sidebar::SidebarMode::Expanded => view.sidebar_width,
-                            sidebar::SidebarMode::Compact => 52.0,
+                            sidebar::SidebarMode::Compact => sidebar::COMPACT_WIDTH,
                             sidebar::SidebarMode::Hidden => 0.0,
                         }
                     };
+                    let prev_compact = view.sidebar_current_width.round().max(0.0) < 100.0;
                     let sidebar_diff = target_width - view.sidebar_current_width;
                     if sidebar_diff.abs() > 0.5 {
                         active_motion = true;
@@ -861,6 +915,10 @@ impl AtlasView {
                         view.sidebar_expansion = (view.sidebar_current_width / view.sidebar_width.max(1.0)).clamp(0.0, 1.0);
                         view.sidebar_open = view.sidebar_mode != sidebar::SidebarMode::Hidden;
                         needs_paint = true;
+                    }
+                    let next_compact = view.sidebar_current_width.round().max(0.0) < 100.0;
+                    if prev_compact != next_compact {
+                        view.reveal_selected_tab = true;
                     }
 
                     if needs_paint {
@@ -986,6 +1044,7 @@ impl AtlasView {
         self.settings_open = false;
         self.palette_open = false;
         self.focus_selected_tab_on_render = true;
+        self.reveal_selected_tab = true;
         self.reveal_borderless_top_bar(cx);
         cx.notify();
     }
@@ -1002,6 +1061,7 @@ impl AtlasView {
         if self.app_settings.tab_bar_position == "borderless" {
             if self.borderless_top_bar == BorderlessTopBar::Hidden {
                 self.completed_window_moves = crate::rounded_corners::window_move_resize().completed;
+                self.reveal_selected_tab = true;
             }
             self.borderless_top_bar = self.borderless_top_bar.reveal(Instant::now());
             self.clear_link_hover(cx);
@@ -1030,6 +1090,21 @@ impl AtlasView {
     fn borderless_top_bar_visible(&self) -> bool {
         self.app_settings.tab_bar_position == "borderless"
             && self.borderless_top_bar != BorderlessTopBar::Hidden
+    }
+
+    fn floating_controls_enabled(&self) -> bool {
+        matches!(self.app_settings.tab_bar_position.as_str(), "sidebar" | "borderless")
+            && !self.top_bar_visible()
+    }
+
+    fn sidebar_visible(&self) -> bool {
+        self.app_settings.tab_bar_position == "sidebar"
+            && self.sidebar_mode != sidebar::SidebarMode::Hidden
+            && self.sidebar_current_width > 1.0
+    }
+
+    fn floating_sidebar_toggle_visible(&self) -> bool {
+        self.app_settings.tab_bar_position == "sidebar" && !self.sidebar_visible()
     }
 
     fn update_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1087,6 +1162,9 @@ impl Render for AtlasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.focus_selected_tab_on_render) {
             self.focus_main(window);
+        }
+        if std::mem::take(&mut self.reveal_selected_tab) {
+            self.reveal_selected_tab_in_chrome();
         }
         if !window.modifiers().control || !window.is_window_hovered() {
             self.hovered_link = None;
@@ -1203,16 +1281,6 @@ impl Render for AtlasView {
 
         let term_base = if self.settings_open || self.about_open { theme.bg } else { active_bg };
 
-        // Inactive chrome ink (tab titles, bar icons). In translucent mode the
-        // muted token sits on a semi-transparent bar, so over a bright blurred
-        // wallpaper it washes out; lift it 40% of the way toward the active
-        // tone to hold roughly 3:1. Opaque mode keeps the theme token as-is.
-        let chrome_ink = if is_translucent {
-            crate::theme::lerp_color(tb.chrome_fg, tb.chrome_fg_active, 0.40)
-        } else {
-            tb.chrome_fg
-        };
-
         let _is_tui_active = if let Some(tab) = self.tabs.get(self.active) {
             if let Some(pane) = tab.panes.get(tab.active_pane) {
                 Self::is_pane_tui(pane, &theme)
@@ -1223,10 +1291,15 @@ impl Render for AtlasView {
             false
         };
 
-        let is_sidebar_mode = self.app_settings.tab_bar_position == "sidebar";
-        let is_sidebar_visible = is_sidebar_mode
-            && self.sidebar_mode != sidebar::SidebarMode::Hidden
-            && self.sidebar_current_width > 1.0;
+        let is_sidebar_visible = self.sidebar_visible();
+        // Windows reports leave events when crossing between client and resize areas.
+        if self.floating_controls_visible
+            && (!self.floating_controls_enabled()
+                || !window.is_window_active()
+                || (!window.is_window_hovered() && !crate::rounded_corners::pointer_over_window()))
+        {
+            self.floating_controls_visible = false;
+        }
 
         let (chrome_bg, sheet_bg, container_bg) = if is_translucent {
             let op = self.opacity.clamp(0.0, 1.0);
@@ -1379,8 +1452,6 @@ impl Render for AtlasView {
                 |el, delta| if delta < 0.999 { el.opacity(delta) } else { el },
             );
 
-        let sheet_pt = if is_sidebar_mode { px(28.0) } else { px(0.0) };
-
         let sheet = div()
             .id(ElementId::named_usize("terminal-sheet", 0))
             .relative()
@@ -1389,7 +1460,6 @@ impl Render for AtlasView {
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .pt(sheet_pt)
             .overflow_hidden()
             .bg(sheet_bg)
             .on_drop::<gpui::ExternalPaths>(cx.listener(
@@ -1400,39 +1470,29 @@ impl Render for AtlasView {
             ))
             .child(body);
 
-        let sheet_with_controls = if is_sidebar_mode {
+        let sheet_with_controls = if self.floating_controls_visible {
             let tb = theme.clone();
-            let drag_band = div()
-                .id(ElementId::named_usize("floating-drag-band-full", 0))
-                .absolute()
-                .top_0()
-                .left_0()
-                .right(px(120.0))
-                .h(px(36.0))
-                .flex()
-                .flex_row()
-                .child(caption_spacer(0));
-
-            // Floating controls in the top-right corner
             let mut controls_bar = div()
                 .id(ElementId::named_usize("floating-controls-bar", 0))
                 .absolute()
-                .top(px(2.0))
-                .right(px(2.0))
-                .h(px(28.0))
+                .top_0()
+                .right_0()
+                .h(px(tab_bar::TOP_BAR_HEIGHT))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(2.0));
+                .gap(px(FLOATING_SIDEBAR_BUTTON_GAP))
+                .rounded_bl(px(6.0))
+                .bg(chrome_bg)
+                .occlude();
 
             // If sidebar is hidden in sidebar mode: show subtle toggle pill [ | ] to restore it
-            if !is_sidebar_visible {
+            if self.floating_sidebar_toggle_visible() {
                 controls_bar = controls_bar.child(
                     div()
                         .id(ElementId::named_usize("floating-sidebar-toggle-btn", 0))
-                        .w(px(26.0))
+                        .w(px(FLOATING_SIDEBAR_BUTTON_WIDTH))
                         .h(px(26.0))
-                        .mr(px(4.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1454,46 +1514,7 @@ impl Render for AtlasView {
                 );
             }
 
-            // Window controls: minimize, maximize/restore, close
-            let controls = [
-                (icons::WINDOW_MINIMIZE, false),
-                (if zoomed { icons::WINDOW_RESTORE } else { icons::WINDOW_MAXIMIZE }, false),
-                (icons::WINDOW_CLOSE, true),
-            ];
-            for (index, (icon_path, is_close)) in controls.into_iter().enumerate() {
-                let button_theme = theme.clone();
-                let hover_id = HOVER_MARK_WINDOW + index as u64;
-                let is_hovered = self.hover_mark == Some(hover_id);
-                let hover_bg = if is_close { rgb(0xC42B1C) } else { button_theme.card_hover };
-                let ink = if is_hovered {
-                    if is_close { rgb(0xFFFFFF) } else { button_theme.chrome_fg_active }
-                } else {
-                    chrome_ink
-                };
-                let btn = div()
-                    .id(ElementId::named_usize("floating-window-control", index))
-                    .w(px(34.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.0))
-                    .hover(move |style| style.bg(hover_bg))
-                    .active(move |style| style.opacity(0.80))
-                    .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
-                        set_hover_mark(view, hover_id, *hovered, cx);
-                    }))
-                    .child(
-                        icons::window_control(icon_path).text_color(ink),
-                    )
-                    .on_click(cx.listener(move |_view, _: &ClickEvent, _window, cx| {
-                        crate::rounded_corners::window_button(index);
-                        cx.notify();
-                    }));
-                controls_bar = controls_bar.child(btn);
-            }
-
-            sheet.child(drag_band).child(controls_bar)
+            sheet.child(controls_bar.child(self.render_window_controls(&theme, zoomed, cx)))
         } else {
             sheet
         };
@@ -1556,9 +1577,6 @@ impl Render for AtlasView {
                 .child(bar)
                 .child(sheet_with_controls)
         } else if is_sidebar_visible {
-            // Sidebar layout with NO TOP BAR:
-            // Left: Full-height sidebar
-            // Right: Terminal sheet with floating controls in top-right
             container
                 .flex_row()
                 .child(self.render_sidebar(&theme, is_translucent, chrome_bg, sheet_bg, zoomed, cx))
@@ -1604,6 +1622,21 @@ impl Render for AtlasView {
                 }),
             )
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
+                if view.floating_controls_enabled() {
+                    let visible = view.floating_controls_visible;
+                    let show_controls = window.is_window_active()
+                        && (visible || event.pressed_button.is_none())
+                        && in_floating_controls_area(
+                            visible,
+                            view.floating_sidebar_toggle_visible(),
+                            f32::from(window.viewport_size().width - event.position.x),
+                            f32::from(event.position.y),
+                        );
+                    if visible != show_controls {
+                        view.floating_controls_visible = show_controls;
+                        cx.notify();
+                    }
+                }
                 view.update_link_hover(event.position, event.modifiers.control && window.is_window_active(), cx);
                 view.update_tab_drag(event, cx);
                 if let Some((split_id, axis, start_coord, start_ratio, container_scale)) = view.active_split_resize {
@@ -1659,6 +1692,11 @@ impl Render for AtlasView {
                         view.settings_last_scroll_time = std::time::Instant::now();
                         cx.notify();
                     }
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|view, event: &MouseUpEvent, _window, cx| {
+                if event.button == MouseButton::Left {
+                    view.finish_mouse_selection(cx);
                 }
             }))
             .on_mouse_up(
@@ -1742,9 +1780,22 @@ impl Render for AtlasView {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_opacity;
+    use super::{in_floating_controls_area, normalize_opacity};
     use crate::view::AtlasView;
     use alacritty_terminal::term::TermMode;
+
+    #[test]
+    fn floating_controls_hold_across_the_toolbar_and_resize_edges() {
+        assert!(in_floating_controls_area(false, false, 6.0, 6.0));
+        assert!(in_floating_controls_area(true, false, 6.0, 30.0));
+        assert!(in_floating_controls_area(true, false, 48.0, 30.0));
+        assert!(in_floating_controls_area(true, false, 131.0, 39.0));
+        assert!(!in_floating_controls_area(false, false, 48.0, 30.0));
+        assert!(!in_floating_controls_area(true, false, 137.0, 30.0));
+        assert!(in_floating_controls_area(true, true, 163.0, 39.0));
+        assert!(!in_floating_controls_area(true, true, 20.0, 45.0));
+        assert!(!in_floating_controls_area(true, true, -1.0, 10.0));
+    }
 
     #[test]
     fn saved_full_opacity_survives_load() {

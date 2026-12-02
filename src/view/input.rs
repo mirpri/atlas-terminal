@@ -261,14 +261,28 @@ impl AtlasView {
     }
 
     pub fn copy_selection(&self, cx: &mut Context<Self>) {
-        let Some(pane) = self.active_pane() else {
+        if let Some(pane) = self.active_pane() {
+            Self::copy_pane_selection(pane, cx);
+        }
+    }
+
+    fn copy_pane_selection(pane: &Pane, cx: &mut Context<Self>) {
+        let text = pane.session.borrow().term.selection_to_string();
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    pub(super) fn finish_mouse_selection(&mut self, cx: &mut Context<Self>) {
+        if self.mouse_down_point.take().is_none() {
             return;
-        };
-        let session = pane.session.borrow();
-        if let Some(text) = session.term.selection_to_string() {
-            if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+        }
+        let pane_index = self.mouse_down_pane.take();
+        if self.app_settings.copy_on_select
+            && let Some(index) = pane_index
+            && let Some(pane) = self.active_tab().and_then(|tab| tab.panes.get(index))
+        {
+            Self::copy_pane_selection(pane, cx);
         }
     }
 
@@ -289,6 +303,10 @@ impl AtlasView {
             let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
             sel.update(end, Side::Right);
             session.term.selection = Some(sel);
+            drop(session);
+            if self.app_settings.copy_on_select {
+                Self::copy_pane_selection(pane, cx);
+            }
             cx.notify();
         }
     }

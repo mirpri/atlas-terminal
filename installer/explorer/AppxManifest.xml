@@ -7,7 +7,7 @@
          xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap uap10 com desktop4 desktop5 rescap">
-  <Identity Name="AtlasPlus.Explorer.Dev" Publisher="CN=Atlas Plus Explorer Development" Version="0.1.0.0" ProcessorArchitecture="neutral" />
+  <Identity Name="AtlasPlus.Explorer.Dev" Publisher="CN=Atlas Plus Explorer Development" Version="0.1.0.2" ProcessorArchitecture="neutral" />
   <Properties>
     <DisplayName>Atlas+ Explorer Preview</DisplayName>
     <PublisherDisplayName>Atlas+ Contributors</PublisherDisplayName>
@@ -29,11 +29,15 @@
           <com:ComServer>
             <com:SurrogateServer DisplayName="Atlas+ Explorer Command">
               <com:Class Id="D982643B-B588-41D9-9292-D00C485DE393" Path="atlas_explorer_command.dll" ThreadingModel="STA" />
+              <com:Class Id="084F6C9C-03B2-4213-8DEE-C4E6C17B5894" Path="atlas_explorer_command.dll" ThreadingModel="STA" />
             </com:SurrogateServer>
           </com:ComServer>
         </com:Extension>
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="OpenFileLocationInAtlas" Clsid="084F6C9C-03B2-4213-8DEE-C4E6C17B5894" />
+            </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
               <desktop5:Verb Id="OpenFolderInAtlas" Clsid="D982643B-B588-41D9-9292-D00C485DE393" />
             </desktop5:ItemType>
