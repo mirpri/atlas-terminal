@@ -19,7 +19,6 @@ use crate::ui::overlay::{
     caption_spacer, set_hover_mark,
     HOVER_MARK_CAPSULE_CHEVRON, HOVER_MARK_CAPSULE_PLUS, HOVER_MARK_WINDOW,
 };
-use crate::workspace::format_tab_title;
 use super::AtlasView;
 
 pub(super) const TOP_BAR_HEIGHT: f32 = 40.0;
@@ -203,11 +202,7 @@ impl AtlasView {
             .child(chevron_btn);
 
         if let Some(tab) = self.tabs.get(self.active) {
-            let pane = tab.panes.get(tab.active_pane);
-            let label = match pane {
-                Some(pane) => tab.custom_title.clone().unwrap_or_else(|| format_tab_title(pane)),
-                None => "Terminal".to_string(),
-            };
+            let label = tab.title();
             let win_title = if label == "Terminal" || label.is_empty() {
                 "Atlas+".to_string()
             } else {

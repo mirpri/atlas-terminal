@@ -104,7 +104,26 @@ pub enum OscScannerEvent {
     SideBySideCompensation,
     HudNotification(String),
     CwdChanged(std::path::PathBuf),
+    DesktopNotification(String),
+    ShellMarker(ShellMarker),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMarker {
+    Prompt,
+    CommandStarted,
+    CommandFinished(Option<i32>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextOsc {
+    Hud,
+    Cwd,
+    Osc9,
+    Shell,
+}
+
+const MAX_TEXT_OSC_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScannerState {
@@ -117,10 +136,8 @@ enum ScannerState {
     PayloadEscape,
     PostImage,
     DropUntilEnd,
-    HudPayload,
-    HudEscape,
-    CwdPayload,
-    CwdEscape,
+    TextPayload(TextOsc),
+    TextEscape(TextOsc),
     Apc,
     KittyParams,
     KittyPayload,
@@ -193,7 +210,6 @@ pub struct Osc1337Scanner {
     params_buf: Vec<u8>,
     payload_buf: Vec<u8>,
     post_image_buf: Vec<u8>,
-    cwd_is_osc7: bool,
     kitty_chunk: Option<(KittyParams, Vec<u8>)>,
 }
 
@@ -211,7 +227,6 @@ impl Osc1337Scanner {
             params_buf: Vec::with_capacity(256),
             payload_buf: Vec::with_capacity(8192),
             post_image_buf: Vec::with_capacity(32),
-            cwd_is_osc7: false,
             kitty_chunk: None,
         }
     }
@@ -232,115 +247,55 @@ impl Osc1337Scanner {
                 }
                 ScannerState::Osc => {
                     self.header_buf.push(byte);
-                    let len = self.header_buf.len();
-
                     const PREFIX_IMG: &[u8] = b"1337;File=";
-                    const PREFIX_HUD: &[u8] = b"1338;hud;";
-                    const PREFIX_OSC7: &[u8] = b"7;";
-                    const PREFIX_OSC9_9: &[u8] = b"9;9;";
-
-                    let could_be_img = len <= PREFIX_IMG.len() && self.header_buf[..len] == PREFIX_IMG[..len];
-                    let could_be_hud = len <= PREFIX_HUD.len() && self.header_buf[..len] == PREFIX_HUD[..len];
-                    let could_be_osc7 = len <= PREFIX_OSC7.len() && self.header_buf[..len] == PREFIX_OSC7[..len];
-                    let could_be_osc9_9 = len <= PREFIX_OSC9_9.len() && self.header_buf[..len] == PREFIX_OSC9_9[..len];
-
-                    if could_be_img {
-                        if len == PREFIX_IMG.len() {
-                            if !clean_bytes.is_empty() {
-                                events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
-                            }
-                            self.header_buf.clear();
-                            self.params_buf.clear();
-                            self.state = ScannerState::Params;
-                        }
-                    } else if could_be_hud {
-                        if len == PREFIX_HUD.len() {
-                            if !clean_bytes.is_empty() {
-                                events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
-                            }
-                            self.header_buf.clear();
-                            self.payload_buf.clear();
-                            self.state = ScannerState::HudPayload;
-                        }
-                    } else if could_be_osc7 {
-                        if len == PREFIX_OSC7.len() {
-                            if !clean_bytes.is_empty() {
-                                events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
-                            }
-                            self.header_buf.clear();
-                            self.payload_buf.clear();
-                            self.cwd_is_osc7 = true;
-                            self.state = ScannerState::CwdPayload;
-                        }
-                    } else if could_be_osc9_9 {
-                        if len == PREFIX_OSC9_9.len() {
-                            if !clean_bytes.is_empty() {
-                                events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
-                            }
-                            self.header_buf.clear();
-                            self.payload_buf.clear();
-                            self.cwd_is_osc7 = false;
-                            self.state = ScannerState::CwdPayload;
-                        }
+                    const TEXT_PREFIXES: &[(&[u8], TextOsc)] = &[
+                        (b"1338;hud;", TextOsc::Hud),
+                        (b"7;", TextOsc::Cwd),
+                        (b"9;", TextOsc::Osc9),
+                        (b"133;", TextOsc::Shell),
+                    ];
+                    let header = self.header_buf.as_slice();
+                    let next = if header == PREFIX_IMG {
+                        self.params_buf.clear();
+                        Some(ScannerState::Params)
                     } else {
-                        // Mismatch with both OSC 1337 and OSC 1338: pass through
-                        clean_bytes.push(0x1B);
-                        clean_bytes.push(b']');
+                        TEXT_PREFIXES.iter().find_map(|&(prefix, kind)| {
+                            (header == prefix).then_some(ScannerState::TextPayload(kind))
+                        })
+                    };
+                    if let Some(next) = next {
+                        if !clean_bytes.is_empty() {
+                            events.push(OscScannerEvent::Bytes(std::mem::take(&mut clean_bytes)));
+                        }
+                        self.header_buf.clear();
+                        self.payload_buf.clear();
+                        self.state = next;
+                    } else if !PREFIX_IMG.starts_with(header)
+                        && !TEXT_PREFIXES.iter().any(|(prefix, _)| prefix.starts_with(header))
+                    {
+                        clean_bytes.extend_from_slice(b"\x1b]");
                         clean_bytes.extend_from_slice(&self.header_buf);
                         self.header_buf.clear();
                         self.state = ScannerState::Ground;
                     }
                 }
-                ScannerState::HudPayload => {
-                    if byte == 0x07 {
-                        // BEL terminated
-                        let payload = String::from_utf8_lossy(&self.payload_buf).to_string();
-                        events.push(OscScannerEvent::HudNotification(payload));
+                ScannerState::TextPayload(kind) => match byte {
+                    0x07 => self.finish_text_osc(kind, &mut events),
+                    0x1B => self.state = ScannerState::TextEscape(kind),
+                    0x18 | 0x1A => {
                         self.payload_buf.clear();
                         self.state = ScannerState::Ground;
-                    } else if byte == 0x1B {
-                        self.state = ScannerState::HudEscape;
-                    } else if self.payload_buf.len() < 8192 {
-                        self.payload_buf.push(byte);
                     }
-                }
-                ScannerState::HudEscape => {
+                    _ if self.payload_buf.len() <= MAX_TEXT_OSC_BYTES => self.payload_buf.push(byte),
+                    _ => {}
+                },
+                ScannerState::TextEscape(kind) => {
                     if byte == b'\\' {
-                        // ST terminated
-                        let payload = String::from_utf8_lossy(&self.payload_buf).to_string();
-                        events.push(OscScannerEvent::HudNotification(payload));
-                        self.payload_buf.clear();
-                        self.state = ScannerState::Ground;
+                        self.finish_text_osc(kind, &mut events);
                     } else {
-                        self.payload_buf.push(0x1B);
-                        self.payload_buf.push(byte);
-                        self.state = ScannerState::HudPayload;
-                    }
-                }
-                ScannerState::CwdPayload => {
-                    if byte == 0x07 {
-                        if let Some(path) = parse_osc_cwd(self.cwd_is_osc7, &self.payload_buf) {
-                            events.push(OscScannerEvent::CwdChanged(path));
-                        }
                         self.payload_buf.clear();
-                        self.state = ScannerState::Ground;
-                    } else if byte == 0x1B {
-                        self.state = ScannerState::CwdEscape;
-                    } else if self.payload_buf.len() < 4096 {
-                        self.payload_buf.push(byte);
-                    }
-                }
-                ScannerState::CwdEscape => {
-                    if byte == b'\\' {
-                        if let Some(path) = parse_osc_cwd(self.cwd_is_osc7, &self.payload_buf) {
-                            events.push(OscScannerEvent::CwdChanged(path));
-                        }
-                        self.payload_buf.clear();
-                        self.state = ScannerState::Ground;
-                    } else {
-                        self.payload_buf.push(0x1B);
-                        self.payload_buf.push(byte);
-                        self.state = ScannerState::CwdPayload;
+                        self.state = ScannerState::Escape;
+                        self.scan_prefix(byte, &mut clean_bytes, &mut events);
                     }
                 }
                 ScannerState::Params => {
@@ -492,6 +447,21 @@ impl Osc1337Scanner {
         }
 
         events
+    }
+
+    fn finish_text_osc(&mut self, kind: TextOsc, events: &mut Vec<OscScannerEvent>) {
+        let payload = self.payload_buf.as_slice();
+        if payload.len() <= MAX_TEXT_OSC_BYTES {
+            let event = match kind {
+                TextOsc::Hud => Some(OscScannerEvent::HudNotification(String::from_utf8_lossy(payload).into_owned())),
+                TextOsc::Cwd => parse_osc_cwd(true, payload).map(OscScannerEvent::CwdChanged),
+                TextOsc::Osc9 => parse_osc9(payload),
+                TextOsc::Shell => parse_shell_marker(payload).map(OscScannerEvent::ShellMarker),
+            };
+            events.extend(event);
+        }
+        self.payload_buf.clear();
+        self.state = ScannerState::Ground;
     }
 
     fn scan_prefix(&mut self, byte: u8, clean: &mut Vec<u8>, events: &mut Vec<OscScannerEvent>) {
@@ -784,6 +754,38 @@ pub fn compute_kitty_grid_size(
         ),
     };
     (c.min(grid_cols.max(1)), r.min(grid_rows.max(1)))
+}
+
+fn parse_osc9(payload: &[u8]) -> Option<OscScannerEvent> {
+    if let Some(cwd) = payload.strip_prefix(b"9;") {
+        return parse_osc_cwd(false, cwd).map(OscScannerEvent::CwdChanged);
+    }
+    let text = String::from_utf8_lossy(payload);
+    // OSC 9 also carries numeric ConEmu extensions such as taskbar progress.
+    if matches!(text.as_ref(), "5" | "10" | "12")
+        || text.split_once(';').is_some_and(|(code, _)| matches!(code.parse::<u8>(), Ok(1..=12)))
+    {
+        return None;
+    }
+    let message: String = text.chars().filter(|c| !c.is_control()).collect();
+    let message = message.trim();
+    (!message.is_empty()).then(|| OscScannerEvent::DesktopNotification(message.to_owned()))
+}
+
+fn parse_shell_marker(payload: &[u8]) -> Option<ShellMarker> {
+    let mut fields = std::str::from_utf8(payload).ok()?.split(';');
+    match fields.next()? {
+        "A" => Some(ShellMarker::Prompt),
+        "C" => Some(ShellMarker::CommandStarted),
+        "D" => {
+            let exit_code = match fields.next() {
+                None | Some("") => None,
+                Some(code) => Some(code.parse().ok()?),
+            };
+            Some(ShellMarker::CommandFinished(exit_code))
+        }
+        _ => None,
+    }
 }
 
 fn parse_osc_cwd(is_osc7: bool, payload: &[u8]) -> Option<std::path::PathBuf> {
@@ -1118,7 +1120,9 @@ mod tests {
                     OscScannerEvent::HudNotification(_)
                     | OscScannerEvent::Kitty(_)
                     | OscScannerEvent::CellSizeRequest
-                    | OscScannerEvent::CwdChanged(_) => {}
+                    | OscScannerEvent::CwdChanged(_)
+                    | OscScannerEvent::DesktopNotification(_)
+                    | OscScannerEvent::ShellMarker(_) => {}
                 }
             }
         }
@@ -1146,7 +1150,9 @@ mod tests {
                     OscScannerEvent::HudNotification(_)
                     | OscScannerEvent::Kitty(_)
                     | OscScannerEvent::CellSizeRequest
-                    | OscScannerEvent::CwdChanged(_) => {}
+                    | OscScannerEvent::CwdChanged(_)
+                    | OscScannerEvent::DesktopNotification(_)
+                    | OscScannerEvent::ShellMarker(_) => {}
                 }
             }
         }
@@ -1323,6 +1329,38 @@ mod tests {
             OscScannerEvent::Bytes(b) => assert_eq!(b, b"\x1b[42CNeweye@PC"),
             _ => panic!("Expected specs in chunk 2"),
         }
+    }
+
+    #[test]
+    fn notification_signals_survive_pty_read_boundaries() {
+        let input = b"before\x1b]133;C\x07\x1b]9;Turn complete\x1b\\\x1b]133;D;7\x07\x07after";
+        for split in 0..=input.len() {
+            let mut scanner = Osc1337Scanner::new();
+            let events = scanner.process(&input[..split]).into_iter()
+                .chain(scanner.process(&input[split..]));
+            let mut markers = Vec::new();
+            let mut alerts = Vec::new();
+            let mut bytes = Vec::new();
+            for event in events {
+                match event {
+                    OscScannerEvent::Bytes(data) => bytes.extend(data),
+                    OscScannerEvent::ShellMarker(marker) => markers.push(marker),
+                    OscScannerEvent::DesktopNotification(message) => alerts.push(message),
+                    _ => panic!("unexpected terminal event"),
+                }
+            }
+            assert_eq!(bytes, b"before\x07after", "split at byte {split}");
+            assert_eq!(markers, [ShellMarker::CommandStarted, ShellMarker::CommandFinished(Some(7))]);
+            assert_eq!(alerts, ["Turn complete"]);
+        }
+    }
+
+    #[test]
+    fn osc9_progress_and_working_directory_do_not_notify() {
+        let cwd = std::env::current_dir().unwrap();
+        let input = format!("\x1b]9;4;1;72\x07\x1b]9;9;{}\x1b\\", cwd.display());
+        let events = Osc1337Scanner::new().process(input.as_bytes());
+        assert!(matches!(events.as_slice(), [OscScannerEvent::CwdChanged(path)] if path == &cwd));
     }
 
     #[test]

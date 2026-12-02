@@ -7,6 +7,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid};
@@ -18,7 +19,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair,
 use smol::channel::{bounded, Receiver, Sender};
 
 use std::collections::HashMap;
-use crate::image_osc::{compute_image_grid_size, compute_kitty_grid_size, KittyAction, KittyImageData, Osc1337Scanner, OscScannerEvent};
+use crate::image_osc::{compute_image_grid_size, compute_kitty_grid_size, KittyAction, KittyImageData, Osc1337Scanner, OscScannerEvent, ShellMarker};
 
 /// An inline graphic placed on the terminal grid.
 #[derive(Clone)]
@@ -436,6 +437,32 @@ pub fn trim_working_set() {
 #[cfg(not(windows))]
 pub fn trim_working_set() {}
 
+pub(crate) enum TerminalNotice {
+    Desktop(String),
+    CommandFinished { elapsed: Duration, exit_code: Option<i32> },
+}
+
+#[derive(Default)]
+struct ShellCommandTimer(Option<Instant>);
+
+impl ShellCommandTimer {
+    fn observe(&mut self, marker: ShellMarker, now: Instant) -> Option<TerminalNotice> {
+        match marker {
+            ShellMarker::Prompt => self.0 = None,
+            ShellMarker::CommandStarted => {
+                self.0.get_or_insert(now);
+            }
+            ShellMarker::CommandFinished(exit_code) => {
+                return self.0.take().map(|start| TerminalNotice::CommandFinished {
+                    elapsed: now.saturating_duration_since(start),
+                    exit_code,
+                });
+            }
+        }
+        None
+    }
+}
+
 pub struct Session {
     pub term: Term<EventProxy>,
     pub parser: Processor,
@@ -474,6 +501,8 @@ pub struct Session {
     kitty_images: HashMap<u32, KittyImageData>,
     next_kitty_id: u32,
     osc_scanner: Osc1337Scanner,
+    shell_command_timer: ShellCommandTimer,
+    reported_focus: Option<bool>,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty>>,
     child: Option<Box<dyn Child + Send + Sync>>,
@@ -676,6 +705,12 @@ impl Session {
                          function global:jump { global:z @args }; \
                          $atlas_old = (Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock; \
                          function prompt { \
+                             $atlas_succeeded = $?; \
+                             if ($global:__AtlasCommandPending -and $nestedPromptLevel -eq 0) { \
+                                 $global:__AtlasCommandPending = $false; \
+                                 $atlas_status = [int](-not $atlas_succeeded); \
+                                 [Console]::Write(\"$([char]27)]133;D;$atlas_status$([char]7)\"); \
+                             }; \
                              try { \
                                  $loc = $ExecutionContext.SessionState.Path.CurrentLocation.Path; \
                                  [System.Environment]::CurrentDirectory = $loc; \
@@ -684,7 +719,10 @@ impl Session {
                                      atlas jump --add \"$loc\"; \
                                  } \
                              } catch {}; \
-                             if ($atlas_old) { & $atlas_old } else { 'PS ' + (Get-Location) + '> ' } \
+                             if ($atlas_old) { \
+                                 if (-not $atlas_succeeded) { Write-Error 'Command failed' -ErrorAction Ignore }; \
+                                 & $atlas_old \
+                             } else { 'PS ' + (Get-Location) + '> ' } \
                          }; \
                          try { \
                              if (Get-Command Register-ArgumentCompleter -ErrorAction SilentlyContinue) { \
@@ -698,6 +736,17 @@ impl Session {
                                  Set-PSReadLineOption -PredictionViewStyle InlineView -ErrorAction SilentlyContinue; \
                              } \
                          } catch {}; \
+                         $global:__AtlasReadLine = $function:PSConsoleHostReadLine; \
+                         if ($global:__AtlasReadLine -and $ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { \
+                             function global:PSConsoleHostReadLine { \
+                                 $atlas_line = & $global:__AtlasReadLine; \
+                                 if ($nestedPromptLevel -eq 0 -and -not [string]::IsNullOrWhiteSpace($atlas_line)) { \
+                                     $global:__AtlasCommandPending = $true; \
+                                     [Console]::Write(\"$([char]27)]133;C$([char]7)\"); \
+                                 }; \
+                                 $atlas_line \
+                             }; \
+                         }; \
                          function global:update-opencode { \
                              Write-Host 'Checking for OpenCode updates...' -ForegroundColor Cyan; \
                              if (Get-Command pnpm -ErrorAction SilentlyContinue) { \
@@ -955,6 +1004,8 @@ impl Session {
                 kitty_images: HashMap::new(),
                 next_kitty_id: 1,
                 osc_scanner: Osc1337Scanner::new(),
+                shell_command_timer: ShellCommandTimer::default(),
+                reported_focus: None,
                 writer: Some(writer),
                 master: Some(master),
                 child: Some(child),
@@ -966,8 +1017,9 @@ impl Session {
     }
 
     /// Feed PTY bytes into the terminal state machine, intercepting inline images.
-    pub fn feed(&mut self, bytes: &[u8]) {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<TerminalNotice> {
         let events = self.osc_scanner.process(bytes);
+        let mut notices = Vec::new();
 
         for event in events {
             match event {
@@ -1022,6 +1074,12 @@ impl Session {
                 }
                 OscScannerEvent::CwdChanged(path) => {
                     self.reported_cwd = Some(path);
+                }
+                OscScannerEvent::DesktopNotification(message) => {
+                    notices.push(TerminalNotice::Desktop(message));
+                }
+                OscScannerEvent::ShellMarker(marker) => {
+                    notices.extend(self.shell_command_timer.observe(marker, Instant::now()));
                 }
                 OscScannerEvent::CellSizeRequest => {
                     // Report whole logical pixels, rounded down to fit the requested cell area.
@@ -1123,6 +1181,7 @@ impl Session {
             let overflow = self.placed_images.len() - 32;
             self.placed_images.drain(0..overflow);
         }
+        notices
     }
 
     fn send_kitty_ok(&mut self, id: u32, number: u32, quiet: u8) {
@@ -1290,6 +1349,15 @@ impl Session {
                     _ => {}
                 }
             }
+        }
+    }
+
+    pub(crate) fn report_focus(&mut self, focused: bool) {
+        if !self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            self.reported_focus = None;
+        } else if self.reported_focus != Some(focused) {
+            self.reported_focus = Some(focused);
+            self.write_bytes(if focused { b"\x1b[I" } else { b"\x1b[O" });
         }
     }
 
@@ -1476,6 +1544,42 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_standalone_bel_raises_the_terminal_bell_event() {
+        let (tx, rx) = bounded(8);
+        let mut term = Term::new(Config::default(), &TermSize { cols: 80, rows: 24 }, EventProxy { tx });
+        let mut parser: Processor = Processor::new();
+        let mut scanner = Osc1337Scanner::new();
+        for event in scanner.process(b"\x1b]0;title\x07\x1b]9;notification\x07\x07") {
+            if let OscScannerEvent::Bytes(bytes) = event {
+                parser.advance(&mut term, &bytes);
+            }
+        }
+        let bells = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| matches!(event, SessionMsg::Event(Event::Bell)))
+            .count();
+        assert_eq!(bells, 1);
+    }
+
+    #[test]
+    fn shell_timer_pairs_start_and_end_once() {
+        let mut timer = ShellCommandTimer::default();
+        let start = Instant::now();
+        assert!(timer.observe(ShellMarker::CommandFinished(None), start).is_none());
+        assert!(timer.observe(ShellMarker::CommandStarted, start).is_none());
+        assert!(timer.observe(ShellMarker::CommandStarted, start + Duration::from_secs(1)).is_none());
+        let end = start + Duration::from_secs(12);
+        assert!(matches!(
+            timer.observe(ShellMarker::CommandFinished(Some(7)), end),
+            Some(TerminalNotice::CommandFinished { elapsed, exit_code: Some(7) })
+                if elapsed == Duration::from_secs(12)
+        ));
+        assert!(timer.observe(ShellMarker::CommandFinished(None), end).is_none());
+        timer.observe(ShellMarker::CommandStarted, end);
+        timer.observe(ShellMarker::Prompt, end);
+        assert!(timer.observe(ShellMarker::CommandFinished(None), end).is_none());
+    }
 
     #[test]
     fn cmd_wrapper_passes_the_file_as_one_quoted_argument() {

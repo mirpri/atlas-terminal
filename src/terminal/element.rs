@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::Line;
+use alacritty_terminal::index::{Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -32,7 +32,7 @@ pub struct TerminalElement {
     pub cursor_override: Option<CursorShape>,
     pub cursor_motion: crate::workspace::CursorMotionState,
     pub cursor_alpha: f32,
-    pub subpixel_y: f32,
+    pub scroll_fraction: f32,
     pub scrollbar_opacity: f32,
     pub scrollbar_dragging: bool,
     pub scrollbar_mode: String,
@@ -584,12 +584,13 @@ impl Element for TerminalElement {
         self.session.borrow_mut().grid_bounds = Some((left, top, cell_width, cell_height));
 
         // Snapshot the grid into paint-ready rows (no borrows outlive this block).
-        let (rows, cursor_cell, cursor_shape, selection_range, max_active_row, offset, placed_images, cur_history, is_alt_screen, is_target_wide) = {
+        let (rows, cursor_cell, cursor_shape, selection_range, max_active_row, offset, placed_images, cur_history, is_alt_screen, is_target_wide, subpixel_y) = {
             let session = self.session.borrow();
             let is_alt_screen = session.term.mode().contains(TermMode::ALT_SCREEN);
             let show_cursor = session.term.mode().contains(TermMode::SHOW_CURSOR);
             let content = session.term.renderable_content();
             let offset = content.display_offset as i32;
+            let subpixel_y = if offset > 0 { self.scroll_fraction * cell_height } else { 0.0 };
             let cursor_shape = self.cursor_override.unwrap_or(content.cursor.shape);
             let cursor_row = content.cursor.point.line.0 + offset;
             let cursor_col = content.cursor.point.column.0;
@@ -612,12 +613,23 @@ impl Element for TerminalElement {
             let cur_history = session.term.history_size() as i32;
             let mut is_target_wide = false;
             let mut rows: Vec<Row> = Vec::new();
-            for indexed in content.display_iter {
+            // A negative paint offset reveals part of the row just below the grid viewport.
+            let paint_rows = max_rows + usize::from(subpixel_y < 0.0);
+            let cells = if subpixel_y < 0.0 {
+                let grid = session.term.grid();
+                grid.iter_from(Point::new(Line(-offset - 1), grid.last_column()))
+            } else {
+                content.display_iter
+            };
+            for indexed in cells {
                 let point = indexed.point;
                 let cell = indexed.cell;
 
                 let virtual_row = point.line.0 + offset;
-                if virtual_row < 0 || (virtual_row as usize) >= max_rows {
+                if virtual_row >= paint_rows as i32 {
+                    break;
+                }
+                if virtual_row < 0 {
                     continue;
                 }
                 let row_index = virtual_row as usize;
@@ -741,15 +753,26 @@ impl Element for TerminalElement {
                 cur_history,
                 is_alt_screen,
                 is_target_wide,
+                subpixel_y,
             )
         };
 
         self.session.borrow_mut().max_active_row = max_active_row;
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if self.active_bg.a > 0.01 {
+        if self.active_bg.a > 0.01 {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 window.paint_quad(fill(bounds, self.active_bg));
-            }
+            });
+        }
+        let content_bounds = if subpixel_y < 0.0 {
+            bounds.intersect(&Bounds::from_corners(
+                point(bounds.left(), px(top)),
+                point(bounds.right(), px(top + cell_height * max_rows as f32)),
+            ))
+        } else {
+            bounds
+        };
+        window.with_content_mask(Some(ContentMask { bounds: content_bounds }), |window| {
 
         // Paint inline ghost-text autocomplete suggestion
         if let Some(ref ghost) = self.ghost_text {
@@ -762,7 +785,7 @@ impl Element for TerminalElement {
                 };
                 if ghost_col < cols {
                     let gx0 = left + cell_w * ghost_col as f32;
-                    let gy0 = top + cell_height * target_row as f32 + self.subpixel_y;
+                    let gy0 = top + cell_height * target_row as f32 + subpixel_y;
                     let ghost_fg = Rgba {
                         r: default_cursor.r,
                         g: default_cursor.g,
@@ -794,7 +817,7 @@ impl Element for TerminalElement {
         }
 
         for (row_index, row) in rows.iter().enumerate() {
-                let y0 = top + cell_height * row_index as f32 + self.subpixel_y;
+                let y0 = top + cell_height * row_index as f32 + subpixel_y;
                 let y1 = y0 + cell_height;
                 let x = |col: usize| left + cell_width * col as f32;
 
@@ -905,7 +928,6 @@ impl Element for TerminalElement {
                     }
                 }
             }
-        });
 
         // --------------------------------------------------------------------
         // Inline Images (OSC 1337 iTerm2 protocol)
@@ -940,7 +962,7 @@ impl Element for TerminalElement {
                     }
 
                     let img_x = left + cell_width * img.col as f32;
-                    let img_y = top + cell_height * screen_row as f32 + self.subpixel_y;
+                    let img_y = top + cell_height * screen_row as f32 + subpixel_y;
                     let img_w = (cell_width * render_cols as f32).min(avail_w);
                     let img_h = cell_height * img.rows as f32;
 
@@ -991,7 +1013,7 @@ impl Element for TerminalElement {
 
             if is_settled {
                 let cx0 = (left + cell_width * tgt_col_f).round().clamp(left, left + avail_w);
-                let cy0 = (top + cell_height * tgt_row_f + self.subpixel_y).round().clamp(top, top + avail_h);
+                let cy0 = (top + cell_height * tgt_row_f + subpixel_y).round().clamp(top, top + avail_h);
                 let cx1 = (cx0 + base_w).min(left + avail_w);
                 let cy1 = (cy0 + base_h).min(top + avail_h);
 
@@ -1047,10 +1069,10 @@ impl Element for TerminalElement {
                 let p_bl = get_corner_prog(-1.0, 1.0);
 
                 let px0 = (left + cell_width * prev_col).clamp(left, left + avail_w);
-                let py0 = (top + cell_height * prev_row + self.subpixel_y).clamp(top, top + avail_h);
+                let py0 = (top + cell_height * prev_row + subpixel_y).clamp(top, top + avail_h);
 
                 let tx0 = (left + cell_width * tgt_col_f).clamp(left, left + avail_w);
-                let ty0 = (top + cell_height * tgt_row_f + self.subpixel_y).clamp(top, top + avail_h);
+                let ty0 = (top + cell_height * tgt_row_f + subpixel_y).clamp(top, top + avail_h);
 
                 let tl = (px0 + (tx0 - px0) * p_tl, py0 + (ty0 - py0) * p_tl);
                 let tr = (px0 + base_w + (tx0 - px0) * p_tr, py0 + (ty0 - py0) * p_tr);
@@ -1107,7 +1129,7 @@ impl Element for TerminalElement {
                         continue;
                     }
                     let x0 = left + cell_width * col as f32;
-                    let y0 = top + cell_height * row as f32 + self.subpixel_y;
+                    let y0 = top + cell_height * row as f32 + subpixel_y;
 
                     let base_color = match ink_cell.hue {
                         0 => rgba(0x7EE787FF), // Mint
@@ -1151,7 +1173,7 @@ impl Element for TerminalElement {
 
         let mut grid_alignment = GridAlignment::default();
         for (row_index, row) in rows.iter().enumerate() {
-            let y0 = top + cell_height * row_index as f32 + self.subpixel_y;
+            let y0 = top + cell_height * row_index as f32 + subpixel_y;
             let x = |col: usize| left + cell_width * col as f32;
             let mut byte = 0usize;
             let mut cell = 0usize;
@@ -1310,7 +1332,7 @@ impl Element for TerminalElement {
                     );
                     let max_x = (f32::from(bounds.right()) - f32::from(line.width) - 4.0).max(left);
                     let px0 = (left + cell_width * target_col as f32).min(max_x);
-                    let py0 = top + cell_height * target_row as f32 + self.subpixel_y;
+                    let py0 = top + cell_height * target_row as f32 + subpixel_y;
                     window.paint_quad(fill(
                         Bounds::new(
                             point(px(px0 - 2.0), px(py0)),
@@ -1327,6 +1349,7 @@ impl Element for TerminalElement {
                 }
             }
         }
+        });
 
         // --------------------------------------------------------------------
         // Floating scrollbar indicator & drag handle (Apple/macOS style)
@@ -1347,14 +1370,15 @@ impl Element for TerminalElement {
                 let session = self.session.borrow();
                 (session.term.history_size(), session.term.renderable_content().display_offset)
             };
-            let display_rows = rows.len().max(1);
+            let display_rows = max_rows.max(1);
             let total_lines = history + display_rows;
             let view_height = f32::from(bounds.size.height);
             let thumb_height = ((display_rows as f32 / total_lines as f32) * view_height)
                 .max(24.0)
                 .min(view_height - 8.0);
             let scroll_ratio = if history > 0 {
-                (history.saturating_sub(offset)) as f32 / history.max(1) as f32
+                let visual_offset = offset as f32 + subpixel_y / cell_height;
+                1.0 - (visual_offset / history as f32).clamp(0.0, 1.0)
             } else {
                 1.0
             };

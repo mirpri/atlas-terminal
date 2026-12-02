@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClickEvent, Context, ElementId, FontWeight, IntoElement,
-    MouseButton, Pixels, Rgba, Window, canvas, div, px, relative, rgba,
+    Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, IntoElement,
+    MouseButton, Pixels, Rgba, SharedString, Stateful, Window, canvas, div, px, relative, rgba,
 };
 
 use crate::discovery::{Launcher, LauncherKind};
@@ -106,6 +106,85 @@ pub fn caption_spacer(slot: usize) -> impl IntoElement {
         )
 }
 
+pub(super) const MENU_ROW_HEIGHT: f32 = 28.0;
+pub(super) const MENU_ROW_GAP: f32 = 2.0;
+pub(super) const MENU_PADDING: f32 = 6.0;
+pub(super) const MENU_ROW_INSET: f32 = 8.0;
+pub(super) const MENU_ICON_GAP: f32 = 8.0;
+pub(super) const MENU_DIVIDER_HEIGHT: f32 = 7.0;
+
+pub(super) fn menu_surface(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(theme.elevated_bg)
+        .shadow_xl()
+}
+
+pub(super) fn menu_divider(theme: &Theme) -> Div {
+    div()
+        .h(px(1.0))
+        .my(px((MENU_DIVIDER_HEIGHT - 1.0) / 2.0))
+        .flex_none()
+        .bg(theme.hairline)
+}
+
+pub(super) fn menu_icon(icon: &'static str, theme: &Theme) -> Div {
+    div()
+        .w(px(18.0))
+        .flex_none()
+        .flex()
+        .justify_center()
+        .child(icons::icon(icon).size(px(15.0)).text_color(theme.chrome_fg))
+}
+
+pub(super) fn menu_item(
+    id: ElementId,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(MENU_ROW_HEIGHT))
+        .flex_none()
+        .px(px(MENU_ROW_INSET))
+        .flex()
+        .items_center()
+        .gap(px(MENU_ICON_GAP))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .child(menu_icon(icon, theme))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(theme.chrome_fg_active)
+                .child(label.into()),
+        )
+}
+
+pub(super) fn menu_shortcut(label: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .min_w(px(0.0))
+        .max_w(relative(0.43))
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .bg(theme.soft_bg)
+        .text_size(px(10.5))
+        .line_height(px(17.0))
+        .text_color(theme.chrome_fg)
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(label.into())
+}
+
 /// Unified Launch & Action Menu anchored under the left-side ( + │ ▾ ) capsule.
 pub fn profile_menu(
     view: &AtlasView,
@@ -130,7 +209,7 @@ pub fn profile_menu(
         }
     };
     let available_height = (viewport_height - menu_top - px(8.0)).max(px(0.0));
-    let mut menu = div()
+    let mut menu = menu_surface(theme)
         .id(ElementId::named_usize("launch-menu-dropdown", 0))
         .absolute()
         .top(menu_top)
@@ -138,20 +217,13 @@ pub fn profile_menu(
         .w(px(256.0))
         .max_h(available_height.min(px(490.0)))
         .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .p(px(6.0))
-        .gap(px(2.0))
-        .rounded(px(10.0))
-        .bg(theme.elevated_bg)
-        .border_1()
-        .border_color(theme.elevated_border)
-        .shadow_xl();
+        .p(px(MENU_PADDING))
+        .gap(px(MENU_ROW_GAP));
 
     let make_header = |title: &'static str| {
         div()
             .flex_none()
-            .px(px(8.0))
+            .px(px(MENU_ROW_INSET))
             .pt(px(6.0))
             .pb(px(2.0))
             .text_size(px(10.0))
@@ -160,57 +232,20 @@ pub fn profile_menu(
             .child(title)
     };
 
-    let make_divider = || {
-        div()
-            .h(px(1.0))
-            .flex_none()
-            .my(px(3.0))
-            .bg(theme.hairline)
-    };
-
-    let menu_row = |id: ElementId| {
-        div()
-            .id(id)
-            .h(px(28.0))
-            .flex_none()
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(move |style| style.bg(item_hover))
-    };
-    let row_icon = |icon| {
-        div()
-            .w(px(18.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icons::icon(icon).size(px(15.0)).text_color(theme.chrome_fg))
-    };
+    let menu_row = |id, icon, label| menu_item(id, icon, label, theme).hover(move |style| style.bg(item_hover));
     menu = menu.child(
-        menu_row("manage-profiles".into())
-            .text_size(px(13.0))
-            .text_color(theme.chrome_fg_active)
-            .child(row_icon(icons::SLIDERS))
-            .child("Manage Profiles…")
+        menu_row("manage-profiles".into(), icons::SLIDERS, SharedString::from("Manage Profiles…"))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.dismiss_profile(cx);
                 view.open_profiles_settings(window, cx);
             })),
     );
 
-    menu = menu.child(make_divider());
+    menu = menu.child(menu_divider(theme));
 
     let launch_row = |id, launcher: Launcher<'_>, label: String| {
         let profile = launcher.profile;
-        menu_row(id)
-            .text_size(px(13.0))
-            .text_color(theme.chrome_fg_active)
-            .child(row_icon(launcher.icon))
-            .child(label)
+        menu_row(id, launcher.icon, label.into())
             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 view.new_tab(profile.clone(), cx);
                 view.dismiss_profile(cx);
@@ -229,7 +264,7 @@ pub fn profile_menu(
         for (index, (label, launcher)) in shells.enumerate() {
             menu = menu.child(launch_row(ElementId::named_usize("profile-shell-item", index), launcher, label));
         }
-        menu = menu.child(make_divider());
+        menu = menu.child(menu_divider(theme));
     }
 
     for (kind, heading, row_id) in [
@@ -245,7 +280,7 @@ pub fn profile_menu(
             let label = launcher.title.to_owned();
             menu = menu.child(launch_row(ElementId::named_usize(row_id, index), launcher, label));
         }
-        menu = menu.child(make_divider());
+        menu = menu.child(menu_divider(theme));
     }
 
     // --- Section 3: Actions ---
@@ -253,33 +288,8 @@ pub fn profile_menu(
 
     // New Window (Ctrl+Shift+N)
     menu = menu.child(
-        menu_row(ElementId::named_usize("menu-item-new-window", 0))
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        row_icon(icons::WINDOW_NEW),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.chrome_fg_active)
-                            .child("New Window"),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(theme.soft_bg)
-                    .text_size(px(10.5))
-                    .text_color(theme.faint_fg)
-                    .child("Ctrl+Shift+N"),
-            )
+        menu_row("menu-item-new-window".into(), icons::WINDOW_NEW, "New Window".into())
+            .child(menu_shortcut("Ctrl + Shift + N", theme))
             .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                 view.dismiss_profile(cx);
                 view.new_window(cx);
@@ -288,16 +298,7 @@ pub fn profile_menu(
 
     // Rescan Environment item
     menu = menu.child(
-        menu_row(ElementId::named_usize("menu-item-rescan", 0))
-            .child(
-                row_icon(icons::RADAR),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(theme.chrome_fg_active)
-                    .child("Rescan Environment"),
-            )
+        menu_row("menu-item-rescan".into(), icons::RADAR, "Rescan Environment".into())
             .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                 view.dismiss_profile(cx);
                 view.rescan_environment(cx);
@@ -306,33 +307,8 @@ pub fn profile_menu(
 
     // Settings item (Ctrl+,)
     menu = menu.child(
-        menu_row(ElementId::named_usize("menu-item-settings", 0))
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        row_icon(icons::SETTINGS),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.chrome_fg_active)
-                            .child("Settings"),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(theme.soft_bg)
-                    .text_size(px(10.5))
-                    .text_color(theme.faint_fg)
-                    .child("Ctrl+,"),
-            )
+        menu_row("menu-item-settings".into(), icons::SETTINGS, "Settings".into())
+            .child(menu_shortcut("Ctrl + ,", theme))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.dismiss_profile(cx);
                 view.open_settings_tab(window, cx);
@@ -341,16 +317,7 @@ pub fn profile_menu(
 
     // Check for updates item
     menu = menu.child(
-        menu_row(ElementId::named_usize("menu-item-updates", 0))
-            .child(
-                row_icon(icons::CLOUD_DOWNLOAD),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(theme.chrome_fg_active)
-                    .child("Check for Updates"),
-            )
+        menu_row("menu-item-updates".into(), icons::CLOUD_DOWNLOAD, "Check for Updates".into())
             .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                 view.dismiss_profile(cx);
                 view.check_updates_manual(cx);
@@ -359,33 +326,8 @@ pub fn profile_menu(
 
     // Command palette item (Ctrl+K)
     menu = menu.child(
-        menu_row(ElementId::named_usize("menu-item-palette", 0))
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        row_icon(icons::SEARCH),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.chrome_fg_active)
-                            .child("Command Palette"),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(theme.soft_bg)
-                    .text_size(px(10.5))
-                    .text_color(theme.faint_fg)
-                    .child("Ctrl+K"),
-            )
+        menu_row("menu-item-palette".into(), icons::SEARCH, "Command Palette".into())
+            .child(menu_shortcut("Ctrl + K", theme))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.dismiss_profile(cx);
                 view.open_palette(window, cx);

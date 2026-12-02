@@ -24,6 +24,9 @@ pub(crate) fn pointer_over_window() -> bool {
     false
 }
 pub fn set_window_title(_title: &str) {}
-pub fn send_desktop_notification(_title: &str, _message: &str) {}
+pub(crate) fn notification_clicks() -> smol::channel::Receiver<u64> {
+    smol::channel::unbounded().1
+}
+pub(crate) fn send_desktop_notification(_title: &str, _message: &str, _tab_id: u64) {}
 pub fn set_grid_snap_enabled(_enabled: bool) {}
 pub fn set_grid_snap(_cw: f32, _ch: f32, _fw: f32, _fh: f32) {}

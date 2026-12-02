@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, ElementId, IntoElement,
-    Keystroke, MouseButton, MouseDownEvent, Pixels, Window, div, px, relative,
+    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement,
+    Keystroke, MouseButton, MouseDownEvent, Pixels, Size, Window, div, px, relative,
 };
 
 use crate::discovery::LauncherKind;
@@ -16,6 +16,10 @@ use crate::theme::Theme;
 use crate::view::AtlasView;
 use crate::workspace::SplitAxis;
 use super::animation::{ease_apple_snappy, OVERLAY_IN_MS, OVERLAY_OUT_MS};
+use super::overlay::{
+    MENU_DIVIDER_HEIGHT, MENU_ICON_GAP, MENU_PADDING, MENU_ROW_GAP, MENU_ROW_HEIGHT, MENU_ROW_INSET,
+    menu_divider, menu_icon, menu_item, menu_shortcut, menu_surface,
+};
 
 /// Category of items in the command palette (Antigravity-style switcher).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,7 +446,7 @@ impl AtlasView {
             }
             let mut shortcut = self.shortcut_for_palette_command(*cmd);
             if shortcut.is_empty() && !default_sc.is_empty() {
-                shortcut = default_sc.to_string();
+                shortcut = default_sc.replace(' ', " + ");
             }
             all_items.push(PaletteItem {
                 action: PaletteAction::Command(*cmd),
@@ -962,45 +966,43 @@ impl AtlasView {
         }
     }
 
-    pub fn palette(&self, theme: &Theme, viewport_height: Pixels, cx: &mut Context<Self>) -> AnyElement {
-        let top = px(58.0);
-        let panel_max_height = (viewport_height - top - px(8.0)).max(px(0.0));
-        let input_height = px(48.0);
-        let divider_height = px(1.0);
-        let list_max_height = (panel_max_height - input_height - divider_height - px(2.0))
-            .max(px(0.0))
-            .min(px(380.0));
+    pub fn palette(&self, theme: &Theme, viewport: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let top = px((f32::from(viewport.height) * 0.13).clamp(18.0, 52.0));
+        let panel_max_height = (viewport.height - top - px(8.0)).max(px(0.0));
+        let input_height = px(42.0);
+        let available_list_height = f32::from(panel_max_height - input_height - px(MENU_DIVIDER_HEIGHT)).max(0.0);
+        let row_stride = MENU_ROW_HEIGHT + MENU_ROW_GAP;
+        let list_inset = 2.0 * MENU_PADDING - MENU_ROW_GAP;
+        let visible_rows = ((available_list_height - list_inset) / row_stride).floor().clamp(1.0, 10.0);
+        let list_max_height = px((visible_rows * row_stride + list_inset).min(available_list_height));
+        let narrow = viewport.width < px(370.0);
         let matches = self.palette_matches();
         let closing = self.palette_closing;
         let active_cat = self.palette_category;
         let cat_menu_open = self.palette_category_menu_open;
+        let has_query = !self.palette_query.is_empty();
 
-        // Category pill button on left
         let cat_btn = div()
             .id(ElementId::named_usize("palette-category-btn", 0))
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .h(px(28.0))
-            .px(px(10.0))
+            .gap(px(MENU_ICON_GAP))
+            .h(px(24.0))
+            .px(px(MENU_ROW_INSET))
             .rounded(px(6.0))
-            .bg(if cat_menu_open { theme.card_active } else { theme.soft_bg })
+            .bg(if cat_menu_open { theme.card_active } else { theme.elevated_bg })
             .cursor_pointer()
             .hover(move |s| s.bg(theme.card_hover))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.chrome_fg_active)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.chrome_fg)
                     .child(active_cat.label()),
             )
-            .child(
-                icons::icon(icons::CHEVRON_DOWN)
-                    .size(px(10.0))
-                    .text_color(theme.faint_fg),
-            )
+            .when(!narrow, |button| button.child(menu_shortcut("Tab", theme).max_w_full()))
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 view.palette_category_menu_open = !view.palette_category_menu_open;
@@ -1008,95 +1010,81 @@ impl AtlasView {
                 cx.notify();
             }));
 
-        let mut text_row = div()
+        let text_row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(3.0))
             .flex_1()
             .min_w(px(0.0))
-            .text_size(px(14.0));
-        if self.palette_query.is_empty() {
-            if self.cursor_on {
-                text_row = text_row.child(
-                    div().w(px(2.0)).h(px(18.0)).rounded_full().bg(theme.accent),
-                );
-            }
-            text_row = text_row.child(div().min_w(px(0.0)).truncate().text_color(theme.faint_fg).child(active_cat.placeholder()));
+            .text_size(px(15.0))
+            .line_height(px(20.0));
+        let caret = div()
+            .flex_none()
+            .w(px(1.0))
+            .h(px(17.0))
+            .rounded_full()
+            .bg(theme.accent)
+            .opacity(if self.cursor_on { 1.0 } else { 0.0 });
+        let text = div()
+            .min_w(px(0.0))
+            .truncate()
+            .text_color(if has_query { theme.chrome_fg_active } else { theme.chrome_fg })
+            .child(if has_query {
+                self.palette_query.clone()
+            } else if narrow {
+                "Search…".to_owned()
+            } else {
+                active_cat.placeholder().to_owned()
+            });
+        let text_row = if has_query {
+            text_row.child(text).child(caret)
         } else {
-            text_row = text_row.child(
-                div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_color(theme.chrome_fg_active)
-                    .child(self.palette_query.clone()),
-            );
-            if self.cursor_on {
-                text_row = text_row.child(
-                    div().w(px(2.0)).h(px(18.0)).rounded_full().bg(theme.accent),
-                );
-            }
-        }
+            text_row.child(caret).child(text)
+        };
 
-        // Right side hints & clear button
-        let mut right_section = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0));
-
-        if !self.palette_query.is_empty() {
-            right_section = right_section.child(
-                div()
-                    .id(ElementId::named_usize("palette-clear-btn", 0))
-                    .p(px(4.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.card_hover))
-                    .child(icons::icon(icons::CLOSE).size(px(13.0)).text_color(theme.faint_fg))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|view, _: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        view.palette_query.clear();
-                        view.palette_index = 0;
-                        view.palette_anim_index = 0.0;
-                        view.palette_scroll_handle.set_offset(gpui::Point::default());
-                        window.focus(&view.palette_focus);
-                        cx.notify();
-                    })),
-            );
-        }
-
-        right_section = right_section.child(
+        let clear_btn = has_query.then(|| {
             div()
-                .px(px(6.0))
-                .py(px(2.0))
+                .id(ElementId::named_usize("palette-clear-btn", 0))
+                .size(px(22.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded(px(4.0))
-                .bg(theme.soft_bg)
-                .text_size(px(10.5))
-                .text_color(theme.faint_fg)
-                .child("Tab ⇄"),
-        );
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.card_hover))
+                .child(icons::icon(icons::CLOSE).size(px(12.0)).text_color(theme.faint_fg))
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.palette_query.clear();
+                    view.palette_index = 0;
+                    view.palette_anim_index = 0.0;
+                    view.palette_scroll_handle.set_offset(gpui::Point::default());
+                    window.focus(&view.palette_focus);
+                    cx.notify();
+                }))
+        });
 
         let input_row = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(MENU_ICON_GAP))
             .h(input_height)
             .flex_none()
-            .px(px(14.0))
-            .text_color(theme.chrome_fg)
-            .child(cat_btn)
+            .px(px(MENU_PADDING + MENU_ROW_INSET))
+            .when(!narrow, |row| row.child(menu_icon(icons::SEARCH, theme)))
             .child(text_row)
-            .child(right_section);
+            .when_some(clear_btn, |row, button| row.child(button))
+            .child(cat_btn);
 
         let mut list = div()
             .id(ElementId::named_usize("palette-list", 0))
             .flex()
             .flex_col()
-            .px(px(10.0))
-            .py(px(8.0))
-            .gap(px(4.0))
+            .p(px(MENU_PADDING))
+            .gap(px(MENU_ROW_GAP))
             .relative()
             .min_h(px(0.0))
             .max_h(list_max_height)
@@ -1107,113 +1095,38 @@ impl AtlasView {
             list = list.child(
                 div()
                     .flex()
-                    .flex_col()
+                    .h(px(40.0))
+                    .flex_none()
                     .items_center()
                     .justify_center()
-                    .py(px(28.0))
-                    .gap(px(6.0))
-                    .child(
-                        icons::icon(icons::SEARCH)
-                            .size(px(22.0))
-                            .text_color(theme.faint_fg),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.faint_fg)
-                            .child("No matching items"),
-                    ),
+                    .text_size(px(12.0))
+                    .text_color(theme.faint_fg)
+                    .child("No matching items"),
             );
         } else {
             for (index, item) in matches.into_iter().enumerate() {
-                let action = item.action.clone();
+                let action = item.action;
                 let is_selected = index == self.palette_index;
-
-                let is_shortcut = !item.shortcut_or_badge.is_empty()
-                    && (item.shortcut_or_badge.contains("Ctrl")
-                        || item.shortcut_or_badge.contains("Alt")
-                        || item.shortcut_or_badge.contains("Shift")
-                        || item.shortcut_or_badge == "F11"
-                        || item.shortcut_or_badge == "R");
-
-                let right_badge = if item.shortcut_or_badge.is_empty() {
-                    div()
-                } else {
-                    div()
-                        .flex_none()
-                        .px(px(7.0))
-                        .py(px(2.5))
-                        .rounded(px(5.0))
-                        .bg(theme.soft_bg)
-                        .text_size(px(11.0))
-                        .font_weight(if is_shortcut { gpui::FontWeight::NORMAL } else { gpui::FontWeight::MEDIUM })
-                        .text_color(if is_selected { theme.chrome_fg_active } else { theme.faint_fg })
-                        .child(item.shortcut_or_badge.clone())
-                };
-
-                let hover_bg = theme.card_hover;
-                let active_bg = theme.card_active;
-                let row = div()
-                    .id(ElementId::named_usize("palette-item", index))
-                    .h(px(44.0))
-                    .flex_none()
-                    .px(px(12.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .when(is_selected, move |this| this.bg(active_bg))
-                    .when(!is_selected, move |this| this.hover(move |s| s.bg(hover_bg)))
-                    .child(
-                        div()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                icons::icon(item.icon)
-                                    .size(px(16.0))
-                                    .text_color(if is_selected { theme.accent } else { theme.chrome_fg }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.chrome_fg_active)
-                                    .line_height(px(16.0))
-                                    .truncate()
-                                    .child(item.title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(if is_selected { theme.chrome_fg } else { theme.faint_fg })
-                                    .line_height(px(14.0))
-                                    .truncate()
-                                    .child(item.subtitle),
-                            ),
-                    )
-                    .child(right_badge)
-                    .on_mouse_down(MouseButton::Left, cx.listener({
-                        let action = action.clone();
-                        move |view, _, window, cx| {
-                            cx.stop_propagation();
+                let is_shortcut = matches!(&action, PaletteAction::Command(_));
+                let row = menu_item(ElementId::named_usize("palette-item", index), item.icon, item.title, theme)
+                    .when(is_selected, |row| row.bg(theme.card_hover))
+                    .when(item.shortcut_or_badge == "Default", |row| {
+                        row.child(div().flex_none().text_size(px(11.0)).text_color(theme.chrome_fg).child("Default"))
+                    })
+                    .when(is_shortcut && !item.shortcut_or_badge.is_empty(), |row| {
+                        row.child(menu_shortcut(item.shortcut_or_badge, theme))
+                    })
+                    .on_mouse_move(cx.listener(move |view, _, _, cx| {
+                        if !view.palette_closing && !view.palette_category_menu_open && view.palette_index != index {
                             view.palette_index = index;
-                            view.run_palette_action(action.clone(), window, cx);
+                            view.preview_palette_theme_if_selected(cx);
+                            cx.notify();
                         }
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.palette_index = index;
+                        view.run_palette_action(action.clone(), window, cx);
                     }));
 
                 list = list.child(row);
@@ -1233,24 +1146,17 @@ impl AtlasView {
                     cx.notify();
                 }));
 
-            let category_top = px(44.0);
-            let mut menu = div()
+            let category_top = input_height - px(MENU_PADDING);
+            let mut menu = menu_surface(theme)
                 .id(ElementId::named_usize("palette-cat-menu", 0))
                 .absolute()
                 .top(category_top)
-                .max_h((panel_max_height - category_top - px(2.0)).max(px(0.0)))
+                .max_h((panel_max_height - category_top).max(px(0.0)))
                 .overflow_y_scroll()
-                .left(px(12.0))
-                .w(px(170.0))
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .p(px(6.0))
-                .rounded(px(10.0))
-                .bg(theme.elevated_bg)
-                .border_1()
-                .border_color(theme.elevated_border)
-                .shadow_xl()
+                .right(px(MENU_PADDING))
+                .w(px(142.0))
+                .gap(px(MENU_ROW_GAP))
+                .p(px(MENU_PADDING))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 });
@@ -1261,44 +1167,9 @@ impl AtlasView {
                 }
                 let is_sel = cat == active_cat;
                 let hover = theme.card_hover;
-                let mut item = div()
-                    .id(ElementId::named_usize("palette-cat-choice", cat as usize))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(32.0))
-                    .flex_none()
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer();
-
-                if is_sel {
-                    item = item.bg(theme.card_active);
-                } else {
-                    item = item.hover(move |s| s.bg(hover));
-                }
-
-                let item = item
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                icons::icon(cat.icon())
-                                    .size(px(13.0))
-                                    .text_color(if is_sel { theme.accent } else { theme.chrome_fg }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(if is_sel { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
-                                    .text_color(if is_sel { theme.chrome_fg_active } else { theme.chrome_fg })
-                                    .child(cat.label()),
-                            ),
-                    )
+                let item = menu_item(ElementId::named_usize("palette-cat-choice", cat as usize), cat.icon(), cat.label(), theme)
+                    .when(is_sel, |item| item.bg(hover))
+                    .when(!is_sel, |item| item.hover(move |style| style.bg(hover)))
                     .when(is_sel, |this| {
                         this.child(
                             icons::icon(icons::CHECK)
@@ -1326,25 +1197,19 @@ impl AtlasView {
         div()
             .absolute()
             .top(top)
-            .left(px(12.0))
-            .right(px(12.0))
+            .left(px(8.0))
+            .right(px(8.0))
             .flex()
             .flex_row()
             .justify_center()
             .child(
-                div()
+                menu_surface(theme)
                     .id(ElementId::named_usize("palette-panel", 0))
-                    .w(px(600.0))
+                    .w(px(456.0))
+                    .min_w(px(0.0))
                     .max_w(relative(1.0))
                     .max_h(panel_max_height)
-                    .flex()
-                    .flex_col()
                     .relative()
-                    .rounded(px(14.0))
-                    .bg(theme.elevated_bg)
-                    .border_1()
-                    .border_color(theme.elevated_border)
-                    .shadow_xl()
                     .track_focus(&self.palette_focus)
                     .on_scroll_wheel(|_event, _window, cx| {
                         cx.stop_propagation();
@@ -1354,7 +1219,7 @@ impl AtlasView {
                         window.focus(&view.palette_focus);
                     }))
                     .child(input_row)
-                    .child(div().h(divider_height).flex_none().bg(theme.hairline))
+                    .child(menu_divider(theme).mx(px(MENU_PADDING)))
                     .child(list)
                     .when_some(category_backdrop, |this, b| this.child(b))
                     .when_some(category_dropdown, |this, menu| this.child(menu)),
@@ -1369,7 +1234,7 @@ impl AtlasView {
                 .with_easing(ease_apple_snappy),
                 move |el, delta| {
                     let t = if closing { 1.0 - delta } else { delta };
-                    el.opacity(t).top(top - px(8.0 * (1.0 - t)))
+                    el.opacity(t).top(top - px(5.0 * (1.0 - t)))
                 },
             )
             .into_any_element()

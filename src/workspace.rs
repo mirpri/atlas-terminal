@@ -66,7 +66,7 @@ pub struct Pane {
     pub epoch: u64,
     /// Which profile this pane runs (Restart reuses it).
     pub profile: Profile,
-    /// Latest shell-reported title (OSC 0/2), e.g. `vite` or `user@host: /mnt/c/Users/me`.
+    /// Latest terminal-reported title (OSC 0/2), or the profile title by default.
     pub title: String,
     pub session: Rc<RefCell<Session>>,
     /// Working directory of the shell, polled from the process (`crate::cwd`).
@@ -84,8 +84,6 @@ pub struct Pane {
     pub focus_progress: f32,
     /// Smooth pane collapse on close.
     pub closing: bool,
-    /// Timestamp when a foreground command started running (for background job notifications).
-    pub cmd_start: Option<std::time::Instant>,
     /// Name/title of the currently running foreground command.
     pub running_cmd: Option<String>,
     /// Brand icon of the currently running foreground command.
@@ -109,6 +107,15 @@ pub struct Tab {
     pub motion: TabMotion,
     /// Per-tab isolated font size (zoom level). None uses global setting.
     pub font_size: Option<f32>,
+}
+
+impl Tab {
+    pub(crate) fn title(&self) -> &str {
+        self.custom_title
+            .as_deref()
+            .or_else(|| self.panes.get(self.active_pane).map(|pane| pane.title.as_str()))
+            .unwrap_or("Terminal")
+    }
 }
 
 #[derive(Default)]
@@ -302,93 +309,6 @@ pub fn git_cwd(pane: &Pane) -> Option<PathBuf> {
     pane.cwd.clone()
 }
 
-pub fn format_path_condensed(raw_path: &str) -> String {
-    let normalized = if let Some(rest) = raw_path.strip_prefix("/mnt/") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[1] == b'/' && bytes[0].is_ascii_alphabetic() {
-            format!("{}:/{}", (bytes[0] as char).to_ascii_uppercase(), &rest[2..])
-        } else {
-            raw_path.replace('\\', "/")
-        }
-    } else {
-        raw_path.replace('\\', "/")
-    };
-    let trimmed = normalized.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return "~".to_string();
-    }
-    let with_home = if let Some(home) = home_dir() {
-        let home_norm = home.display().to_string().replace('\\', "/");
-        let home_trimmed = home_norm.trim_end_matches('/');
-        if trimmed.eq_ignore_ascii_case(home_trimmed) {
-            "~".to_string()
-        } else if trimmed.len() > home_trimmed.len()
-            && trimmed[..home_trimmed.len()].eq_ignore_ascii_case(home_trimmed)
-            && trimmed.as_bytes().get(home_trimmed.len()) == Some(&b'/')
-        {
-            format!("~{}", &trimmed[home_trimmed.len()..])
-        } else {
-            trimmed.to_string()
-        }
-    } else {
-        trimmed.to_string()
-    };
-
-    if with_home == "~" {
-        return "~".to_string();
-    }
-
-    if with_home.chars().count() > 18 {
-        let parts: Vec<&str> = with_home.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() >= 2 {
-            format!("../{}", parts.last().unwrap())
-        } else if let Some(last) = parts.last() {
-            format!("../{}", last)
-        } else {
-            with_home
-        }
-    } else if let Some(stripped) = with_home.strip_prefix("~/") {
-        stripped.to_string()
-    } else {
-        with_home
-    }
-}
-
-pub fn format_tab_title(pane: &Pane) -> String {
-    let p_name = profile_title(&pane.profile);
-    let cmd = if let Some(ref running) = pane.running_cmd {
-        running.clone()
-    } else {
-        tab_name(&pane.title, "")
-    };
-    let path = if matches!(pane.profile, Profile::Wsl | Profile::WslDistro(_)) {
-        title_path(&pane.title).or_else(|| pane.cwd.as_ref().map(|d| d.display().to_string()))
-    } else {
-        pane.cwd
-            .as_ref()
-            .map(|d| d.display().to_string())
-            .or_else(|| title_path(&pane.title))
-    };
-
-    let dir = if let Some(p) = path {
-        format_path_condensed(&p)
-    } else {
-        "~".to_string()
-    };
-
-    let label_name = if !cmd.is_empty() && cmd != p_name {
-        cmd
-    } else {
-        p_name.to_string()
-    };
-
-    if dir == label_name || dir.is_empty() {
-        label_name
-    } else {
-        format!("{label_name} · {dir}")
-    }
-}
-
 /// Dynamic process brand mark for a pane, taking active foreground process into account.
 pub fn session_icon_for_pane(pane: &Pane) -> &'static str {
     if let Some(icon) = pane.running_icon {
@@ -512,42 +432,6 @@ pub fn git_branch(cwd: &Path) -> Option<String> {
             .trim()
             .to_string(),
     )
-}
-
-/// Sidebar/pane label for a tab: the shell-reported title when it reads as a
-/// real name (e.g. "vite"), the profile label when it is shell-ish, a prompt
-/// string (`user@host: /path`) or a bare path (the path itself is shown in
-/// the subtitle and status bar instead).
-pub fn tab_name(raw: &str, fallback: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let shellish = matches!(
-        lower.as_str(),
-        "powershell"
-            | "pwsh"
-            | "windows powershell"
-            | "powershell 7"
-            | "ubuntu"
-            | "wsl"
-            | "arch"
-            | "archlinux"
-            | "debian"
-            | "fedora"
-            | "kali"
-            | "alpine"
-            | "bash"
-            | "zsh"
-            | "fish"
-    ) || lower.contains("windows powershell");
-    let promptish = trimmed.contains('@') && trimmed.contains(':');
-    if trimmed.is_empty() || shellish || promptish || trimmed.contains(['\\', '/']) {
-        return fallback.to_string();
-    }
-    let mut name: String = trimmed.chars().take(24).collect();
-    if trimmed.chars().count() > 24 {
-        name.push('…');
-    }
-    name
 }
 
 /// Format dropped file/folder paths for shell pasting.

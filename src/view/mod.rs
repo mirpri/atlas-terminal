@@ -12,10 +12,9 @@ pub mod update;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Point;
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -132,6 +131,7 @@ pub struct AtlasView {
     pub(crate) about_open: bool,
     settings_workspace_tab: Option<SettingsWorkspaceTab>,
     focus_selected_tab_on_render: bool,
+    focused_terminal: Option<Weak<RefCell<Session>>>,
     pub(crate) reveal_selected_tab: bool,
     /// What's New tab mounted on top bar (stays until closed).
     pub(crate) about_tab_open: bool,
@@ -177,9 +177,8 @@ pub struct AtlasView {
     /// timer task unmounts it (cleared whenever the open flag drops).
     pub(crate) palette_closing: bool,
     pub(crate) profile_closing: bool,
-    /// Smooth scrolling: the pane being eased plus (position, target) display
-    /// offsets in lines. Bound to a session so tab switches stay safe.
-    pub(crate) scroll_anim: Option<(Rc<RefCell<Session>>, f32, f32)>,
+    /// Bound to a session so tab switches stay safe.
+    scroll_anim: Option<(Rc<RefCell<Session>>, scroll::ScrollMotion)>,
     /// Floating auto-hiding scrollbar opacity and activity timer.
     pub(crate) scrollbar_opacity: f32,
     pub(crate) scrollbar_drag: Option<ScrollbarDragState>,
@@ -389,6 +388,7 @@ impl AtlasView {
             about_open,
             settings_workspace_tab: None,
             focus_selected_tab_on_render: false,
+            focused_terminal: None,
             reveal_selected_tab: false,
             about_tab_open: about_open,
             profile_menu: false,
@@ -554,9 +554,27 @@ impl AtlasView {
         }
         window.focus(&view.focus);
         cx.observe_window_activation(window, |view, window, cx| {
+            view.sync_terminal_focus(window);
             if !window.is_window_active() {
                 view.clear_link_hover(cx);
                 view.dismiss_borderless_top_bar(cx);
+            }
+        }).detach();
+
+        let notification_clicks = crate::platform::notification_clicks();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(tab_id) = notification_clicks.recv().await {
+                let result = this.update_in(cx, |view, window, cx| {
+                    if view.activate_tab(TabKey::Terminal(tab_id), cx) {
+                        if !window.is_window_active() {
+                            window.activate_window();
+                        }
+                        cx.notify();
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
             }
         }).detach();
 
@@ -865,29 +883,8 @@ impl AtlasView {
                     }
 
                     // 7. Terminal smooth kinetic scrolling (unified into ticker)
-                    if let Some((session, pos, target)) = view.scroll_anim.clone() {
-                        view.last_scroll_time = std::time::Instant::now();
+                    if view.tick_scroll(now, dt) {
                         active_motion = true;
-                        let diff = target - pos;
-                        let factor = (1.0 - (-18.0 * dt).exp()).clamp(0.0, 1.0);
-                        let next = if diff.abs() < 0.02 {
-                            target
-                        } else {
-                            pos + diff * factor
-                        };
-                        let settled = next == target;
-                        view.scroll_anim = if settled {
-                            None
-                        } else {
-                            Some((session.clone(), next, target))
-                        };
-                        let mut guard = session.borrow_mut();
-                        let current = guard.term.renderable_content().display_offset as i32;
-                        let target_int = next.ceil() as i32;
-                        let delta = target_int - current;
-                        if delta != 0 {
-                            guard.term.scroll_display(Scroll::Delta(delta));
-                        }
                         needs_paint = true;
                     }
 
@@ -1136,6 +1133,26 @@ impl AtlasView {
         }
     }
 
+    fn sync_terminal_focus(&mut self, window: &Window) {
+        let next = if window.is_window_active() && self.focus.is_focused(window)
+            && !self.settings_open && !self.about_open
+        {
+            self.active_pane().map(|pane| Rc::downgrade(&pane.session))
+        } else {
+            None
+        };
+        if self.focused_terminal.as_ref().map(Weak::as_ptr) == next.as_ref().map(Weak::as_ptr) {
+            return;
+        }
+        if let Some(previous) = self.focused_terminal.take().and_then(|session| session.upgrade()) {
+            previous.borrow_mut().report_focus(false);
+        }
+        if let Some(session) = next.as_ref().and_then(Weak::upgrade) {
+            session.borrow_mut().report_focus(true);
+        }
+        self.focused_terminal = next;
+    }
+
     pub(crate) fn check_settings_reload(&mut self, cx: &mut Context<Self>) {
         if self.settings_open {
             return;
@@ -1163,6 +1180,7 @@ impl Render for AtlasView {
         if std::mem::take(&mut self.focus_selected_tab_on_render) {
             self.focus_main(window);
         }
+        self.sync_terminal_focus(window);
         if std::mem::take(&mut self.reveal_selected_tab) {
             self.reveal_selected_tab_in_chrome();
         }
@@ -1730,13 +1748,13 @@ impl Render for AtlasView {
             root = root.child(crate::ui::overlay::overlay_backdrop_with_scrim(
                 2,
                 self.palette_closing,
-                rgba(0x0000008C),
+                rgba(0x00000073),
                 |view, window, cx| {
                     view.close_palette(window, cx);
                 },
                 cx,
             ));
-            root = root.child(self.palette(&theme, window.viewport_size().height, cx));
+            root = root.child(self.palette(&theme, window.viewport_size(), cx));
         }
         if self.rename_open {
             root = root.child(overlay_backdrop(

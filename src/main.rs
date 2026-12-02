@@ -201,13 +201,6 @@ fn main() {
 
     #[cfg(windows)]
     unsafe {
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn SetCurrentProcessExplicitAppUserModelID(AppID: *const u16) -> i32;
-        }
-        let aumid: Vec<u16> = "Atlas.Terminal\0".encode_utf16().collect();
-        let _ = SetCurrentProcessExplicitAppUserModelID(aumid.as_ptr());
-
         #[link(name = "winmm")]
         unsafe extern "system" {
             fn timeBeginPeriod(uPeriod: u32) -> u32;
@@ -221,6 +214,8 @@ fn main() {
     let _ = std::fs::write(debug_log_path(), "atlas-terminal starting\n");
     let app_log = user_data_dir().join("logs").join("app.log");
     let _ = std::fs::write(&app_log, "atlas-terminal starting\n");
+    #[cfg(windows)]
+    platform::windows::register_app_identity();
     match wsl::default_distro() {
         Some(distro) => log_line(&format!(
             "wsl: default distro {} -> {} ({})",

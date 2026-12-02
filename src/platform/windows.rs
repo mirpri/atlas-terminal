@@ -3,7 +3,13 @@
 //! Windows 11 rounded corners, acrylic blur & full-bleed client area.
 //! Subclasses the HWND to handle WM_NCCALCSIZE and WM_NCHITTEST with native DWM composition.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex};
+use windows_sys::Win32::UI::Shell::{
+    NIM_DELETE, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 
 type Hwnd = *mut core::ffi::c_void;
 type Lparam = isize;
@@ -47,6 +53,8 @@ const WM_APP_BACKDROP: u32 = 0x8000 + 1;
 /// Private message: toggle borderless fullscreen on the window's UI thread
 /// (outside GPUI's event-dispatch borrow).
 const WM_APP_FULLSCREEN: u32 = 0x8000 + 2;
+const WM_APP_INITIAL_GRID_SNAP: u32 = 0x8000 + 3;
+const WM_APP_TRAY_NOTIFICATION: u32 = 0x8000 + 4;
 const HTCLIENT: Lresult = 1;
 const HTCAPTION: Lresult = 2;
 // ShowWindow commands.
@@ -153,6 +161,9 @@ static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 /// Top-level window handle, published once `apply` finds it.
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static NOTIFICATION_TABS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+static NOTIFICATION_CLICKS: LazyLock<(smol::channel::Sender<u64>, smol::channel::Receiver<u64>)> =
+    LazyLock::new(smol::channel::unbounded);
 static INITIAL_OPACITY: AtomicU32 = AtomicU32::new(f32::to_bits(1.0));
 /// Whether the app theme is dark; picks the acrylic frost tint colour.
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
@@ -450,10 +461,10 @@ pub fn set_caption_rect(slot: usize, x: f32, y: f32, w: f32, h: f32) {
     CAPTION_RECTS[base + 3].store((y + h).to_bits(), Ordering::Relaxed);
 }
 
-/// Grid snapping for interactive resizes: the view publishes the cell size
-/// and the non-grid part of the window (logical px) on every terminal paint.
+// Terminal paint supplies logical cell sizes and the space taken up by chrome.
 static SNAP_ENABLED: AtomicBool = AtomicBool::new(false);
-static INITIAL_SNAPPED: AtomicBool = AtomicBool::new(false);
+static FRAME_READY: AtomicBool = AtomicBool::new(false);
+static INITIAL_SNAP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SNAP_METRICS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 fn min_window_track_size(scale: f32) -> (i32, i32) {
@@ -471,64 +482,121 @@ pub fn set_grid_snap_enabled(enabled: bool) {
 
 /// `fixed_w`/`fixed_h`: window size minus the character grid, in logical px.
 pub fn set_grid_snap(cell_w: f32, cell_h: f32, fixed_w: f32, fixed_h: f32) {
-    SNAP_METRICS[0].store(cell_w.to_bits(), Ordering::Relaxed);
-    SNAP_METRICS[1].store(cell_h.to_bits(), Ordering::Relaxed);
-    SNAP_METRICS[2].store(fixed_w.to_bits(), Ordering::Relaxed);
-    SNAP_METRICS[3].store(fixed_h.to_bits(), Ordering::Relaxed);
-
-    if !INITIAL_SNAPPED.load(Ordering::Relaxed) && SNAP_ENABLED.load(Ordering::Relaxed) && cell_w >= 1.0 && cell_h >= 1.0 {
-        let raw = MAIN_HWND.load(Ordering::SeqCst);
-        if raw != 0 {
-            INITIAL_SNAPPED.store(true, Ordering::Relaxed);
-            let hwnd = raw as Hwnd;
-            if unsafe { IsZoomed(hwnd) } == 0 {
-                let mut rect = Rect::default();
-                if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
-                    let dpi = unsafe { GetDpiForWindow(hwnd) };
-                    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-                    let (cw, ch, fw, fh) = (cell_w * scale, cell_h * scale, fixed_w * scale, fixed_h * scale);
-                    let w = (rect.right - rect.left) as f32;
-                    let h = (rect.bottom - rect.top) as f32;
-                    let (min_w, min_h) = min_window_track_size(scale);
-                    let new_w = ((fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32).max(min_w);
-                    let new_h = ((fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32).max(min_h);
-                    if new_w != (rect.right - rect.left) || new_h != (rect.bottom - rect.top) {
-                        unsafe {
-                            SetWindowPos(
-                                hwnd,
-                                core::ptr::null_mut(),
-                                0,
-                                0,
-                                new_w,
-                                new_h,
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                    }
-                }
-            }
-        }
+    for (metric, value) in SNAP_METRICS.iter().zip([cell_w, cell_h, fixed_w, fixed_h]) {
+        metric.store(value.to_bits(), Ordering::Relaxed);
     }
+    if SNAP_ENABLED.load(Ordering::Relaxed) {
+        request_initial_grid_snap();
+    }
+}
+
+fn request_initial_grid_snap() {
+    if !FRAME_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let hwnd = MAIN_HWND.load(Ordering::SeqCst) as Hwnd;
+    if hwnd.is_null() || INITIAL_SNAP_REQUESTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Resize after the current paint, once the native frame covers the client area.
+    if unsafe { PostMessageW(hwnd, WM_APP_INITIAL_GRID_SNAP, 0, 0) } == 0 {
+        INITIAL_SNAP_REQUESTED.store(false, Ordering::Release);
+    }
+}
+
+fn snap_extent(size: i32, cell: f64, fixed: f64, minimum: i32) -> i32 {
+    let cells = (f64::from(size) - fixed) / cell;
+    // An extent rounded up to a physical pixel must still satisfy the minimum.
+    let min_cells = (((f64::from(minimum) - 1.0 - fixed) / cell).floor() + 1.0).max(1.0);
+    let extent = |count: f64| (fixed + count.max(min_cells) * cell).ceil() as i32;
+    let lower = extent(cells.floor());
+    let upper = extent(cells.ceil());
+    if size.abs_diff(lower) < size.abs_diff(upper) { lower } else { upper }
+}
+
+#[cfg(test)]
+mod grid_snap_tests {
+    use super::snap_extent;
+
+    #[test]
+    fn snaps_to_nearest_grid_with_window_chrome() {
+        assert_eq!(snap_extent(801, 8.0, 52.0, 200), 804);
+        assert_eq!(snap_extent(798, 8.0, 52.0, 200), 796);
+        assert_eq!(snap_extent(653, 20.0, 40.0, 200), 660);
+    }
+
+    #[test]
+    fn minimum_window_size_stays_on_grid() {
+        assert_eq!(snap_extent(200, 12.0, 38.0, 200), 206);
+        assert_eq!(snap_extent(200, 8.7, 0.0, 200), 201);
+    }
+
+    #[test]
+    fn fractional_physical_pixels_fit_full_cells() {
+        let snapped = snap_extent(206, 16.7, 13.7, 190);
+        assert_eq!(snapped, 198);
+        assert_eq!(snap_extent(snapped, 16.7, 13.7, 190), snapped);
+        assert_eq!(((f64::from(snapped) - 13.7) / 16.7).floor(), 11.0);
+    }
+}
+
+fn snapped_window_size(hwnd: Hwnd, width: i32, height: i32) -> Option<(i32, i32)> {
+    if !SNAP_ENABLED.load(Ordering::Relaxed) || is_fullscreen() || unsafe { IsZoomed(hwnd) } != 0 {
+        return None;
+    }
+    let [cw, ch, fw, fh] = SNAP_METRICS.each_ref().map(|metric| {
+        f64::from(f32::from_bits(metric.load(Ordering::Relaxed)))
+    });
+    if cw < 1.0 || ch < 1.0 || ![cw, ch, fw, fh].iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+    let (min_w, min_h) = min_window_track_size(scale as f32);
+    Some((
+        snap_extent(width, cw * scale, fw * scale, min_w),
+        snap_extent(height, ch * scale, fh * scale, min_h),
+    ))
+}
+
+fn snap_initial_window(hwnd: Hwnd) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+
+    if MOVE_RESIZE_ACTIVE.load(Ordering::Relaxed) || unsafe { IsIconic(hwnd) } != 0 {
+        return true;
+    }
+    let mut rect = Rect::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return false;
+    }
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let Some((new_w, new_h)) = snapped_window_size(hwnd, width, height) else {
+        return is_fullscreen() || unsafe { IsZoomed(hwnd) } != 0;
+    };
+    if (new_w, new_h) == (width, height) {
+        return true;
+    }
+    let resized = unsafe {
+        SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            0, 0, new_w, new_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    } != 0;
+    if resized {
+        crate::log_line(&format!("grid snap: startup {width}x{height} -> {new_w}x{new_h}"));
+    }
+    resized
 }
 
 /// Adjust a proposed WM_SIZING rect so the terminal grid fits whole cells.
 fn snap_sizing_rect(hwnd: Hwnd, edge: usize, rect: &mut Rect) {
-    if !SNAP_ENABLED.load(Ordering::Relaxed) || unsafe { IsZoomed(hwnd) } != 0 {
+    let Some((new_w, new_h)) =
+        snapped_window_size(hwnd, rect.right - rect.left, rect.bottom - rect.top)
+    else {
         return;
-    }
-    let m = |i: usize| f32::from_bits(SNAP_METRICS[i].load(Ordering::Relaxed));
-    let (cw, ch, fw, fh) = (m(0), m(1), m(2), m(3));
-    if cw < 1.0 || ch < 1.0 {
-        return;
-    }
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-    let (cw, ch, fw, fh) = (cw * scale, ch * scale, fw * scale, fh * scale);
-    let w = (rect.right - rect.left) as f32;
-    let h = (rect.bottom - rect.top) as f32;
-    let (min_w, min_h) = min_window_track_size(scale);
-    let new_w = ((fw + ((w - fw) / cw).round().max(1.0) * cw).round() as i32).max(min_w);
-    let new_h = ((fh + ((h - fh) / ch).round().max(1.0) * ch).round() as i32).max(min_h);
+    };
     // Edges: 1 left, 2 right, 3 top, 4 top-left, 5 top-right, 6 bottom,
     // 7 bottom-left, 8 bottom-right. Keep the opposite edge fixed.
     if matches!(edge, 1 | 4 | 7) {
@@ -1043,6 +1111,21 @@ unsafe extern "system" fn window_proc(
             apply_toggle_fullscreen(hwnd);
             0
         }
+        WM_APP_INITIAL_GRID_SNAP => {
+            if !snap_initial_window(hwnd) {
+                INITIAL_SNAP_REQUESTED.store(false, Ordering::Release);
+            }
+            0
+        }
+        WM_APP_TRAY_NOTIFICATION => {
+            let id = wparam as u32;
+            if handle_tray_notification_event(id, lparam as u32) {
+                let raw = hwnd as isize;
+                smol::spawn(smol::unblock(move || remove_tray_notification(raw as Hwnd, id)))
+                    .detach();
+            }
+            0
+        }
         _ => {
             let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
             if prev == 0 {
@@ -1238,6 +1321,8 @@ pub fn apply() {
                         window_rect.bottom - window_rect.top,
                     ));
                 }
+                FRAME_READY.store(true, Ordering::Release);
+                request_initial_grid_snap();
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1246,71 +1331,221 @@ pub fn apply() {
     });
 }
 
-/// Send a native Windows desktop notification asynchronously via Shell_NotifyIconW.
-/// Zero overhead, zero child processes spawned, zero PowerShell memory leaks.
-pub fn send_desktop_notification(title: &str, message: &str) {
+/// Publish the shell's notification branding for installed and portable builds.
+pub(crate) fn register_app_identity() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+    // Keep the AUMID stable so Windows retains notification preferences and grouping.
+    const APP_ID: &str = "Atlas.Terminal";
+    let app_id: Vec<u16> = APP_ID.encode_utf16().chain([0]).collect();
+    let status = unsafe { SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr()) };
+    if status < 0 {
+        crate::log_line(&format!(
+            "notification: setting the application ID failed ({status:#x})"
+        ));
+    }
+
+    let subkey: Vec<u16> = format!(r"Software\Classes\AppUserModelId\{APP_ID}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut key = null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut key,
+            null_mut(),
+        )
+    };
+    if status != 0 {
+        crate::log_line(&format!(
+            "notification: opening the application identity key failed ({status})"
+        ));
+        return;
+    }
+
+    let set_string = |name: &str, value: &std::ffi::OsStr| {
+        let name_wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let value: Vec<u16> = value.encode_wide().chain([0]).collect();
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                name_wide.as_ptr(),
+                0,
+                REG_SZ,
+                value.as_ptr().cast(),
+                std::mem::size_of_val(value.as_slice()) as u32,
+            )
+        };
+        if status != 0 {
+            crate::log_line(&format!("notification: registering {name} failed ({status})"));
+        }
+    };
+    set_string("DisplayName", std::ffi::OsStr::new("Atlas+"));
+    match notification_icon_path() {
+        Ok(icon) => set_string("IconUri", icon.as_os_str()),
+        Err(error) => crate::log_line(&format!(
+            "notification: saving the application icon failed ({error})"
+        )),
+    }
+    unsafe { RegCloseKey(key) };
+}
+
+fn notification_icon_path() -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+
+    const ICON: &[u8] = include_bytes!("../../assets/app-icon.png");
+    let data_dir = std::env::var_os("LOCALAPPDATA")
+        .map(|path| std::path::PathBuf::from(path).join("Atlas+"))
+        .unwrap_or_else(crate::user_data_dir);
+    let directory = std::path::absolute(data_dir.join("notifications"))?;
+    let icon = directory.join("app-icon.png");
+    if std::fs::read(&icon).is_ok_and(|bytes| bytes == ICON) {
+        return Ok(icon);
+    }
+
+    std::fs::create_dir_all(&directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(ICON)?;
+    temporary.persist(&icon)?;
+    Ok(icon)
+}
+
+pub(crate) fn notification_clicks() -> smol::channel::Receiver<u64> {
+    NOTIFICATION_CLICKS.1.clone()
+}
+
+fn handle_tray_notification_event(id: u32, event: u32) -> bool {
+    if !matches!(event, NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK) {
+        return false;
+    }
+    let Some(tab_id) = NOTIFICATION_TABS.lock().unwrap().remove(&id) else {
+        return false;
+    };
+    if event == NIN_BALLOONUSERCLICK {
+        let _ = NOTIFICATION_CLICKS.0.try_send(tab_id);
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn notification_clicks_route_to_their_own_tabs() {
+    NOTIFICATION_TABS.lock().unwrap().extend([(1, 42), (2, 17), (3, 42), (4, 99)]);
+    let clicks = notification_clicks();
+
+    assert!(handle_tray_notification_event(1, NIN_BALLOONTIMEOUT));
+    assert!(handle_tray_notification_event(4, NIN_BALLOONHIDE));
+    assert!(clicks.try_recv().is_err());
+
+    assert!(handle_tray_notification_event(3, NIN_BALLOONUSERCLICK));
+    assert!(handle_tray_notification_event(2, NIN_BALLOONUSERCLICK));
+    assert_eq!(clicks.try_recv(), Ok(42));
+    assert_eq!(clicks.try_recv(), Ok(17));
+
+    assert!(!handle_tray_notification_event(2, NIN_BALLOONUSERCLICK));
+    assert!(clicks.try_recv().is_err());
+}
+
+fn remove_tray_notification(hwnd: Hwnd, id: u32) {
+    let notification = NOTIFYICONDATAW {
+        cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: id,
+        ..Default::default()
+    };
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &notification); }
+}
+
+fn write_notification_text(buffer: &mut [u16], text: &str) {
+    let capacity = buffer.len().saturating_sub(1);
+    let mut remaining = &mut buffer[..capacity];
+    for character in text.chars() {
+        let len = character.len_utf16();
+        if remaining.len() < len {
+            break;
+        }
+        character.encode_utf16(&mut remaining[..len]);
+        remaining = &mut remaining[len..];
+    }
+}
+
+/// Send a native Windows notification through the notification area.
+pub(crate) fn send_desktop_notification(title: &str, message: &str, tab_id: u64) {
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+
+    static NEXT_NOTIFICATION_ID: AtomicU32 = AtomicU32::new(1);
+
     let raw = MAIN_HWND.load(Ordering::Relaxed);
     if raw == 0 {
         return;
     }
-    let title_utf16: Vec<u16> = title.encode_utf16().take(63).collect();
-    let msg_utf16: Vec<u16> = message.encode_utf16().take(255).collect();
+    let title = title.to_owned();
+    let message = message.to_owned();
 
     std::thread::spawn(move || {
         let hwnd = raw as Hwnd;
-        #[repr(C)]
-        struct NotifyIconDataW {
-            cb_size: u32,
-            h_wnd: Hwnd,
-            u_id: u32,
-            u_flags: u32,
-            u_callback_message: u32,
-            h_icon: *mut core::ffi::c_void,
-            sz_tip: [u16; 128],
-            dw_state: u32,
-            dw_state_mask: u32,
-            sz_info: [u16; 256],
-            u_timeout_or_version: u32,
-            sz_info_title: [u16; 64],
-            dw_info_flags: u32,
-            guid_item: [u8; 16],
-            h_balloon_icon: *mut core::ffi::c_void,
+        let id = NEXT_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+        let (tray_icon, balloon_icon) = unsafe {
+            let module = GetModuleHandleW(core::ptr::null());
+            let icon_resource = 1usize as *const u16;
+            let small = LoadImageW(module, icon_resource, IMAGE_ICON, 16, 16, LR_SHARED);
+            let large = LoadImageW(
+                module, icon_resource, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED,
+            );
+            let tray_icon = if small.is_null() {
+                LoadIconW(core::ptr::null_mut(), IDI_APPLICATION)
+            } else {
+                small
+            };
+            let balloon_icon = if large.is_null() { tray_icon } else { large };
+            (tray_icon, balloon_icon)
+        };
+        let mut notification = NOTIFYICONDATAW {
+            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: id,
+            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_INFO,
+            uCallbackMessage: WM_APP_TRAY_NOTIFICATION,
+            hIcon: tray_icon,
+            dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
+            hBalloonIcon: balloon_icon,
+            ..Default::default()
+        };
+        write_notification_text(&mut notification.szTip, "Atlas+");
+        write_notification_text(&mut notification.szInfoTitle, &title);
+        write_notification_text(&mut notification.szInfo, &message);
+
+        NOTIFICATION_TABS.lock().unwrap().insert(id, tab_id);
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &notification) } == 0 {
+            NOTIFICATION_TABS.lock().unwrap().remove(&id);
+            crate::log_line("notification: Shell_NotifyIconW rejected NIM_ADD");
+            return;
         }
+        crate::log_line("notification: Windows accepted the desktop notification");
 
-        const NIM_ADD: u32 = 0x00000000;
-        const NIM_MODIFY: u32 = 0x00000001;
-        const NIM_DELETE: u32 = 0x00000002;
-        const NIF_INFO: u32 = 0x00000010;
-        const NIIF_INFO: u32 = 0x00000001;
-
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn Shell_NotifyIconW(dwMessage: u32, lpData: *const NotifyIconDataW) -> i32;
-        }
-
-        let mut nid: NotifyIconDataW = unsafe { core::mem::zeroed() };
-        nid.cb_size = core::mem::size_of::<NotifyIconDataW>() as u32;
-        nid.h_wnd = hwnd;
-        nid.u_id = 9999;
-        nid.u_flags = NIF_INFO;
-        nid.dw_info_flags = NIIF_INFO;
-
-        for (i, &c) in title_utf16.iter().enumerate() {
-            if i < nid.sz_info_title.len() - 1 {
-                nid.sz_info_title[i] = c;
+        // The dismissal callback removes the icon normally. Clean up if Explorer
+        // suppresses or queues the notification without sending a callback.
+        smol::spawn(async move {
+            smol::Timer::after(std::time::Duration::from_secs(60)).await;
+            if NOTIFICATION_TABS.lock().unwrap().remove(&id).is_some() {
+                smol::unblock(move || remove_tray_notification(raw as Hwnd, id)).await;
             }
-        }
-        for (i, &c) in msg_utf16.iter().enumerate() {
-            if i < nid.sz_info.len() - 1 {
-                nid.sz_info[i] = c;
-            }
-        }
-
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-            std::thread::sleep(std::time::Duration::from_millis(4000));
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
+        }).detach();
     });
 }

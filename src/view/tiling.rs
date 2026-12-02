@@ -417,6 +417,7 @@ impl AtlasView {
                     if let Some(geom) = scrollbar_geom
                         && geom.thumb_bounds.is_some_and(|bounds| bounds.contains(&event.position))
                     {
+                        view.scroll_anim = None;
                         let scroll_ratio = geom.history.saturating_sub(geom.offset) as f32 / geom.history.max(1) as f32;
                         view.scrollbar_drag = Some(crate::view::ScrollbarDragState {
                             pane_ix: pane_down,
@@ -853,7 +854,10 @@ impl AtlasView {
                     }
                     let speed = view.app_settings.scroll_speed.clamp(0.2, 3.0);
                     let lines = match event.delta {
-                        gpui::ScrollDelta::Lines(delta) => (delta.y as f32) * 0.65 * speed,
+                        gpui::ScrollDelta::Lines(delta) if delta.y.abs() >= 1.0 => {
+                            (delta.y.abs() * 0.65 * speed).max(1.0).copysign(delta.y)
+                        }
+                        gpui::ScrollDelta::Lines(delta) => delta.y * 0.65 * speed,
                         gpui::ScrollDelta::Pixels(delta) => (f32::from(delta.y) / 32.0) * speed,
                     };
                     view.scroll_smooth(lines, cx);
@@ -874,16 +878,10 @@ impl AtlasView {
                 );
         } else {
             let tab_font = tab.font_size.unwrap_or(self.font_size);
-            let cell_height = (tab_font * self.line_height).round().max(1.0);
-            let subpixel_y = if let Some((bound, pos, _)) = &self.scroll_anim {
-                if Rc::ptr_eq(bound, &pane.session) {
-                    (pos - pos.ceil()) * cell_height
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
+            let scroll_fraction = self.scroll_anim
+                .as_ref()
+                .filter(|(bound, _)| Rc::ptr_eq(bound, &pane.session))
+                .map_or(0.0, |(_, motion)| motion.fractional_offset());
 
             let typing_recent = self.cursor_last_typing.elapsed().as_millis() < 450;
             let cursor_alpha = if !self.cursor_blink || typing_recent {
@@ -951,7 +949,7 @@ impl AtlasView {
                 cursor_override: self.cursor_style,
                 cursor_motion: pane.cursor_motion,
                 cursor_alpha,
-                subpixel_y,
+                scroll_fraction,
                 scrollbar_opacity: self.scrollbar_opacity,
                 scrollbar_dragging: self.scrollbar_drag.as_ref().map_or(false, |d| d.pane_ix == pane_ix),
                 scrollbar_mode: self.app_settings.scrollbar_mode.clone(),

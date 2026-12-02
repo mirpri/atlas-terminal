@@ -9,20 +9,16 @@ use gpui::{
 use crate::motion::Motion;
 use crate::theme::Theme;
 use crate::view::AtlasView;
-use crate::workspace::{profile_title, tab_name};
 
 impl AtlasView {
     pub fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let Some(pane) = tab.panes.get(tab.active_pane) else {
+        if tab.panes.get(tab.active_pane).is_none() {
             return;
-        };
-        self.rename_value = tab
-            .custom_title
-            .clone()
-            .unwrap_or_else(|| tab_name(&pane.title, &profile_title(&pane.profile)));
+        }
+        self.rename_value = tab.title().to_owned();
         self.rename_open = true;
         if self.palette_open {
             self.close_palette(window, cx);

@@ -337,6 +337,7 @@ impl AtlasView {
             div()
                 .flex()
                 .flex_col()
+                .flex_none()
                 .rounded(px(8.0))
                 .bg(theme.elevated_bg)
                 .border_1()
@@ -402,6 +403,9 @@ impl AtlasView {
                     .flex_none()
                     .ml_auto()
                     .max_w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
                     .child(control)
             )
             .into_any_element()
@@ -1806,9 +1810,19 @@ impl AtlasView {
             cx,
         );
 
+        let explorer_status_label = |label: &'static str| {
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(sc_desc)
+                .child(label)
+                .into_any_element()
+        };
         let explorer = &self.explorer_integration;
         let (explorer_description, explorer_control) = if explorer.busy {
-            ("Windows is checking or applying changes.", div().child("Working…").into_any_element())
+            ("Windows is checking or applying changes.", explorer_status_label("Working…"))
         } else {
             match explorer.status {
                 Some(ExplorerStatus::Available) => (
@@ -1840,7 +1854,7 @@ impl AtlasView {
                 ),
                 Some(ExplorerStatus::Unavailable) => (
                     "Requires Windows 11 and an Atlas+ installer that includes the Explorer extension.",
-                    div().child("Unavailable").into_any_element(),
+                    explorer_status_label("Unavailable"),
                 ),
                 None => (
                     "Check whether the Explorer extension is available on this computer.",
@@ -1863,8 +1877,8 @@ impl AtlasView {
             .child(
                 card()
                     .child(section_header("Notifications"))
-                    .child(setting_row("Notify on Long Commands", Some("Send native Windows notification when a task finishes while Atlas is unfocused"), notify_ctrl, false))
-                    .child(setting_row("Alert Threshold", Some("Minimum running duration before triggering an alert"), threshold_ctrl, true)),
+                    .child(setting_row("Desktop Notifications", Some("Show alerts from unfocused terminals and when long commands finish in the background"), notify_ctrl, false))
+                    .child(setting_row("Long Command Threshold", Some("Minimum runtime for shell command alerts. Terminal app alerts are immediate."), threshold_ctrl, true)),
             )
             .when(cfg!(windows), |view| {
                 let mut integration = card()
@@ -3526,7 +3540,7 @@ impl AtlasView {
                 ("Startup Fastfetch Banner", "General", SettingsTab::General, "Hardware specs card automatically displayed on startup"),
                 ("Explorer Context Menu", "General", SettingsTab::General, "Install or remove Open in Atlas+ in Windows 11 File Explorer"),
                 ("Confirm Process Exit", "General", SettingsTab::General, "Warn before closing tabs running foreground processes"),
-                ("Notify on Long Commands", "General", SettingsTab::General, "Trigger notification island when a background task finishes"),
+                ("Desktop Notifications", "General", SettingsTab::General, "Get alerts from terminal apps and when long shell commands finish"),
                 ("Atlas Jump (z)", "Tools & Satellites", SettingsTab::Tools, "Frecency directory memory & ghost-text inline path suggestions"),
                 ("Atlas Serve (http)", "Tools & Satellites", SettingsTab::Tools, "Zero-dependency static HTTP file server with QR handoff"),
                 ("Atlas Hash (crypto)", "Tools & Satellites", SettingsTab::Tools, "Fast SHA-256 and MD5 checksums, Base64 & URL encoding"),
@@ -3776,6 +3790,8 @@ impl AtlasView {
 
         let right_pane = div()
             .id(ElementId::named_usize("settings-content-scroll", 0))
+            .flex()
+            .flex_col()
             .w(relative(1.0))
             .h(relative(1.0))
             .min_w(px(0.0))
@@ -3791,6 +3807,7 @@ impl AtlasView {
             .pb(px(24.0))
             .child(
                 div()
+                    .flex_none()
                     .w(relative(1.0))
                     .max_w(px(880.0))
                     .min_w(px(0.0))

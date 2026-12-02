@@ -16,7 +16,7 @@ use gpui::{
     MouseButton, Rgba, Window, div, px, rgb, rgba, svg,
 };
 
-use crate::session::{Profile, Session, SessionMsg};
+use crate::session::{Profile, Session, SessionMsg, TerminalNotice};
 use crate::theme::Theme;
 use crate::ui::animation::OVERLAY_OUT_MS;
 use crate::workspace::{home_dir, profile_title, CursorMotionState, Pane, SplitAxis, Tab, TabMotion};
@@ -146,7 +146,6 @@ impl AtlasView {
                         pane_expansion: 1.0,
                         focus_progress: 1.0,
                         closing: false,
-                        cmd_start: None,
                         running_cmd: None,
                         running_icon: None,
                     }],
@@ -341,7 +340,6 @@ impl AtlasView {
                         pane_expansion: 0.05,
                         focus_progress: 1.0,
                         closing: false,
-                        cmd_start: None,
                         running_cmd: None,
                         running_icon: None,
                     });
@@ -496,15 +494,44 @@ impl AtlasView {
                     }) else {
                         return false;
                     };
-                    let pane = &mut view.tabs[tab_ix].panes[pane_ix];
+                    let focused = view.focused_terminal.as_ref()
+                        .is_some_and(|terminal| terminal.as_ptr() == Rc::as_ptr(&session));
+                    let tab = &mut view.tabs[tab_ix];
+                    let tab_id = tab.id;
+                    let pane = &mut tab.panes[pane_ix];
                     match msg {
                         SessionMsg::Output(bytes) => {
                             view.cursor_last_typing = std::time::Instant::now();
-                            let huds: Vec<String> = {
+                            let (notices, huds) = {
                                 let mut sess = pane.session.borrow_mut();
-                                sess.feed(&bytes);
-                                sess.hud_notifications.drain(..).collect()
+                                let notices = sess.feed(&bytes);
+                                sess.report_focus(focused);
+                                (notices, std::mem::take(&mut sess.hud_notifications))
                             };
+                            if view.app_settings.notify_on_complete {
+                                for notice in notices {
+                                    let message = match notice {
+                                        TerminalNotice::Desktop(message) if !focused => message,
+                                        TerminalNotice::CommandFinished { elapsed, exit_code }
+                                            if elapsed.as_secs() >= view.app_settings.notify_threshold_secs
+                                                && !crate::rounded_corners::is_active() =>
+                                        {
+                                            let duration = elapsed.as_secs();
+                                            if exit_code.is_some_and(|code| code != 0) {
+                                                format!("Command failed after {duration}s")
+                                            } else {
+                                                format!("Command finished in {duration}s")
+                                            }
+                                        }
+                                        _ => continue,
+                                    };
+                                    crate::platform::send_desktop_notification(
+                                        tab.title(),
+                                        &message,
+                                        tab_id,
+                                    );
+                                }
+                            }
                             for hud_json in huds {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&hud_json) {
                                     let title = val["title"].as_str().unwrap_or("Atlas+");
@@ -532,53 +559,24 @@ impl AtlasView {
                                 }
                             }
                         }
-                        SessionMsg::Event(Event::Title(title)) => {
-                            let trimmed_new = title.trim();
-                            if !trimmed_new.is_empty() {
-                                let default_title = profile_title(&pane.profile);
-                                let is_shell_prompt = trimmed_new.eq_ignore_ascii_case("powershell")
-                                    || trimmed_new.eq_ignore_ascii_case("pwsh")
-                                    || trimmed_new.eq_ignore_ascii_case("cmd")
-                                    || trimmed_new.eq_ignore_ascii_case("cmd.exe")
-                                    || trimmed_new.eq_ignore_ascii_case(&default_title)
-                                    || (trimmed_new.contains('@') && trimmed_new.contains(':'));
-
-                                if is_shell_prompt {
-                                    if let Some(start) = pane.cmd_start.take() {
-                                        let elapsed = start.elapsed().as_secs();
-                                        let cmd_name = pane.running_cmd.take().unwrap_or_else(|| "Command".to_string());
-                                        if elapsed >= view.app_settings.notify_threshold_secs
-                                            && view.app_settings.notify_on_complete
-                                            && !crate::rounded_corners::is_active()
-                                        {
-                                            crate::platform::send_desktop_notification(
-                                                "Atlas+",
-                                                &format!("{cmd_name} finished in {elapsed}s"),
-                                            );
-                                        }
-                                    }
-                                } else if pane.cmd_start.is_none() {
-                                    pane.cmd_start = Some(std::time::Instant::now());
-                                    pane.running_cmd = Some(trimmed_new.to_string());
-                                }
-                                pane.title = title;
+                        SessionMsg::Event(Event::Title(title)) if !title.trim().is_empty() => {
+                            pane.title = title;
+                        }
+                        SessionMsg::Event(Event::Title(_) | Event::ResetTitle) => {
+                            pane.title = profile_title(&pane.profile);
+                        }
+                        SessionMsg::Event(Event::Bell) => {
+                            if view.app_settings.notify_on_complete && !focused {
+                                let source = pane.running_cmd.clone().unwrap_or_else(|| profile_title(&pane.profile));
+                                crate::platform::send_desktop_notification(
+                                    tab.title(),
+                                    &format!("{source} needs your attention"),
+                                    tab_id,
+                                );
                             }
                         }
                         SessionMsg::Event(Event::Exit) => {
                             pane.exited = true;
-                            if let Some(start) = pane.cmd_start.take() {
-                                let elapsed = start.elapsed().as_secs();
-                                let cmd_name = pane.running_cmd.take().unwrap_or_else(|| "Process".to_string());
-                                if elapsed >= view.app_settings.notify_threshold_secs
-                                    && view.app_settings.notify_on_complete
-                                    && !crate::rounded_corners::is_active()
-                                {
-                                    crate::platform::send_desktop_notification(
-                                        "Atlas+",
-                                        &format!("{cmd_name} exited in {elapsed}s"),
-                                    );
-                                }
-                            }
                             view.close_exited_pane(tab_ix, pane_ix, cx);
                         }
                         SessionMsg::Event(Event::TextAreaSizeRequest(formatter)) => {
@@ -1016,7 +1014,6 @@ impl AtlasView {
                             pane_expansion: 1.0,
                             focus_progress: 1.0,
                             closing: false,
-                            cmd_start: None,
                             running_cmd: None,
                             running_icon: None,
                         });
@@ -1206,6 +1203,7 @@ impl AtlasView {
             Some(pane) => pane.session.clone(),
             None => return,
         };
+        self.scroll_anim = None;
         let (screen_lines, history_size, current_offset) = {
             let s = session.borrow();
             (s.term.screen_lines(), s.term.history_size(), s.term.renderable_content().display_offset as i32)

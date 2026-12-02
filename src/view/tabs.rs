@@ -1,7 +1,7 @@
 use gpui::{Context, Window};
 
 use crate::icons;
-use crate::workspace::{Tab, TabMotion, format_tab_title, session_icon_for_pane};
+use crate::workspace::{Tab, TabMotion, session_icon_for_pane};
 
 use super::AtlasView;
 
@@ -49,11 +49,7 @@ impl<'a> TabEntry<'a> {
     pub(super) fn label(self) -> String {
         match self {
             Self::Settings(_) => "Settings".to_owned(),
-            Self::Terminal(tab) => tab.custom_title.clone().unwrap_or_else(|| {
-                tab.panes
-                    .get(tab.active_pane)
-                    .map_or_else(|| "Terminal".to_owned(), format_tab_title)
-            }),
+            Self::Terminal(tab) => tab.title().to_owned(),
         }
     }
 
