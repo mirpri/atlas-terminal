@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod input;
+mod explorer;
 pub mod scroll;
 pub mod sidebar;
 pub mod tab_bar;
@@ -184,6 +185,7 @@ pub struct AtlasView {
     /// Updater settings and runtime state.
     pub(crate) updater_settings: UpdaterSettings,
     pub(crate) is_checking_updates: bool,
+    pub(crate) explorer_integration: explorer::Integration,
     pub(crate) manual_status_message: Option<String>,
     pub(crate) last_manual_check: Option<std::time::Instant>,
     pub(crate) available_update: Option<ReleaseInfo>,
@@ -403,6 +405,7 @@ impl AtlasView {
                 skipped_version: app_settings.skipped_version.clone(),
             },
             is_checking_updates: false,
+            explorer_integration: explorer::Integration::default(),
             manual_status_message: None,
             last_manual_check: None,
             available_update: None,
@@ -957,6 +960,7 @@ impl AtlasView {
         cwd_poll.detach();
 
         view.check_updates_on_startup(cx);
+        view.manage_explorer_integration(crate::explorer_integration::Action::Refresh, cx);
 
         view
     }

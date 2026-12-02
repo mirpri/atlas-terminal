@@ -142,6 +142,9 @@ impl AtlasView {
                 {
                     return false;
                 }
+                if !self.settings_open {
+                    self.manage_explorer_integration(crate::explorer_integration::Action::Status, cx);
+                }
                 self.settings_open = true;
             }
         }

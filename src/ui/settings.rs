@@ -23,6 +23,7 @@ use crate::config::{
     ACTION_PROFILE_MENU,
 };
 use crate::discovery::{Launcher, LauncherKind};
+use crate::explorer_integration::{self, Action as ExplorerAction, Status as ExplorerStatus};
 use crate::icons;
 use crate::motion::Motion;
 use crate::theme::Theme;
@@ -1860,6 +1861,49 @@ impl AtlasView {
             cx,
         );
 
+        let explorer = &self.explorer_integration;
+        let (explorer_description, explorer_control) = if explorer.busy {
+            ("Windows is checking or applying changes.", div().child("Working…").into_any_element())
+        } else {
+            match explorer.status {
+                Some(ExplorerStatus::Available) => (
+                    "Installs Open in Atlas+ for folders. Administrator approval may be required to trust the Atlas+ extension certificate on this computer.",
+                    pill_button("Install".into(), 390, false, theme,
+                        |view, cx| view.manage_explorer_integration(ExplorerAction::Install, cx), cx),
+                ),
+                Some(ExplorerStatus::Installed) => (
+                    "Installed. If Windows has an App extensions page, open Menu Settings and turn on Atlas+ to show it in the main menu.",
+                    div().flex().items_center().gap(px(8.0))
+                        .child(pill_button("Menu Settings".into(), 391, false, theme,
+                            |_view, cx| {
+                                cx.spawn(async move |this, cx| {
+                                    if let Err(error) = smol::unblock(explorer_integration::open_windows_settings).await {
+                                        let _ = this.update(cx, |view, cx| {
+                                            view.show_update_toast(format!("Could not open Windows menu settings. {error}"), false, cx);
+                                        });
+                                    }
+                                }).detach();
+                            }, cx))
+                        .child(pill_button("Uninstall".into(), 392, false, theme,
+                            |view, cx| view.manage_explorer_integration(ExplorerAction::Remove, cx), cx))
+                        .into_any_element(),
+                ),
+                Some(ExplorerStatus::CleanupPending) => (
+                    "The extension was removed. Certificate cleanup still needs administrator approval.",
+                    pill_button("Remove Certificate".into(), 393, false, theme,
+                        |view, cx| view.manage_explorer_integration(ExplorerAction::Remove, cx), cx),
+                ),
+                Some(ExplorerStatus::Unavailable) => (
+                    "Requires Windows 11 and an Atlas+ installer that includes the Explorer extension.",
+                    div().child("Unavailable").into_any_element(),
+                ),
+                None => (
+                    "Check whether the Explorer extension is available on this computer.",
+                    pill_button("Check".into(), 394, false, theme,
+                        |view, cx| view.manage_explorer_integration(ExplorerAction::Status, cx), cx),
+                ),
+            }
+        };
         let general_view = div()
             .flex()
             .flex_col()
@@ -1877,6 +1921,14 @@ impl AtlasView {
                     .child(setting_row("Notify on Long Commands", Some("Send native Windows notification when a task finishes while Atlas is unfocused"), notify_ctrl, false))
                     .child(setting_row("Alert Threshold", Some("Minimum running duration before triggering an alert"), threshold_ctrl, true)),
             )
+            .when(cfg!(windows), |view| {
+                view.child(card()
+                    .child(section_header("WINDOWS INTEGRATION"))
+                    .child(setting_row("Explorer Context Menu", Some(explorer_description), explorer_control, explorer.error.is_none()))
+                    .when_some(explorer.error.clone(), |card, error| {
+                        card.child(div().px(px(16.0)).py(px(8.0)).text_size(px(12.0)).child(error))
+                    }))
+            })
             .child(
                 card()
                     .child(section_header("RESET CONFIGURATION"))
@@ -3433,6 +3485,7 @@ impl AtlasView {
                 ("Manage SSH Hosts", "Profiles", SettingsTab::Profiles, "Choose the OpenSSH configuration file or hide the SSH group"),
                 ("Initial Directory", "General", SettingsTab::General, "Starting directory for freshly opened shells"),
                 ("Startup Fastfetch Banner", "General", SettingsTab::General, "Hardware specs card automatically displayed on startup"),
+                ("Explorer Context Menu", "General", SettingsTab::General, "Install or remove Open in Atlas+ in Windows 11 File Explorer"),
                 ("Confirm Process Exit", "General", SettingsTab::General, "Warn before closing tabs running foreground processes"),
                 ("Notify on Long Commands", "General", SettingsTab::General, "Trigger notification island when a background task finishes"),
                 ("Manage Tools", "Profiles", SettingsTab::Profiles, "Add, hide, or show programs in the terminal launch menu"),

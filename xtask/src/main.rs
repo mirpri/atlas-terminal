@@ -23,44 +23,38 @@ fn main() {
         .lines()
         .find_map(|l| {
             let t = l.trim();
-            t.strip_prefix("version")?.trim_start().strip_prefix('=')?.trim().strip_prefix('"')?.strip_suffix('"')
+            t.strip_prefix("version")?
+                .trim_start()
+                .strip_prefix('=')?
+                .trim()
+                .strip_prefix('"')?
+                .strip_suffix('"')
         })
         .unwrap_or("0.2.53")
         .to_string();
 
-    fs::create_dir_all("dist").expect("failed to create dist/");
-
     for (arch, target) in targets {
-        println!("==> Building release ({arch}: {target})...");
-        let status = Command::new("cargo")
-            .args(["build", "--release", "--target", target])
-            .status()
-            .expect("failed to run cargo build");
-        if !status.success() {
-            exit(status.code().unwrap_or(1));
-        }
-
-        let bin_dir = format!("target\\{target}\\release");
-        let out_msi = format!("dist\\AtlasTerminal-Setup-{version}-{arch}.msi");
-        println!("==> Packaging {out_msi}...");
-        let status = Command::new("wix")
+        let status = Command::new("powershell.exe")
+            // Use Windows PowerShell's matching PKI modules when launched from PowerShell 7.
+            .env_remove("PSModulePath")
             .args([
-                "build",
-                "installer\\atlas-terminal.wxs",
-                "-arch",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "installer\\build-local-msi.ps1",
+                "-Architecture",
                 arch,
-                "-d",
-                &format!("Version={version}"),
-                "-d",
-                &format!("BinDir={bin_dir}"),
-                "-o",
-                &out_msi,
+                "-Target",
+                target,
+                "-Version",
+                &version,
             ])
             .status()
-            .expect("failed to run wix build (is WiX installed?)");
+            .expect("failed to run the local Windows MSI build");
         if !status.success() {
             exit(status.code().unwrap_or(1));
         }
-        println!("==> Done: {out_msi}");
     }
 }

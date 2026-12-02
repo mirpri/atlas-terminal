@@ -65,7 +65,43 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: "-C debuginfo=0"
-        run: cargo build --release --locked --target ${{ matrix.target }}
+          EXPLORER_SIGNING_PFX: ${{ secrets.EXPLORER_SIGNING_PFX }}
+          EXPLORER_SIGNING_PASSWORD: ${{ secrets.EXPLORER_SIGNING_PASSWORD }}
+        run: |
+          $pfxPath = $null
+          try {
+            if ($env:EXPLORER_SIGNING_PFX) {
+              if (!$env:EXPLORER_SIGNING_PASSWORD) { throw "Set EXPLORER_SIGNING_PASSWORD along with EXPLORER_SIGNING_PFX." }
+              $password = ConvertTo-SecureString $env:EXPLORER_SIGNING_PASSWORD -AsPlainText -Force
+              $pfxPath = Join-Path $env:RUNNER_TEMP "atlas-explorer-signing.pfx"
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:EXPLORER_SIGNING_PFX))
+              $leaf = @((Get-PfxData -FilePath $pfxPath -Password $password).EndEntityCertificates)
+              if ($leaf.Count -ne 1 -or $leaf[0].Subject -cne 'CN=Atlas Plus Explorer Extension') {
+                throw "The Explorer signing PFX must contain the Atlas+ extension certificate."
+              }
+              $env:ATLAS_EXPLORER_CERTIFICATE = [Convert]::ToBase64String($leaf[0].RawData)
+            } elseif ($env:EXPLORER_SIGNING_PASSWORD) {
+              throw "Set EXPLORER_SIGNING_PFX along with EXPLORER_SIGNING_PASSWORD."
+            }
+            Remove-Item Env:EXPLORER_SIGNING_PFX, Env:EXPLORER_SIGNING_PASSWORD -ErrorAction SilentlyContinue
+            cargo build --release --locked --target ${{ matrix.target }}
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+
+            if ($pfxPath) {
+              $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+              $explorerDir = Join-Path $env:GITHUB_WORKSPACE "target\explorer-msi\${{ matrix.arch }}"
+              .\installer\explorer\preview.ps1 -AtlasExe "target\${{ matrix.target }}\release\atlas-terminal.exe" `
+                -TargetArchitecture ${{ matrix.arch }} -Version $version -DistributionDir $explorerDir `
+                -SigningPfx $pfxPath -SigningPassword $password
+              "ATLAS_EXPLORER_DIR=$explorerDir" | Out-File -Append $env:GITHUB_ENV
+            } else {
+              Write-Output "No Explorer signing certificate configured. Building the standard MSI."
+            }
+          } finally {
+            if ($pfxPath -and (Test-Path -LiteralPath $pfxPath)) {
+              Remove-Item -LiteralPath $pfxPath
+            }
+          }
 
       - name: Build MSI Installer (${{ matrix.arch }})
         shell: pwsh
@@ -88,12 +124,10 @@ jobs:
           $msiPath = Join-Path $distDir $msiName
           $binDir = Join-Path $env:GITHUB_WORKSPACE "target\${{ matrix.target }}\release"
 
-          wix build "installer\atlas-terminal.wxs" `
-            -arch ${{ matrix.wix_arch }} `
-            -pdbtype none `
-            -d "Version=$version" `
-            -d "BinDir=$binDir" `
-            -o $msiPath
+          $wixArgs = @('build', 'installer\atlas-terminal.wxs', '-arch', '${{ matrix.wix_arch }}',
+            '-pdbtype', 'none', '-d', "Version=$version", '-d', "BinDir=$binDir", '-o', $msiPath)
+          if ($env:ATLAS_EXPLORER_DIR) { $wixArgs += @('-d', "ExplorerDir=$env:ATLAS_EXPLORER_DIR") }
+          wix @wixArgs
           if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
 
           Write-Output "MSI created: $msiPath"

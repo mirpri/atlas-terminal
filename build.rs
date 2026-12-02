@@ -17,6 +17,8 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/atlas.rc");
     println!("cargo:rerun-if-changed=assets/atlas.ico");
+    println!("cargo:rerun-if-env-changed=ATLAS_EXPLORER_CERTIFICATE");
+    println!("cargo:rerun-if-env-changed=ATLAS_EXPLORER_LOCAL");
 
     let commit = std::env::var("GITHUB_SHA")
         .ok()

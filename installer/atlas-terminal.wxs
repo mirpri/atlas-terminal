@@ -27,7 +27,23 @@
     <Feature Id="MainFeature" Title="Atlas+" Level="1">
       <ComponentGroupRef Id="AppComponents" />
       <ComponentRef Id="StartMenuShortcut" />
+      <?ifdef ExplorerDir ?>
+      <ComponentRef Id="ExplorerIdentityPackage" />
+      <?endif ?>
     </Feature>
+
+    <?ifdef ExplorerDir ?>
+    <Component Id="ExplorerIdentityPackage" Directory="INSTALLFOLDER" Guid="*">
+      <File Id="ExplorerMsix" Source="$(var.ExplorerDir)\AtlasExplorer.msix" KeyPath="yes" />
+    </Component>
+    <CustomAction Id="UnregisterExplorerExtension" FileRef="AtlasTerminalExe"
+                  ExeCommand="--remove-explorer-extension-for-msi"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UnregisterExplorerExtension" Before="RemoveFiles"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+    <?endif ?>
 
     <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
       <Component Id="MainExecutable" Guid="*">
@@ -48,14 +64,14 @@
         <File Id="AtlasUpdateExe" Source="$(var.BinDir)\atlas-update.exe" KeyPath="yes" />
       </Component>
       <Component Id="ExplorerContextMenu" Guid="*">
-        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\AtlasTerminal" ForceDeleteOnUninstall="yes">
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\AtlasTerminal">
           <RegistryValue Type="string" Value="Open in Atlas+" KeyPath="yes" />
           <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]atlas-terminal.exe" />
           <RegistryKey Key="command">
             <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]atlas-terminal.exe&quot; &quot;%V&quot;" />
           </RegistryKey>
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\AtlasTerminal" ForceDeleteOnUninstall="yes">
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\AtlasTerminal">
           <RegistryValue Type="string" Value="Open in Atlas+" />
           <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]atlas-terminal.exe" />
           <RegistryKey Key="command">

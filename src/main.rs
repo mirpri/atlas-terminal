@@ -6,6 +6,7 @@ mod config;
 mod cwd;
 pub mod discovery;
 mod editor;
+mod explorer_integration;
 mod icons;
 pub mod image_osc;
 mod keymap;
@@ -183,6 +184,12 @@ pub(crate) mod platform;
 pub(crate) use platform::rounded_corners;
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--remove-explorer-extension-for-msi") {
+        let result = explorer_integration::run(explorer_integration::Action::RemoveForMsi);
+        std::process::exit(i32::from(result.is_err()));
+    }
+
     session::init_process_job_object();
 
     // Atlas Satellites: subterminal tools dispatcher (atlas -v, atlas port, atlas img, etc.)
