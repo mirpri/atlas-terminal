@@ -182,7 +182,74 @@ pub(crate) fn log_line(msg: &str) {
 // Platform integration: Windows 11 DWM subclassing, acrylic blur & hit-testing
 // ---------------------------------------------------------------------------
 pub(crate) mod platform;
-pub(crate) use platform::rounded_corners;
+
+#[derive(Default)]
+pub(crate) struct WindowLaunch {
+    directory: Option<std::path::PathBuf>,
+    profile: Option<String>,
+    file: Option<std::path::PathBuf>,
+}
+
+impl WindowLaunch {
+    fn from_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Self {
+        use std::{ffi::OsStr, path::PathBuf};
+
+        let mut args = args.into_iter();
+        let first = args.next();
+        let (profile, directory, file) =
+            if first.as_deref() == Some(OsStr::new(explorer_menu::PROFILE_ARGUMENT)) {
+                (args.next().and_then(|profile| profile.into_string().ok()), args.next(), args.next())
+            } else {
+                (None, first, None)
+            };
+        Self {
+            directory: directory.map(PathBuf::from).filter(|path| path.is_dir())
+                .and_then(|path| std::path::absolute(path).ok()),
+            profile,
+            file: file.and_then(|path| std::path::absolute(path).ok()),
+        }
+    }
+}
+
+pub(crate) fn terminal_window_options(
+    settings: &config::AppSettingsFile,
+    bounds: Bounds<gpui::Pixels>,
+    display_id: Option<gpui::DisplayId>,
+) -> WindowOptions {
+    let opacity = view::normalize_opacity(settings.opacity);
+    let window_background = match (settings.blur_enabled, opacity) {
+        (true, opacity) if opacity <= 0.005 => WindowBackgroundAppearance::Transparent,
+        (true, opacity) if opacity < 0.999 => WindowBackgroundAppearance::Blurred,
+        _ => WindowBackgroundAppearance::Opaque,
+    };
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        titlebar: None,
+        window_background,
+        window_decorations: Some(WindowDecorations::Client),
+        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+        is_resizable: true,
+        is_movable: true,
+        is_minimizable: true,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn open_terminal_window(request: WindowLaunch, startup: bool, cx: &mut App) -> anyhow::Result<()> {
+    let settings = config::load_app_settings();
+    let width = settings.window_width.clamp(MIN_WINDOW_WIDTH, 3840.0);
+    let height = settings.window_height.clamp(MIN_WINDOW_HEIGHT, 2160.0);
+    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+    let mut options = terminal_window_options(&settings, bounds, None);
+    if !startup {
+        options.window_bounds = None;
+    }
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| view::AtlasView::new(window, view::InitialWorkspace::Launch { request, startup }, cx))
+    })?;
+    Ok(())
+}
 
 fn main() {
     #[cfg(windows)]
@@ -191,13 +258,20 @@ fn main() {
         std::process::exit(i32::from(result.is_err()));
     }
 
-    session::init_process_job_object();
-
     // Atlas Satellites: subterminal tools dispatcher (atlas -v, atlas port, atlas img, etc.)
     let from_explorer = std::env::args_os().nth(1).is_some_and(|arg| arg == explorer_menu::PROFILE_ARGUMENT);
     if !from_explorer && tools::maybe_handle_cli() {
         std::process::exit(0);
     }
+    let request = WindowLaunch::from_args(std::env::args_os().skip(1));
+    #[cfg(windows)]
+    let startup_lock = platform::window_launch::lock_startup();
+    #[cfg(windows)]
+    if platform::window_launch::forward_launch(&request) {
+        return;
+    }
+
+    session::init_process_job_object();
 
     #[cfg(windows)]
     unsafe {
@@ -247,7 +321,7 @@ fn main() {
     log_line("opening window");
     Application::new()
         .with_assets(icons::IconsAssets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
         // Nerd Font symbol glyphs (fastfetch icons, starship, powerlevel10k…)
         // ship inside the exe and are registered with the text system; icon
         // cells are shaped with this family (see `view::icon_font`). No user
@@ -260,58 +334,17 @@ fn main() {
             Err(err) => log_line(&format!("nerd symbols font failed: {err:#}")),
         }
 
-        let mut args = std::env::args_os().skip(1);
-        let first = args.next();
-        let (initial_profile, directory, initial_file) =
-            if first.as_deref() == Some(std::ffi::OsStr::new(explorer_menu::PROFILE_ARGUMENT)) {
-                (
-                    args.next().and_then(|id| id.into_string().ok()),
-                    args.next(),
-                    args.next().map(std::path::PathBuf::from),
-                )
-            } else {
-                (None, first, None)
-            };
-        let initial_dir = directory.map(std::path::PathBuf::from).filter(|path| path.is_dir());
-
-        let loaded_settings = config::load_app_settings();
         if let Ok(content) = std::fs::read_to_string(user_data_dir().join("settings.json")) {
             config::update_saved_settings_hash(&content);
         }
-        let loaded_opacity = view::normalize_opacity(loaded_settings.opacity);
-        let should_blur = loaded_settings.blur_enabled && loaded_opacity < 0.999;
+        open_terminal_window(request, true, cx).expect("failed to open Atlas window");
         #[cfg(windows)]
-        rounded_corners::set_opacity(if should_blur { loaded_opacity } else { 1.0 });
-
-        let win_w = loaded_settings.window_width.clamp(MIN_WINDOW_WIDTH, 3840.0);
-        let win_h = loaded_settings.window_height.clamp(MIN_WINDOW_HEIGHT, 2160.0);
-        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: None, // frameless: the app draws its own titlebar
-                window_background: if should_blur {
-                    if loaded_opacity <= 0.005 {
-                        WindowBackgroundAppearance::Transparent
-                    } else {
-                        WindowBackgroundAppearance::Blurred
-                    }
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
-                window_decorations: Some(WindowDecorations::Client),
-                window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
-                is_resizable: true,
-                is_movable: true,
-                is_minimizable: true,
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| view::AtlasView::new(window, initial_dir, initial_profile, initial_file, cx)),
-        )
-        .expect("failed to open Atlas window");
+        {
+            platform::window_launch::listen(cx);
+            drop(startup_lock);
+        }
         log_line("window opened");
-        #[cfg(windows)]
-        rounded_corners::apply();
+        view::watch_notifications(cx);
         session::trim_working_set();
         cx.activate(true);
     });

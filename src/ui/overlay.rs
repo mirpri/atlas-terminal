@@ -92,7 +92,8 @@ pub fn caption_spacer(slot: usize) -> impl IntoElement {
                 move |_bounds, _window, _cx| (),
                 move |bounds, _, window, _cx| {
                     let bounds = bounds.intersect(&window.content_mask().bounds);
-                    crate::rounded_corners::set_caption_rect(
+                    let Some(native) = crate::platform::NativeWindow::for_window(window) else { return };
+                    native.set_caption_rect(
                         slot,
                         f32::from(bounds.origin.x),
                         f32::from(bounds.origin.y),
@@ -194,14 +195,12 @@ pub fn profile_menu(
     cx: &mut Context<AtlasView>,
 ) -> AnyElement {
     let item_hover = theme.card_hover;
-    let zoomed = crate::rounded_corners::is_zoomed();
+    let zoomed = view.native.is_zoomed();
     let (menu_top, menu_left) = {
         let is_sidebar_mode = view.app_settings.tab_bar_position == "sidebar";
         let sidebar_mode = view.sidebar_mode;
-        if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Compact {
-            (px(if zoomed { 42.0 } else { 38.0 }), px(48.0))
-        } else if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Expanded {
-            (px(if zoomed { 42.0 } else { 38.0 }), px(12.0))
+        if is_sidebar_mode && sidebar_mode != crate::view::sidebar::SidebarMode::Hidden {
+            (px(crate::view::tab_bar::TOP_BAR_HEIGHT + 4.0), px(12.0))
         } else if view.top_bar_visible() {
             (if zoomed { px(52.0) } else { px(44.0) }, if zoomed { px(18.0) } else { px(12.0) })
         } else {

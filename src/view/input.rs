@@ -156,7 +156,7 @@ impl AtlasView {
             self.theme_id = self.theme_dark_id;
             let (target, is_dark) = self.registry.resolve(self.theme_id, &self.theme_mode);
             self.theme_transition = Some((self.theme.clone(), target, 0.0));
-            crate::rounded_corners::set_dark_mode(is_dark);
+            self.native.set_dark_mode(is_dark);
         }
         self.sync_and_save_settings();
         cx.notify();
@@ -175,7 +175,7 @@ impl AtlasView {
             self.theme_id = self.theme_light_id;
             let (target, is_dark) = self.registry.resolve(self.theme_id, &self.theme_mode);
             self.theme_transition = Some((self.theme.clone(), target, 0.0));
-            crate::rounded_corners::set_dark_mode(is_dark);
+            self.native.set_dark_mode(is_dark);
         }
         self.sync_and_save_settings();
         cx.notify();
@@ -206,7 +206,7 @@ impl AtlasView {
         self.theme_id = if is_light { self.theme_light_id } else { self.theme_dark_id };
         let (target, is_dark) = self.registry.resolve(self.theme_id, &self.theme_mode);
         self.theme_transition = Some((self.theme.clone(), target, 0.0));
-        crate::rounded_corners::set_dark_mode(is_dark);
+        self.native.set_dark_mode(is_dark);
         self.sync_and_save_settings();
         cx.notify();
     }
@@ -903,7 +903,7 @@ impl AtlasView {
                     return;
                 }
                 if chord == self.get_shortcut(ACTION_FULLSCREEN) {
-                    crate::rounded_corners::toggle_fullscreen();
+                    self.native.toggle_fullscreen();
                     cx.notify();
                     return;
                 }

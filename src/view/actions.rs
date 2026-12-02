@@ -24,6 +24,12 @@ use crate::workspace::{home_dir, profile_title, CursorMotionState, Pane, SplitAx
 use super::AtlasView;
 use super::tabs::TabKey;
 
+fn next_tab_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl AtlasView {
     /// Grid size to spawn a new PTY at: the active pane's current grid when
     /// one exists, so a fresh shell starts at (roughly) its final width
@@ -62,22 +68,12 @@ impl AtlasView {
         self.new_tab_with_cwd(verified, None, cx);
     }
 
-    pub fn new_window(&mut self, _cx: &mut Context<Self>) {
-        if let Ok(exe) = std::env::current_exe() {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
-                const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-                let _ = std::process::Command::new(exe)
-                    .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP)
-                    .spawn();
+    pub fn new_window(&mut self, cx: &mut Context<Self>) {
+        cx.defer(|cx| {
+            if let Err(error) = crate::open_terminal_window(crate::WindowLaunch::default(), false, cx) {
+                crate::log_line(&format!("new window: {error:#}"));
             }
-            #[cfg(not(windows))]
-            {
-                let _ = std::process::Command::new(exe).spawn();
-            }
-        }
+        });
     }
 
     pub fn new_tab_with_cwd(
@@ -96,9 +92,8 @@ impl AtlasView {
         startup_file: Option<&std::path::Path>,
         cx: &mut Context<Self>,
     ) {
-        let id = self.next_id;
+        let id = next_tab_id();
         let epoch = self.next_epoch;
-        self.next_id += 1;
         self.next_epoch += 1;
 
         let spawn_cwd = cwd_override.or_else(|| {
@@ -129,12 +124,14 @@ impl AtlasView {
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
+                let watch_owner = Self::watch(epoch, &session, rx, cx);
                 let cwd = session.borrow().pid.and_then(crate::cwd::process_cwd).or(spawn_cwd);
                 self.tabs.push(Tab {
                     id,
                     custom_title: None,
                     panes: vec![Pane {
                         epoch,
+                        watch_owner,
                         profile: profile.clone(),
                         title: profile_title(&profile),
                         session: session.clone(),
@@ -157,8 +154,7 @@ impl AtlasView {
                     font_size: None,
                 });
                 self.activate_tab(TabKey::Terminal(id), cx);
-                self.save_session();
-                Self::watch(epoch, session, rx, cx);
+                self.save_session(cx);
                 crate::log_line(&format!("tab {id}: shell spawned"));
             }
             Err(err) => {
@@ -212,22 +208,23 @@ impl AtlasView {
                 pane.session.borrow_mut().kill();
             }
             crate::session::trim_working_set();
-            self.save_session();
-            cx.quit();
+            self.save_session(cx);
+            self.close_own_window(cx);
             return;
         };
         self.tabs[index].motion.closing = true;
         if self.selected_tab() == Some(key) {
             self.activate_tab(next, cx);
         }
-        self.save_session();
+        self.save_session(cx);
         cx.notify();
     }
 
     /// Answer "yes" to the close-confirmation dialog.
     pub(crate) fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_close_window {
-            self.save_session();
+            self.finish_pointer_drag(cx);
+            self.save_session(cx);
             self.pending_close_window = false;
             self.pending_close_tab = None;
             window.remove_window();
@@ -269,10 +266,12 @@ impl AtlasView {
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
+                let watch_owner = Self::watch(epoch, &session, rx, cx);
                 let cwd = session.borrow().pid.and_then(crate::cwd::process_cwd);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     if let Some(pane) = tab.panes.get_mut(pane_ix) {
                         pane.epoch = epoch;
+                        pane.watch_owner = watch_owner;
                         pane.session = session.clone();
                         pane.cwd = cwd;
                         pane.branch = None;
@@ -280,7 +279,6 @@ impl AtlasView {
                         pane.exited = false;
                     }
                 }
-                Self::watch(epoch, session, rx, cx);
                 crate::log_line(&format!("tab {id}: shell restarted"));
             }
             Err(err) => {
@@ -323,12 +321,14 @@ impl AtlasView {
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
+                let watch_owner = Self::watch(epoch, &session, rx, cx);
                 let cwd = session.borrow().pid.and_then(crate::cwd::process_cwd).or(spawn_cwd);
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     let target_pane = tab.active_pane;
                     let new_pane_ix = tab.panes.len();
                     tab.panes.push(Pane {
                         epoch,
+                        watch_owner,
                         profile: profile.clone(),
                         title: profile_title(&profile),
                         session: session.clone(),
@@ -348,8 +348,7 @@ impl AtlasView {
                     tab.axis = axis;
                     tab.maximized = false;
                 }
-                self.save_session();
-                Self::watch(epoch, session, rx, cx);
+                self.save_session(cx);
                 crate::log_line(&format!("pane split: shell spawned (epoch {epoch})"));
             }
             Err(err) => {
@@ -444,7 +443,7 @@ impl AtlasView {
                 tab.active_pane = next_active;
             }
         }
-        self.save_session();
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -479,13 +478,18 @@ impl AtlasView {
     /// Stale messages from a previous session are ignored (epoch guard).
     pub(crate) fn watch(
         epoch: u64,
-        session: Rc<RefCell<Session>>,
+        session: &Rc<RefCell<Session>>,
         rx: smol::channel::Receiver<SessionMsg>,
         cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
+    ) -> Rc<RefCell<gpui::WeakEntity<Self>>> {
+        let owner = Rc::new(RefCell::new(cx.entity().downgrade()));
+        let current_owner = owner.clone();
+        let session = Rc::downgrade(session);
+        cx.spawn(async move |_, cx| {
             while let Ok(msg) = rx.recv().await {
-                let keep = this.update(cx, |view, cx| {
+                let Some(session) = session.upgrade() else { break };
+                let owner = current_owner.borrow().clone();
+                let keep = owner.update(cx, |view, cx| {
                     let Some((tab_ix, pane_ix)) = view.tabs.iter().enumerate().find_map(|(ti, tab)| {
                         tab.panes
                             .iter()
@@ -514,7 +518,7 @@ impl AtlasView {
                                         TerminalNotice::Desktop(message) if !focused => message,
                                         TerminalNotice::CommandFinished { elapsed, exit_code }
                                             if elapsed.as_secs() >= view.app_settings.notify_threshold_secs
-                                                && !crate::rounded_corners::is_active() =>
+                                                && !view.native.is_active() =>
                                         {
                                             let duration = elapsed.as_secs();
                                             if exit_code.is_some_and(|code| code != 0) {
@@ -525,7 +529,7 @@ impl AtlasView {
                                         }
                                         _ => continue,
                                     };
-                                    crate::platform::send_desktop_notification(
+                                    view.native.send_desktop_notification(
                                         tab.title(),
                                         &message,
                                         tab_id,
@@ -568,7 +572,7 @@ impl AtlasView {
                         SessionMsg::Event(Event::Bell) => {
                             if view.app_settings.notify_on_complete && !focused {
                                 let source = pane.running_cmd.clone().unwrap_or_else(|| profile_title(&pane.profile));
-                                crate::platform::send_desktop_notification(
+                                view.native.send_desktop_notification(
                                     tab.title(),
                                     &format!("{source} needs your attention"),
                                     tab_id,
@@ -626,6 +630,7 @@ impl AtlasView {
             crate::log_line("watch: session channel closed");
         })
         .detach();
+        owner
     }
 
     #[allow(dead_code)]
@@ -733,6 +738,25 @@ impl AtlasView {
                 }
             });
         }).detach();
+    }
+
+    pub(crate) fn set_tab_layout(&mut self, position: &str, cx: &mut Context<Self>) {
+        self.app_settings.tab_bar_position = position.to_owned();
+        self.borderless_top_bar = super::tab_bar::BorderlessTopBar::Hidden;
+        match position {
+            "sidebar" => {
+                self.sidebar_mode = super::sidebar::SidebarMode::Expanded;
+                self.sidebar_open = true;
+            }
+            "borderless" => {
+                self.sidebar_mode = super::sidebar::SidebarMode::Hidden;
+                self.sidebar_open = false;
+            }
+            _ => {}
+        }
+        self.reveal_selected_tab = true;
+        self.sync_and_save_settings();
+        cx.notify();
     }
 
     pub(crate) fn cycle_sidebar_mode(&mut self, cx: &mut Context<Self>) {
@@ -907,8 +931,8 @@ impl AtlasView {
         }
     }
 
-    pub(crate) fn save_session(&self) {
-        let tabs: Vec<crate::workspace::SavedTab> = self
+    fn saved_tabs(&self) -> Vec<crate::workspace::SavedTab> {
+        self
             .tabs
             .iter()
             .filter(|t| !t.motion.closing)
@@ -944,13 +968,23 @@ impl AtlasView {
                     panes,
                 }
             })
-            .collect();
+            .collect()
+    }
 
+    pub(crate) fn save_session(&self, cx: &gpui::App) {
+        let mut tabs = self.saved_tabs();
+        let active_tab = self.tabs.iter().take(self.active).filter(|tab| !tab.motion.closing).count();
+        for window in cx.windows().into_iter().filter(|window| *window != self.window) {
+            if let Some(window) = window.downcast::<Self>() {
+                if let Ok(view) = window.read(cx) {
+                    tabs.extend(view.saved_tabs());
+                }
+            }
+        }
         if tabs.is_empty() {
             return;
         }
 
-        let active_tab = self.tabs.iter().take(self.active).filter(|tab| !tab.motion.closing).count();
         let saved = crate::workspace::SavedSession {
             active_tab: active_tab.min(tabs.len() - 1),
             tabs,
@@ -978,8 +1012,7 @@ impl AtlasView {
         let mut restored_tabs = Vec::new();
 
         for saved_tab in saved.tabs {
-            let tab_id = self.next_id;
-            self.next_id += 1;
+            let tab_id = next_tab_id();
             let mut restored_panes = Vec::new();
 
             for saved_pane in saved_tab.panes {
@@ -1000,9 +1033,11 @@ impl AtlasView {
                 ) {
                     Ok((session, rx)) => {
                         let session = Rc::new(RefCell::new(session));
+                        let watch_owner = Self::watch(epoch, &session, rx, cx);
                         let live_cwd = session.borrow().pid.and_then(crate::cwd::process_cwd).or(cwd);
                         restored_panes.push(Pane {
                             epoch,
+                            watch_owner,
                             profile: profile.clone(),
                             title: profile_title(&profile),
                             session: session.clone(),
@@ -1017,7 +1052,6 @@ impl AtlasView {
                             running_cmd: None,
                             running_icon: None,
                         });
-                        Self::watch(epoch, session, rx, cx);
                     }
                     Err(err) => {
                         eprintln!("failed to restore pane {}: {err:#}", saved_pane.profile);

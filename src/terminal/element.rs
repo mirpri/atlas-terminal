@@ -478,7 +478,7 @@ impl Element for TerminalElement {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         let text_system = window.text_system();
         let font_size = px(self.font_size);
@@ -512,9 +512,21 @@ impl Element for TerminalElement {
 
         let avail_w = (f32::from(bounds.size.width) - pad_x * 2.0).max(cell_width);
         let avail_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(cell_height);
-        let cols = (avail_w / cell_width).floor().max(1.0) as usize;
-        let rows = (avail_h / cell_height).floor().max(1.0) as usize;
-        self.session.borrow_mut().resize(cols, rows, cell_width, cell_height);
+        let (cols, rows, resize_retry) = {
+            let mut session = self.session.borrow_mut();
+            let cols = (avail_w / cell_width).floor().max(1.0) as usize;
+            let rows = (avail_h / cell_height).floor().max(1.0) as usize;
+            let resize_retry = session.resize(cols, rows, cell_width, cell_height);
+            (session.cols, session.rows, resize_retry)
+        };
+        if let Some(deadline) = resize_retry {
+            window
+                .spawn(cx, async move |cx| {
+                    smol::Timer::at(deadline).await;
+                    let _ = cx.update(|window, _| window.refresh());
+                })
+                .detach();
+        }
         GridLayout {
             cell_width,
             cell_height,
@@ -568,12 +580,14 @@ impl Element for TerminalElement {
         } = *prepaint;
         {
             let viewport = window.viewport_size();
-            crate::rounded_corners::set_grid_snap(
-                cell_width,
-                cell_height,
-                f32::from(viewport.width) - f32::from(bounds.size.width) + pad_x * 2.0,
-                f32::from(viewport.height) - f32::from(bounds.size.height) + pad_y * 2.0,
-            );
+            if let Some(native) = crate::platform::NativeWindow::for_window(window) {
+                native.set_grid_snap(
+                    cell_width,
+                    cell_height,
+                    f32::from(viewport.width) - f32::from(bounds.size.width) + pad_x * 2.0,
+                    f32::from(viewport.height) - f32::from(bounds.size.height) + pad_y * 2.0,
+                );
+            }
         }
 
         // Integer pixel snapping: rounded cell sizes + whole-pixel origin with padding

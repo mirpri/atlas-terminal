@@ -75,11 +75,7 @@ impl AtlasView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (status, error) = smol::unblock(move || match explorer_integration::run(action) {
-                Ok(status) if !matches!(action, Action::Refresh) => (Some(status), None),
-                Ok(_) => match explorer_integration::run(Action::Status) {
-                    Ok(status) => (Some(status), None),
-                    Err(error) => (None, Some(error)),
-                },
+                Ok(status) => (Some(status), None),
                 Err(error) => (explorer_integration::run(Action::Status).ok(), Some(error)),
             })
             .await;

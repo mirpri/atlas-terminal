@@ -85,7 +85,7 @@ impl AtlasView {
             (theme.elevated_border, icons::CHECK, theme.accent)
         };
 
-        let zoomed = crate::rounded_corners::is_zoomed();
+        let zoomed = self.native.is_zoomed();
         let toast_top = if zoomed { px(58.0) } else { px(50.0) };
 
         let mut pill = div()
@@ -506,7 +506,7 @@ impl AtlasView {
             let result = smol::unblock(move || updater::launch_update_helper(&prepared)).await;
             let _ = this.update(cx, |view, cx| match result {
                 Ok(()) => {
-                    view.save_session();
+                    view.save_session(cx);
                     cx.quit();
                 }
                 Err(error) => {

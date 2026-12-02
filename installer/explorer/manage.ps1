@@ -1,23 +1,35 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
-    [Convert]::FromBase64String($certificateData)
-)
-if ($certificate.Subject -cne $publisher) { throw 'The Explorer signing certificate has the wrong publisher.' }
+$identities = [ordered]@{
+    'AtlasPlus.Explorer' = 'CN=Atlas Plus Explorer Extension'
+    'AtlasPlus.Explorer.Local' = 'CN=Atlas Plus Explorer Local'
+}
+$certificate = if ($certificateData) {
+    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+        [Convert]::FromBase64String($certificateData)
+    )
+    if ($cert.Subject -cne $publisher) { throw 'The Explorer signing certificate has the wrong publisher.' }
+    $cert
+}
 
-$thumbprint = $certificate.Thumbprint
 $ownershipPath = 'HKLM:\SOFTWARE\AtlasPlus\ExplorerTrust'
 $cleanupPath = 'HKCU:\Software\AtlasPlus\ExplorerTrust'
 $directory = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($directoryData))
 $package = Join-Path $directory 'AtlasExplorer.msix'
 $stagedRoot = Join-Path $directory 'Explorer'
 
-function Get-ExplorerPackage {
-    Get-AppxPackage -Name $name | Where-Object Publisher -CEQ $publisher
+function Get-InstalledExplorerPackages {
+    Get-AppxPackage -Name 'AtlasPlus.Explorer*' | Where-Object {
+        $_.Name -cin $identities.Keys -and $_.Publisher -ceq $identities[$_.Name]
+    }
 }
 
-function Test-ExplorerTrust {
+function Test-ExplorerBundle {
+    $null -ne $certificate -and (Test-Path -LiteralPath $package -PathType Leaf)
+}
+
+function Test-ExplorerTrust([string] $Thumbprint) {
     $store = [Security.Cryptography.X509Certificates.X509Store]::new('TrustedPeople', 'LocalMachine')
     try {
         $store.Open('ReadOnly')
@@ -27,8 +39,10 @@ function Test-ExplorerTrust {
     }
 }
 
-function Invoke-Trust([string] $Operation) {
-    $command = "`$certificateData = '$certificateData'`n`$name = '$name'`n`$publisher = '$publisher'`n`$trustAction = '$Operation'`n$trustScript"
+function Invoke-Trust([string] $Operation, $CertificateToManage, [string] $PackageName) {
+    $certData = [Convert]::ToBase64String($CertificateToManage.RawData)
+    $subject = $identities[$PackageName]
+    $command = "`$certificateData = '$certData'`n`$name = '$PackageName'`n`$publisher = '$subject'`n`$trustAction = '$Operation'`n$trustScript"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     try {
         $process = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') `
@@ -41,7 +55,7 @@ function Invoke-Trust([string] $Operation) {
 }
 
 function Register-ExplorerPackage([switch] $ReplaceInUse) {
-    if (!(Test-Path -LiteralPath $package -PathType Leaf)) { throw 'The Explorer package is missing from this Atlas+ installation.' }
+    if (!(Test-ExplorerBundle)) { throw 'The Explorer package or certificate is missing from this Atlas+ installation.' }
     # Packaged COM resolves this path under ExternalLocation. Keep each version
     # separate so an upgrade can leave a DLL in use by Explorer alone.
     $dllName = 'atlas_explorer_command.dll'
@@ -64,7 +78,9 @@ function Register-ExplorerPackage([switch] $ReplaceInUse) {
     }
     # The package owns the command surrogate. Atlas itself runs as an unpackaged app.
     Add-AppxPackage -Path $package -ExternalLocation $directory -ForceTargetApplicationShutdown:$ReplaceInUse
-    if (!(Get-ExplorerPackage)) { throw 'Windows did not register the Atlas+ Explorer extension.' }
+    if (!(Get-InstalledExplorerPackages | Where-Object Name -CEQ $name)) {
+        throw 'Windows did not register the Atlas+ Explorer extension.'
+    }
 }
 
 function Remove-StagedExplorerLibraries([string[]] $KeepVersions) {
@@ -84,17 +100,38 @@ function Remove-StagedExplorerLibraries([string[]] $KeepVersions) {
     }
 }
 
-function Set-CertificateCleanupPending {
+function Set-CertificateCleanupPending([string] $Thumbprint) {
     if (!(Test-Path -LiteralPath $cleanupPath)) { New-Item -Path $cleanupPath -Force | Out-Null }
     New-ItemProperty -LiteralPath $cleanupPath -Name $thumbprint -Value 1 -PropertyType DWord -Force | Out-Null
 }
 
-function Clear-ExplorerTrust {
+function Clear-ExplorerTrust($CertificateToManage, [string] $PackageName) {
+    $thumbprint = $CertificateToManage.Thumbprint
     if ((Get-ItemProperty -LiteralPath $ownershipPath -ErrorAction SilentlyContinue).$thumbprint -eq 1) {
-        Set-CertificateCleanupPending
-        Invoke-Trust 'remove'
+        Set-CertificateCleanupPending $thumbprint
+        Invoke-Trust 'remove' $CertificateToManage $PackageName
     }
     Remove-ItemProperty -LiteralPath $cleanupPath -Name $thumbprint -ErrorAction SilentlyContinue
+}
+
+function Get-TrackedExplorerCertificates([string] $Tracker, [string[]] $Publishers) {
+    $entries = Get-ItemProperty -LiteralPath $Tracker -ErrorAction SilentlyContinue
+    if (!$entries -or !$Publishers) { return }
+    $store = [Security.Cryptography.X509Certificates.X509Store]::new('TrustedPeople', 'LocalMachine')
+    try {
+        $store.Open('ReadOnly')
+        $store.Certificates | Where-Object {
+            $_.Subject -cin $Publishers -and $entries.($_.Thumbprint) -eq 1
+        }
+    } finally {
+        $store.Dispose()
+    }
+}
+
+function Write-ExplorerStatus($Installed) {
+    if ($Installed) { 'installed' }
+    elseif (Get-TrackedExplorerCertificates $cleanupPath @($identities.Values)) { 'cleanup' }
+    elseif (Test-ExplorerBundle) { 'available' }
 }
 
 $locked = $false
@@ -112,20 +149,17 @@ try {
         catch [Threading.AbandonedMutexException] { $locked = $true }
         if (!$locked) { throw 'Another Atlas+ Explorer installation or removal is in progress.' }
     }
-    $installed = Get-ExplorerPackage
+    $installed = @(Get-InstalledExplorerPackages)
     switch ($action) {
-        'status' {
-            if ($installed) { 'installed' }
-            elseif ((Get-ItemProperty -LiteralPath $cleanupPath -ErrorAction SilentlyContinue).$thumbprint -eq 1 -and
-                (Test-ExplorerTrust)) { 'cleanup' }
-            elseif (Test-Path -LiteralPath $package -PathType Leaf) { 'available' }
-        }
+        'status' { Write-ExplorerStatus $installed }
         'install' {
             if (!$installed) {
-                $addedTrust = !(Test-ExplorerTrust)
+                if (!(Test-ExplorerBundle)) { throw 'The Explorer package or certificate is missing from this Atlas+ installation.' }
+                $thumbprint = $certificate.Thumbprint
+                $addedTrust = !(Test-ExplorerTrust $thumbprint)
                 if ($addedTrust) {
-                    Set-CertificateCleanupPending
-                    Invoke-Trust 'add'
+                    Set-CertificateCleanupPending $thumbprint
+                    Invoke-Trust 'add' $certificate $name
                 }
                 try {
                     Register-ExplorerPackage
@@ -133,7 +167,7 @@ try {
                     $registrationError = $_.Exception.Message
                     Remove-StagedExplorerLibraries @()
                     if ($addedTrust) {
-                        try { Clear-ExplorerTrust }
+                        try { Clear-ExplorerTrust $certificate $name }
                         catch { throw "$registrationError Certificate cleanup needs administrator approval." }
                     }
                     throw $registrationError
@@ -144,29 +178,48 @@ try {
             'installed'
         }
         'remove' {
-            $installed | Remove-AppxPackage
-            Sync-ClassicExplorerMenu $false
+            $certificates = @(
+                Get-TrackedExplorerCertificates $ownershipPath @($installed.Publisher)
+                Get-TrackedExplorerCertificates $cleanupPath @($identities.Values)
+                if ($certificate) { $certificate }
+            )
+            try {
+                $installed | Remove-AppxPackage
+            } finally {
+                Sync-ClassicExplorerMenu ([bool](Get-InstalledExplorerPackages))
+            }
             Remove-StagedExplorerLibraries @()
-            Clear-ExplorerTrust
-            'available'
+            foreach ($candidate in ($certificates | Sort-Object Thumbprint -Unique)) {
+                $packageName = $identities.Keys | Where-Object { $identities[$_] -ceq $candidate.Subject }
+                Clear-ExplorerTrust $candidate $packageName
+            }
+            Write-ExplorerStatus @(Get-InstalledExplorerPackages)
         }
         'remove-for-msi' {
-            $installed | Remove-AppxPackage
-            Sync-ClassicExplorerMenu $false
-            Remove-StagedExplorerLibraries @()
-            if ($installed -and (Get-ItemProperty -LiteralPath $ownershipPath -ErrorAction SilentlyContinue).$thumbprint -eq 1) {
-                Set-CertificateCleanupPending
+            $matching = $installed | Where-Object Name -CEQ $name
+            if ($matching) { $matching | Remove-AppxPackage }
+            $remaining = @(Get-InstalledExplorerPackages)
+            Sync-ClassicExplorerMenu ([bool]$remaining)
+            Remove-StagedExplorerLibraries @($remaining.Version | ForEach-Object { $_.ToString() })
+            if ($matching -and $certificate) {
+                $thumbprint = $certificate.Thumbprint
+                if ((Get-ItemProperty -LiteralPath $ownershipPath -ErrorAction SilentlyContinue).$thumbprint -eq 1) {
+                    Set-CertificateCleanupPending $thumbprint
+                }
             }
         }
         'refresh' {
             try {
-                if ($installed -and [version]$installed.Version -lt [version]$version) {
+                $matching = $installed | Where-Object Name -CEQ $name
+                if ($matching -and (Test-ExplorerBundle) -and [version]$matching.Version -lt [version]$version) {
                     Register-ExplorerPackage -ReplaceInUse
+                    $installed = @(Get-InstalledExplorerPackages)
+                    Remove-StagedExplorerLibraries @($installed.Version | ForEach-Object { $_.ToString() })
                 }
-                if ($installed) { Remove-StagedExplorerLibraries @($version, (Get-ExplorerPackage).Version.ToString()) }
             } finally {
-                Sync-ClassicExplorerMenu ([bool](Get-ExplorerPackage))
+                Sync-ClassicExplorerMenu ([bool](Get-InstalledExplorerPackages))
             }
+            Write-ExplorerStatus $installed
         }
     }
 } catch {

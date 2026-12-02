@@ -24,9 +24,7 @@ pub(crate) fn run(action: Action) -> Result<Status, String> {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
 
-    let Some(certificate) = option_env!("ATLAS_EXPLORER_CERTIFICATE") else {
-        return Ok(Status::Unavailable);
-    };
+    let certificate = option_env!("ATLAS_EXPLORER_CERTIFICATE").unwrap_or_default();
     let (name, publisher) = if option_env!("ATLAS_EXPLORER_LOCAL") == Some("1") {
         ("AtlasPlus.Explorer.Local", "CN=Atlas Plus Explorer Local")
     } else {
@@ -186,6 +184,11 @@ pub(crate) fn open_windows_personalization() -> std::io::Result<()> {
 
 #[cfg(all(test, windows))]
 mod tests {
+    use std::os::windows::ffi::OsStrExt;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
     use super::run_powershell;
 
     #[test]
@@ -201,5 +204,70 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, "安装".as_bytes());
+    }
+
+    #[test]
+    fn standard_build_recognizes_and_preserves_an_inherited_explorer_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory
+            .path()
+            .join("Explorer/0.2.54.1/atlas_explorer_command.dll");
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::fs::write(&library, b"older Explorer library").unwrap();
+        let directory = STANDARD.encode(
+            directory
+                .path()
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let local = ("AtlasPlus.Explorer.Local", "CN=Atlas Plus Explorer Local");
+        let release = ("AtlasPlus.Explorer", "CN=Atlas Plus Explorer Extension");
+        let other_publisher = (local.0, "CN=Other Publisher");
+        let preview = (
+            "AtlasPlus.Explorer.Dev",
+            "CN=Atlas Plus Explorer Development",
+        );
+        for (action, (identity, publisher), expected) in [
+            ("status", local, "installed"),
+            ("refresh", local, "installed"),
+            ("refresh", release, "installed"),
+            ("status", other_publisher, ""),
+            ("status", preview, ""),
+            ("remove", local, ""),
+        ] {
+            let script = format!(
+                r#"
+$certificateData = ''
+$name = 'AtlasPlus.Explorer'
+$publisher = 'CN=Atlas Plus Explorer Extension'
+$action = '{action}'
+$version = '0.2.55.2'
+$directoryData = '{directory}'
+$script:registered = [pscustomobject]@{{ Name = '{identity}'; Publisher = '{publisher}'; Version = [version]'0.2.54.1' }}
+function Get-AppxPackage([string] $Name) {{ $script:registered }}
+function Get-ItemPropertyValue {{ 26100 }}
+function Get-ItemProperty {{}}
+function Add-AppxPackage {{ throw 'A standard build must preserve the registered package.' }}
+function Remove-AppxPackage {{ $script:registered = $null }}
+function Sync-ClassicExplorerMenu([bool] $ModernRegistered) {{
+    if ($ModernRegistered -ne [bool]$script:registered) {{ throw 'Incorrect classic menu state.' }}
+}}
+{}"#,
+                include_str!("../installer/explorer/manage.ps1").replace(
+                    "Global\\AtlasPlus.ExplorerOperations",
+                    "Local\\AtlasPlus.ExplorerOperations.Test"
+                ),
+            );
+            let output = run_powershell(&script).unwrap();
+            assert!(
+                output.status.success(),
+                "{action} for {identity}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+            assert_eq!(library.exists(), action != "remove");
+        }
     }
 }

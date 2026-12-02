@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-terminal"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -448,6 +448,7 @@ dependencies = [
  "open",
  "portable-pty",
  "qrcode",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -455,6 +456,7 @@ dependencies = [
  "shell-words",
  "smol",
  "tempfile",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

@@ -6,6 +6,7 @@ mod explorer;
 pub mod scroll;
 pub mod sidebar;
 pub mod tab_bar;
+mod tab_drag;
 mod tabs;
 pub mod tiling;
 pub mod update;
@@ -104,9 +105,10 @@ pub(crate) struct SettingsScrollbarDragState {
 }
 
 pub struct AtlasView {
+    pub(crate) native: crate::platform::NativeWindow,
+    window: gpui::AnyWindowHandle,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
-    pub(crate) next_id: u64,
     pub(crate) next_epoch: u64,
     pub(crate) focus: FocusHandle,
     pub(crate) theme: Theme,
@@ -142,10 +144,10 @@ pub struct AtlasView {
     pub(crate) palette_category: crate::ui::palette::PaletteCategory,
     pub(crate) palette_category_menu_open: bool,
     pub(crate) palette_query: String,
+    pub(crate) palette_history: Vec<crate::ui::palette::HistoryKey>,
     pub(crate) palette_index: usize,
     /// Smoothly gliding floating pill index in the command palette.
     pub(crate) palette_anim_index: f32,
-    pub(crate) palette_orig_theme: Option<(usize, usize)>,
     /// Rename-tab dialog (palette).
     pub(crate) rename_open: bool,
     pub(crate) rename_value: String,
@@ -193,10 +195,12 @@ pub struct AtlasView {
     hover_tab: Option<TabKey>,
     /// Tab being dragged with the mouse to reorder slots.
     tab_drag_origin: Option<TabKey>,
-    /// Mouse-down candidate for tab drag: (tab, mouse_x, mouse_y).
-    tab_drag_candidate: Option<(TabKey, f32, f32)>,
+    tab_drag_candidate: Option<tab_drag::DragCandidate>,
     /// Whether mouse has exceeded the drag threshold distance (8px).
     pub(crate) tab_is_dragging: bool,
+    tab_drag_preview: Option<gpui::WindowHandle<tab_drag::DragPreview>>,
+    tab_drop_target: Option<tab_drag::DropTarget>,
+    tab_drop_marker: Option<gpui::Bounds<gpui::Pixels>>,
     /// Geometric chrome mark under the pointer (new-tab plus, pane actions).
     /// Painted quads can't inherit hover text colour, so the view tracks it.
     pub(crate) hover_mark: Option<u64>,
@@ -262,6 +266,31 @@ pub struct AtlasView {
     pub(crate) pixel_art_category_filter: &'static str,
 }
 
+pub(crate) enum InitialWorkspace {
+    Launch { request: crate::WindowLaunch, startup: bool },
+    Detached(Tab),
+}
+
+pub(crate) fn watch_notifications(cx: &mut gpui::App) {
+    let clicks = crate::platform::rounded_corners::notification_clicks();
+    cx.spawn(async move |cx| {
+        while let Ok(tab_id) = clicks.recv().await {
+            if cx.update(|cx| {
+                let target = cx.windows().into_iter().filter_map(|window| window.downcast::<AtlasView>())
+                    .find(|window| window.read(cx).is_ok_and(|view| view.tabs.iter().any(|tab| tab.id == tab_id && !tab.motion.closing)));
+                if let Some(window) = target {
+                    let _ = window.update(cx, |view, window, cx| {
+                        view.select_tab(TabKey::Terminal(tab_id), window, cx);
+                        window.activate_window();
+                    });
+                }
+            }).is_err() {
+                break;
+            }
+        }
+    }).detach();
+}
+
 
 pub(crate) fn resolve_terminal_font(family: &str) -> gpui::Font {
     let mut font = gpui::font(SharedString::from(family.to_string()));
@@ -295,15 +324,15 @@ pub(crate) fn normalize_opacity(saved: f32) -> f32 {
 impl AtlasView {
     pub fn new(
         window: &mut Window,
-        initial_dir: Option<PathBuf>,
-        initial_profile: Option<String>,
-        initial_file: Option<PathBuf>,
+        initial_workspace: InitialWorkspace,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let registry = ThemeRegistry::standard();
         let mut app_settings = load_app_settings();
+        let is_startup = matches!(&initial_workspace, InitialWorkspace::Launch { startup: true, .. });
+        let scan_on_startup = is_startup && app_settings.scan_profiles_on_startup;
 
         let current_pkg_version = env!("CARGO_PKG_VERSION");
         let about_open = false;
@@ -312,7 +341,7 @@ impl AtlasView {
             crate::config::save_app_settings(&app_settings);
         }
         let mut user_profile = crate::discovery::UserProfile::load_or_init(
-            app_settings.scan_profiles_on_startup,
+            scan_on_startup,
             app_settings.ssh_config_path.as_deref(),
         );
         user_profile.reload_tool_preferences();
@@ -370,9 +399,10 @@ impl AtlasView {
         };
 
         let mut view = Self {
+            native: crate::platform::NativeWindow::attach(window),
+            window: window.window_handle(),
             tabs: Vec::new(),
             active: 0,
-            next_id: 1,
             next_epoch: 1,
             focus,
             theme: initial_theme,
@@ -396,9 +426,9 @@ impl AtlasView {
             palette_category: crate::ui::palette::PaletteCategory::All,
             palette_category_menu_open: false,
             palette_query: String::new(),
+            palette_history: Vec::new(),
             palette_index: 0,
             palette_anim_index: 0.0,
-            palette_orig_theme: None,
             rename_open: false,
             rename_value: String::new(),
             pending_close_tab: None,
@@ -432,6 +462,9 @@ impl AtlasView {
             tab_drag_origin: None,
             tab_drag_candidate: None,
             tab_is_dragging: false,
+            tab_drag_preview: None,
+            tab_drop_target: None,
+            tab_drop_marker: None,
             hover_mark: None,
             updater_settings: UpdaterSettings {
                 auto_check_updates: app_settings.auto_check_updates,
@@ -502,10 +535,10 @@ impl AtlasView {
             pixel_art_last_frame: std::time::Instant::now(),
             pixel_art_category_filter: "all",
         };
-        crate::rounded_corners::set_dark_mode(is_dark);
-        crate::rounded_corners::set_opacity(opacity);
+        view.native.set_dark_mode(is_dark);
+        view.native.set_opacity(opacity);
 
-        if view.app_settings.scan_profiles_on_startup {
+        if scan_on_startup {
             let config_path = view.app_settings.ssh_config_path.clone();
             cx.spawn(async move |this, cx| {
                 let (tx, rx) = smol::channel::bounded(1);
@@ -523,58 +556,19 @@ impl AtlasView {
                 }
             }).detach();
         }
-        let selected_profile = initial_profile.as_deref()
-            .filter(|id| *id != crate::explorer_menu::DEFAULT_PROFILE_ID);
-        let launcher = selected_profile.and_then(|id| {
-            view.user_profile.explorer_launchers().find(|launcher| launcher.id == id)
-        });
-        let profile_missing = selected_profile.is_some() && launcher.is_none();
-        let startup_profile = launcher.map(|launcher| launcher.profile)
-            .unwrap_or_else(|| view.get_default_profile());
-        let mut restored = false;
-        if initial_profile.is_none() && initial_dir.is_none()
-            && view
-                .app_settings
-                .startup_mode
-                .eq_ignore_ascii_case("restore_session")
-        {
-            restored = view.restore_session(cx);
-        }
-        if !restored {
-            let startup_cwd = if initial_profile.is_some() {
-                initial_dir
-            } else {
-                crate::workspace::resolve_start_directory(&view.app_settings.start_directory, initial_dir)
-            };
-            view.new_tab_with_file(startup_profile, startup_cwd, initial_file.as_deref(), cx);
-            if profile_missing {
-                view.show_update_toast("Explorer profile unavailable. Opened the default profile.".into(), false, cx);
+        match initial_workspace {
+            InitialWorkspace::Launch { request, startup } => {
+                view.load_initial_tabs(request.directory, request.profile, request.file, startup, cx);
             }
-            view.borderless_top_bar = BorderlessTopBar::Hidden;
+            InitialWorkspace::Detached(tab) => view.receive_tab(tab, None, cx),
         }
         window.focus(&view.focus);
         cx.observe_window_activation(window, |view, window, cx| {
             view.sync_terminal_focus(window);
             if !window.is_window_active() {
                 view.clear_link_hover(cx);
+                view.finish_pointer_drag(cx);
                 view.dismiss_borderless_top_bar(cx);
-            }
-        }).detach();
-
-        let notification_clicks = crate::platform::notification_clicks();
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(tab_id) = notification_clicks.recv().await {
-                let result = this.update_in(cx, |view, window, cx| {
-                    if view.activate_tab(TabKey::Terminal(tab_id), cx) {
-                        if !window.is_window_active() {
-                            window.activate_window();
-                        }
-                        cx.notify();
-                    }
-                });
-                if result.is_err() {
-                    break;
-                }
             }
         }).detach();
 
@@ -585,11 +579,12 @@ impl AtlasView {
         window.on_window_should_close(cx, move |_window, cx| {
             let mut allow = true;
             if let Some(handle) = view_handle.upgrade() {
-                let _ = handle.update(cx, |view, _cx| {
+                let _ = handle.update(cx, |view, cx| {
                     if view.pending_close_window {
                         allow = false;
                     } else {
-                        view.save_session();
+                        view.finish_pointer_drag(cx);
+                        view.save_session(cx);
                     }
                 });
             }
@@ -682,7 +677,7 @@ impl AtlasView {
                         {
                             view.theme_id = target_id;
                             view.theme_transition = Some((view.theme.clone(), target, 0.0));
-                            crate::rounded_corners::set_dark_mode(is_dark);
+                            view.native.set_dark_mode(is_dark);
                             view.sync_and_save_settings();
                             needs_paint = true;
                         }
@@ -758,7 +753,7 @@ impl AtlasView {
 
                     let bar = view.borderless_top_bar;
                     if bar != BorderlessTopBar::Hidden {
-                        let window_motion = crate::rounded_corners::window_move_resize();
+                        let window_motion = view.native.window_move_resize();
                         let window_drag = window_motion.active || window_motion.completed != view.completed_window_moves;
                         view.completed_window_moves = window_motion.completed;
                         let position = window.mouse_position();
@@ -767,7 +762,7 @@ impl AtlasView {
                             && (px(0.0)..window.viewport_size().width).contains(&position.x)
                             && (px(0.0)..px(bar.height(now))).contains(&position.y);
                         let next = if view.app_settings.tab_bar_position == "borderless" {
-                            bar.tick(now, hovered || view.profile_menu, window_drag)
+                            bar.tick(now, hovered || view.profile_menu || view.tab_is_dragging, window_drag)
                         } else {
                             BorderlessTopBar::Hidden
                         };
@@ -1014,7 +1009,9 @@ impl AtlasView {
         });
         cwd_poll.detach();
 
-        view.check_updates_on_startup(cx);
+        if is_startup {
+            view.check_updates_on_startup(cx);
+        }
         view.manage_explorer_integration(crate::explorer_integration::Action::Refresh, cx);
 
         view
@@ -1046,6 +1043,55 @@ impl AtlasView {
         cx.notify();
     }
 
+    fn close_own_window(&self, cx: &mut Context<Self>) {
+        let window = self.window.downcast::<Self>().expect("Atlas window has an Atlas view");
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |view, window, cx| {
+                view.finish_pointer_drag(cx);
+                window.remove_window();
+            });
+        });
+    }
+
+    fn load_initial_tabs(
+        &mut self,
+        initial_dir: Option<PathBuf>,
+        initial_profile: Option<String>,
+        initial_file: Option<PathBuf>,
+        allow_restore: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_profile = initial_profile.as_deref()
+            .filter(|id| *id != crate::explorer_menu::DEFAULT_PROFILE_ID);
+        let launcher = selected_profile.and_then(|id| {
+            self.user_profile.explorer_launchers().find(|launcher| launcher.id == id)
+        });
+        let profile_missing = selected_profile.is_some() && launcher.is_none();
+        let startup_profile = launcher.map(|launcher| launcher.profile)
+            .unwrap_or_else(|| self.get_default_profile());
+        let mut restored = false;
+        if allow_restore && initial_profile.is_none() && initial_dir.is_none()
+            && self
+                .app_settings
+                .startup_mode
+                .eq_ignore_ascii_case("restore_session")
+        {
+            restored = self.restore_session(cx);
+        }
+        if !restored {
+            let startup_cwd = if initial_profile.is_some() {
+                initial_dir
+            } else {
+                crate::workspace::resolve_start_directory(&self.app_settings.start_directory, initial_dir)
+            };
+            self.new_tab_with_file(startup_profile, startup_cwd, initial_file.as_deref(), cx);
+            if profile_missing {
+                self.show_update_toast("Explorer profile unavailable. Opened the default profile.".into(), false, cx);
+            }
+            self.borderless_top_bar = BorderlessTopBar::Hidden;
+        }
+    }
+
     pub(crate) fn active_font_size(&self) -> f32 {
         self.tab_font_size(self.active)
     }
@@ -1057,7 +1103,7 @@ impl AtlasView {
     fn reveal_borderless_top_bar(&mut self, cx: &mut Context<Self>) {
         if self.app_settings.tab_bar_position == "borderless" {
             if self.borderless_top_bar == BorderlessTopBar::Hidden {
-                self.completed_window_moves = crate::rounded_corners::window_move_resize().completed;
+                self.completed_window_moves = self.native.window_move_resize().completed;
                 self.reveal_selected_tab = true;
             }
             self.borderless_top_bar = self.borderless_top_bar.reveal(Instant::now());
@@ -1067,7 +1113,7 @@ impl AtlasView {
 
     fn dismiss_borderless_top_bar(&mut self, cx: &mut Context<Self>) {
         if self.borderless_top_bar_visible() {
-            let window_motion = crate::rounded_corners::window_move_resize();
+            let window_motion = self.native.window_move_resize();
             if window_motion.active {
                 return;
             }
@@ -1104,16 +1150,83 @@ impl AtlasView {
         self.app_settings.tab_bar_position == "sidebar" && !self.sidebar_visible()
     }
 
-    fn update_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if let Some((tab, start_x, start_y)) = self.tab_drag_candidate {
-            let dx = f32::from(event.position.x) - start_x;
-            let dy = f32::from(event.position.y) - start_y;
-            if dx.hypot(dy) >= 8.0 && !self.tab_is_dragging {
-                self.tab_is_dragging = true;
-                self.tab_drag_origin = Some(tab);
-                cx.notify();
-            }
+    fn begin_tab_drag(&mut self, key: TabKey, event: &MouseDownEvent) {
+        self.tab_drag_candidate = Some(tab_drag::DragCandidate {
+            key,
+            start: event.position,
+            preview_size: self.tab_drag_preview_size(key),
+        });
+        self.tab_drag_origin = None;
+        self.tab_is_dragging = false;
+    }
+
+    fn update_tab_drag(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab_drag::DragCandidate { key: tab, start, .. }) = self.tab_drag_candidate else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_pointer_drag(cx);
+            return;
         }
+        if !self.tab_is_dragging {
+            let dx = f32::from(event.position.x - start.x);
+            let dy = f32::from(event.position.y - start.y);
+            if dx.hypot(dy) < 8.0 { return; }
+            self.tab_is_dragging = true;
+            self.tab_drag_origin = Some(tab);
+            cx.notify();
+        }
+        if !matches!(tab, TabKey::Terminal(_)) { return; }
+        let point = event.position;
+        let desktop = self.native.desktop_point(point, window.scale_factor());
+        let target = desktop.and_then(|position| self.tab_drop_target(position, cx));
+        let show_preview = target.is_some() || self.tab_left_strip(start, point, window);
+        if show_preview || self.tab_drag_preview.is_some() || self.tab_drop_target.is_some() {
+            let owner = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    if view.tab_drag_origin == Some(tab) {
+                        view.update_tab_drag_feedback(desktop.filter(|_| show_preview), target, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    fn tab_left_strip(&self, start: gpui::Point<gpui::Pixels>, point: gpui::Point<gpui::Pixels>, window: &Window) -> bool {
+        let strip = if self.top_bar_visible() {
+            gpui::size(window.viewport_size().width, px(tab_bar::TOP_BAR_HEIGHT))
+        } else {
+            gpui::size(px(self.sidebar_current_width), window.viewport_size().height)
+        };
+        tabs::drop_outside_tab_strip(start, point, strip)
+    }
+
+    fn finish_tab_drop(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_drag::DragCandidate { key: TabKey::Terminal(id), start, .. }) =
+            self.tab_drag_candidate
+        else {
+            return;
+        };
+        let point = event.position;
+        let target = self.native.desktop_point(point, window.scale_factor())
+            .and_then(|position| self.tab_drop_target(position, cx));
+        if target.is_none() && !self.tab_left_strip(start, point, window) {
+            return;
+        }
+        self.finish_pointer_drag(cx);
+        cx.stop_propagation();
+        let owner = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = owner.update(cx, |view, cx| {
+                if let Some(target) = target {
+                    if view.transfer_tab(id, target, window, cx) {
+                        return;
+                    }
+                }
+                view.detach_tab(id, point, window, cx);
+            });
+        });
     }
 
     fn finish_pointer_drag(&mut self, cx: &mut Context<Self>) {
@@ -1128,6 +1241,7 @@ impl AtlasView {
         self.scrollbar_drag = None;
         self.settings_scrollbar_drag = None;
         self.active_split_resize = None;
+        self.clear_tab_drag_feedback(cx);
         if had_drag {
             cx.notify();
         }
@@ -1187,7 +1301,7 @@ impl Render for AtlasView {
         if !window.modifiers().control || !window.is_window_hovered() {
             self.hovered_link = None;
         }
-        let is_active = crate::rounded_corners::is_active();
+        let is_active = self.native.is_active();
         if is_active && !self.window_was_active {
             self.check_settings_reload(cx);
             self.user_profile.reload_tool_preferences();
@@ -1196,7 +1310,13 @@ impl Render for AtlasView {
         }
         self.window_was_active = is_active;
 
-        let is_light = self.theme.is_light();
+        // Preview the same result list the palette will render.
+        let palette_items = self.palette_open.then(|| self.palette_matches());
+        let theme = palette_items
+            .as_deref()
+            .and_then(|items| self.palette_theme_preview(items))
+            .unwrap_or_else(|| self.theme.clone());
+        let is_light = theme.is_light();
         let should_blur = self.app_settings.blur_enabled && self.opacity < 0.999 && !is_light;
         let target_appearance = if should_blur {
             if self.opacity <= 0.005 {
@@ -1217,10 +1337,15 @@ impl Render for AtlasView {
         // acrylic accent (GPUI's `Blurred` background, with the DWM system
         // backdrop as a fallback) and is a no-op whenever the slider has not
         // moved.
-        crate::rounded_corners::set_opacity(if should_blur { self.opacity } else { 1.0 });
+        self.native.set_opacity(if should_blur { self.opacity } else { 1.0 });
         let is_translucent = should_blur;
 
-        crate::rounded_corners::begin_window_frame(self.app_settings.tab_bar_position == "borderless");
+        self.native.begin_window_frame(self.app_settings.tab_bar_position == "borderless");
+        let title = match self.active_tab().map(Tab::title) {
+            Some(title) if !title.is_empty() && title != "Terminal" => format!("{title} — Atlas+"),
+            _ => "Atlas+".to_owned(),
+        };
+        self.native.set_window_title(&title);
 
         // A dismissal that raced another state change must not stay armed.
         if !self.palette_open {
@@ -1232,7 +1357,6 @@ impl Render for AtlasView {
         if !self.update_panel_open {
             self.update_panel_closing = false;
         }
-        let theme = self.theme.clone();
         if !self.fonts_scanned {
             self.fonts_scanned = true;
             let all = window.text_system().all_font_names();
@@ -1266,8 +1390,8 @@ impl Render for AtlasView {
                 self.available_fonts = list;
             }
         }
-        let zoomed = crate::rounded_corners::is_zoomed();
-        let is_fullscreen = crate::rounded_corners::is_fullscreen();
+        let zoomed = self.native.is_zoomed();
+        let is_fullscreen = self.native.is_fullscreen();
 
         // Track and persist resized window dimensions when floating (not zoomed/maximized/fullscreen)
         let cur_bounds = window.bounds();
@@ -1314,7 +1438,7 @@ impl Render for AtlasView {
         if self.floating_controls_visible
             && (!self.floating_controls_enabled()
                 || !window.is_window_active()
-                || (!window.is_window_hovered() && !crate::rounded_corners::pointer_over_window()))
+                || (!window.is_window_hovered() && !self.native.pointer_over_window()))
         {
             self.floating_controls_visible = false;
         }
@@ -1346,7 +1470,7 @@ impl Render for AtlasView {
             (tb.panel_bg, term_base, tb.panel_bg)
         };
 
-        crate::rounded_corners::set_grid_snap_enabled(
+        self.native.set_grid_snap_enabled(
             !self.settings_open
                 && !self.about_open
                 && self.tabs.get(self.active).map(|t| t.panes.len() == 1).unwrap_or(false),
@@ -1567,7 +1691,7 @@ impl Render for AtlasView {
         let container = if self.top_bar_visible() {
             let bar = self.render_top_bar(&theme, chrome_bg, sheet_bg, zoomed, cx);
             let bar = if self.borderless_top_bar_visible() {
-                let window_motion = crate::rounded_corners::window_move_resize();
+                let window_motion = self.native.window_move_resize();
                 let height = if window_motion.active || window_motion.completed != self.completed_window_moves {
                     tab_bar::TOP_BAR_HEIGHT
                 } else {
@@ -1597,7 +1721,7 @@ impl Render for AtlasView {
         } else if is_sidebar_visible {
             container
                 .flex_row()
-                .child(self.render_sidebar(&theme, is_translucent, chrome_bg, sheet_bg, zoomed, cx))
+                .child(self.render_sidebar(&theme, is_translucent, chrome_bg, sheet_bg, cx))
                 .child(sheet_with_controls)
         } else {
             container
@@ -1605,6 +1729,16 @@ impl Render for AtlasView {
                 .child(sheet_with_controls)
         };
 
+        let drag_move = cx.listener(|view, event: &MouseMoveEvent, window, cx| {
+            view.update_tab_drag(event, window, cx);
+        });
+        let drag_listener = gpui::canvas(|_, _, _| (), move |_, _, window, _| {
+            window.on_mouse_event(move |event, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    drag_move(event, window, cx);
+                }
+            });
+        }).absolute().inset_0();
         let mut root = div()
             .id("root-window")
             .relative()
@@ -1616,6 +1750,11 @@ impl Render for AtlasView {
             .text_color(tb.chrome_fg_active)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && view.tab_drag_candidate.is_some() {
+                    view.finish_pointer_drag(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 let keystroke = event.keystroke.clone();
                 view.handle_key(&keystroke, window, cx);
             }))
@@ -1656,7 +1795,6 @@ impl Render for AtlasView {
                     }
                 }
                 view.update_link_hover(event.position, event.modifiers.control && window.is_window_active(), cx);
-                view.update_tab_drag(event, cx);
                 if let Some((split_id, axis, start_coord, start_ratio, container_scale)) = view.active_split_resize {
                     let current_coord = match axis {
                         crate::tiling::SplitAxis::Columns => f32::from(event.position.x),
@@ -1712,9 +1850,18 @@ impl Render for AtlasView {
                     }
                 }
             }))
-            .capture_any_mouse_up(cx.listener(|view, event: &MouseUpEvent, _window, cx| {
+            .capture_any_mouse_up(cx.listener(|view, event: &MouseUpEvent, window, cx| {
                 if event.button == MouseButton::Left {
                     view.finish_mouse_selection(cx);
+                    view.finish_tab_drop(event, window, cx);
+                    if view.tab_drag_candidate.is_some() {
+                        // Let tab click handlers see whether the pointer dragged
+                        // before clearing the gesture at the end of this event.
+                        let owner = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |view, cx| view.finish_pointer_drag(cx));
+                        });
+                    }
                 }
             }))
             .on_mouse_up(
@@ -1723,7 +1870,20 @@ impl Render for AtlasView {
                     view.finish_pointer_drag(cx);
                 }),
             )
-            .child(container);
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, event: &MouseUpEvent, window, cx| {
+                    view.finish_mouse_selection(cx);
+                    view.finish_tab_drop(event, window, cx);
+                    view.finish_pointer_drag(cx);
+                }),
+            )
+            .child(container)
+            .child(drag_listener)
+            .when_some(self.tab_drop_marker, |root, marker| {
+                root.child(div().absolute().left(marker.origin.x).top(marker.origin.y)
+                    .w(marker.size.width).h(marker.size.height).rounded(px(1.0)).bg(theme.accent))
+            });
 
         // Overlays paint last: each is a dim click-catcher plus its panel, in
         // stacking order (profile menu, palette, rename dialog). The
@@ -1744,7 +1904,7 @@ impl Render for AtlasView {
             ));
             root = root.child(profile_menu(self, &theme, closing, window.viewport_size().height, cx));
         }
-        if self.palette_open {
+        if let Some(items) = palette_items {
             root = root.child(crate::ui::overlay::overlay_backdrop_with_scrim(
                 2,
                 self.palette_closing,
@@ -1754,7 +1914,7 @@ impl Render for AtlasView {
                 },
                 cx,
             ));
-            root = root.child(self.palette(&theme, window.viewport_size(), cx));
+            root = root.child(self.palette(items, &theme, window.viewport_size(), cx));
         }
         if self.rename_open {
             root = root.child(overlay_backdrop(

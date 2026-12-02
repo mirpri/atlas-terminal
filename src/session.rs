@@ -21,6 +21,11 @@ use smol::channel::{bounded, Receiver, Sender};
 use std::collections::HashMap;
 use crate::image_osc::{compute_image_grid_size, compute_kitty_grid_size, KittyAction, KittyImageData, Osc1337Scanner, OscScannerEvent, ShellMarker};
 
+#[cfg(windows)]
+mod right_prompt;
+#[cfg(windows)]
+use right_prompt::RightPrompt;
+
 /// An inline graphic placed on the terminal grid.
 #[derive(Clone)]
 pub struct PlacedImage {
@@ -449,6 +454,7 @@ impl ShellCommandTimer {
     fn observe(&mut self, marker: ShellMarker, now: Instant) -> Option<TerminalNotice> {
         match marker {
             ShellMarker::Prompt => self.0 = None,
+            ShellMarker::RightPrompt | ShellMarker::PromptEnd => {}
             ShellMarker::CommandStarted => {
                 self.0.get_or_insert(now);
             }
@@ -470,11 +476,6 @@ pub struct Session {
     pub rows: usize,
     pub cell_width: f32,
     pub cell_height: f32,
-    /// Grid size the pseudo-console most recently accepted. Kept separately
-    /// from `cols`/`rows` so a rejected ConPTY resize is retried instead of
-    /// silently leaving the child on a stale grid.
-    pty_cols: usize,
-    pty_rows: usize,
     /// Shell executable that was actually spawned ("pwsh" or
     /// "powershell.exe"), for the sidebar/status-bar labels.
     #[allow(dead_code)]
@@ -502,6 +503,8 @@ pub struct Session {
     next_kitty_id: u32,
     osc_scanner: Osc1337Scanner,
     shell_command_timer: ShellCommandTimer,
+    #[cfg(windows)]
+    right_prompt: RightPrompt,
     reported_focus: Option<bool>,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty>>,
@@ -989,8 +992,6 @@ impl Session {
                 rows,
                 cell_width: 8.0,
                 cell_height: 16.0,
-                pty_cols: cols,
-                pty_rows: rows,
                 shell: shell_used.to_string(),
                 pid,
                 scrollback_limit: scrollback_lines,
@@ -1005,6 +1006,8 @@ impl Session {
                 next_kitty_id: 1,
                 osc_scanner: Osc1337Scanner::new(),
                 shell_command_timer: ShellCommandTimer::default(),
+                #[cfg(windows)]
+                right_prompt: RightPrompt::default(),
                 reported_focus: None,
                 writer: Some(writer),
                 master: Some(master),
@@ -1031,6 +1034,8 @@ impl Session {
                         || clean_bytes.windows(2).any(|w| w == b"\x1bc")
                     {
                         self.placed_images.clear();
+                        #[cfg(windows)]
+                        { self.right_prompt = RightPrompt::default(); }
                     }
 
                     if !clean_bytes.is_empty() {
@@ -1038,6 +1043,10 @@ impl Session {
                     }
 
                     let is_alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
+                    #[cfg(windows)]
+                    if was_alt_screen != is_alt_screen {
+                        self.right_prompt = RightPrompt::default();
+                    }
                     if was_alt_screen && !is_alt_screen {
                         // Exited alternate screen: purge images placed in alternate screen
                         self.placed_images.retain(|img| !img.is_alt_screen);
@@ -1079,6 +1088,15 @@ impl Session {
                     notices.push(TerminalNotice::Desktop(message));
                 }
                 OscScannerEvent::ShellMarker(marker) => {
+                    #[cfg(windows)]
+                    if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                        match marker {
+                            ShellMarker::RightPrompt => self.right_prompt.begin(self.term.grid()),
+                            ShellMarker::PromptEnd => self.right_prompt.finish(self.term.grid()),
+                            ShellMarker::Prompt => self.right_prompt.start_prompt(),
+                            _ => self.right_prompt = RightPrompt::default(),
+                        }
+                    }
                     notices.extend(self.shell_command_timer.observe(marker, Instant::now()));
                 }
                 OscScannerEvent::CellSizeRequest => {
@@ -1371,16 +1389,17 @@ impl Session {
 
     /// Resize PTY + terminal grid. No-op when unchanged or degenerate.
     ///
-    /// The terminal grid always tracks the requested size, but the
-    /// pseudo-console is retried until it accepts the size: ConPTY can
-    /// transiently reject a resize (e.g. while the shell is still starting),
-    /// and a resize dropped here desyncs the child's idea of the grid from
-    /// ours — output then wraps at the stale width while the UI shows the
-    /// new one. `prepaint` calls this every frame, so a failed resize heals
-    /// on the next paint.
-    pub fn resize(&mut self, cols: usize, rows: usize, cell_width: f32, cell_height: f32) {
+    /// Commit the terminal grid after its PTY accepts the new dimensions.
+    /// Return a deadline when the caller needs to schedule a retry.
+    pub fn resize(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> Option<Instant> {
         if cols == 0 || rows == 0 {
-            return;
+            return None;
         }
         self.cell_width = cell_width;
         self.cell_height = cell_height;
@@ -1388,6 +1407,27 @@ impl Session {
             let old_cols = self.cols;
             let old_rows = self.rows;
             let is_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+            if let Some(master) = &self.master {
+                #[cfg(windows)]
+                let now = Instant::now();
+                #[cfg(windows)]
+                if let Some(deadline) = self.right_prompt.resize_ready_at().filter(|deadline| now < *deadline) {
+                    return self.right_prompt.schedule_retry(deadline);
+                }
+                let size = PtySize {
+                    rows: rows as u16,
+                    cols: cols as u16,
+                    pixel_width: (cols as f32 * cell_width).round() as u16,
+                    pixel_height: (rows as f32 * cell_height).round() as u16,
+                };
+                if master.resize(size).is_err() {
+                    return None;
+                }
+                #[cfg(windows)]
+                if cols != old_cols && !is_alt {
+                    self.right_prompt.prepare_reflow(self.term.grid_mut(), now);
+                }
+            }
 
             // Critical scrollback and viewport preservation on expand/zoom-out:
             // Alacritty's default grow_lines moves visible lines off the screen
@@ -1484,24 +1524,7 @@ impl Session {
                 }
             }
         }
-        let p_width = (cols as f32 * cell_width).round() as u16;
-        let p_height = (rows as f32 * cell_height).round() as u16;
-        if self.pty_cols != cols || self.pty_rows != rows {
-            let size = PtySize {
-                rows: rows as u16,
-                cols: cols as u16,
-                pixel_width: p_width,
-                pixel_height: p_height,
-            };
-            if let Some(master) = self.master.as_ref() {
-                if master.resize(size).is_ok() {
-                    self.pty_cols = cols;
-                    self.pty_rows = rows;
-                }
-            }
-            // On failure the stale pty size stays recorded so the next
-            // call retries instead of assuming success.
-        }
+        None
     }
 
     pub fn clear_selection(&mut self) {

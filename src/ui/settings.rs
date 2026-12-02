@@ -269,8 +269,8 @@ impl AtlasView {
         self.app_settings.skipped_version = self.updater_settings.skipped_version.clone();
 
         let (_, is_dark) = self.registry.resolve(self.theme_id, &self.theme_mode);
-        crate::rounded_corners::set_dark_mode(is_dark);
-        crate::rounded_corners::set_opacity(self.opacity);
+        self.native.set_dark_mode(is_dark);
+        self.native.set_opacity(self.opacity);
         save_app_settings(&self.app_settings);
         self.last_settings_mtime = std::fs::metadata(crate::user_data_dir().join("settings.json")).and_then(|m| m.modified()).ok();
     }
@@ -289,7 +289,7 @@ impl AtlasView {
         self.theme_id = if is_light { self.theme_light_id } else { self.theme_dark_id };
         let (target, is_dark) = self.registry.resolve(self.theme_id, &self.theme_mode);
         self.theme = target;
-        crate::rounded_corners::set_dark_mode(is_dark);
+        self.native.set_dark_mode(is_dark);
         self.font_family = loaded.font_family.clone();
         self.font_size = loaded.font_size;
         self.line_height = loaded.line_height;
@@ -309,7 +309,7 @@ impl AtlasView {
             "hollow" => Some(CursorShape::HollowBlock),
             _ => None,
         };
-        crate::rounded_corners::set_opacity(self.opacity);
+        self.native.set_opacity(self.opacity);
         self.updater_settings.auto_check_updates = loaded.auto_check_updates;
         self.updater_settings.update_check_interval_mins = loaded.update_check_interval_mins;
         if !loaded.default_shell.is_empty() {
@@ -1201,19 +1201,7 @@ impl AtlasView {
             tab_layout_options,
             &self.app_settings.tab_bar_position,
             theme,
-            |pos, view, cx| {
-                view.app_settings.tab_bar_position = pos.clone();
-                if pos == "sidebar" {
-                    view.sidebar_mode = crate::view::sidebar::SidebarMode::Expanded;
-                    view.sidebar_open = true;
-                } else if pos == "borderless" {
-                    view.sidebar_mode = crate::view::sidebar::SidebarMode::Hidden;
-                    view.sidebar_open = false;
-                }
-                view.reveal_selected_tab = true;
-                view.sync_and_save_settings();
-                cx.notify();
-            },
+            |pos, view, cx| view.set_tab_layout(&pos, cx),
             cx,
         );
 

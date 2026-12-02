@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use serde::{Deserialize, Serialize};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement,
     Keystroke, MouseButton, MouseDownEvent, Pixels, Size, Window, div, px, relative,
@@ -20,6 +21,10 @@ use super::overlay::{
     MENU_DIVIDER_HEIGHT, MENU_ICON_GAP, MENU_PADDING, MENU_ROW_GAP, MENU_ROW_HEIGHT, MENU_ROW_INSET,
     menu_divider, menu_icon, menu_item, menu_shortcut, menu_surface,
 };
+
+mod history;
+pub(crate) use history::HistoryKey;
+use history::PaletteHistory;
 
 /// Category of items in the command palette (Antigravity-style switcher).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +90,8 @@ impl PaletteCategory {
 }
 
 /// Commands offered by the palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum Command {
     NewWindow,
@@ -127,8 +133,49 @@ pub enum Command {
     OpenLatestUrl,
     FindInTerminal,
     ToggleSidebar,
+    SwitchToTopBar,
+    SwitchToSidebar,
+    SwitchToBorderless,
     Fullscreen,
     About,
+}
+
+impl Command {
+    fn shortcut_action(self, sidebar: bool) -> Option<&'static str> {
+        use crate::config::*;
+        match self {
+            Command::NewWindow => Some(ACTION_NEW_WINDOW),
+            Command::ToggleSidebar if sidebar => Some(ACTION_TOGGLE_SIDEBAR),
+            Command::FindInTerminal => Some(ACTION_FIND),
+            Command::NewTab => Some(ACTION_NEW_TAB),
+            Command::SplitPane => Some(ACTION_SPLIT_VERTICAL),
+            Command::SplitPaneDown => Some(ACTION_SPLIT_HORIZONTAL),
+            Command::FocusNextPane => Some(ACTION_FOCUS_NEXT_PANE),
+            Command::FocusPrevPane => Some(ACTION_FOCUS_PREV_PANE),
+            Command::MaximizePane => Some(ACTION_TOGGLE_MAXIMIZE),
+            Command::Fullscreen => Some(ACTION_FULLSCREEN),
+            Command::ClosePane | Command::CloseTab => Some(ACTION_CLOSE_TAB),
+            Command::NextTab => Some(ACTION_NEXT_TAB),
+            Command::PrevTab => Some(ACTION_PREV_TAB),
+            Command::CopySelection => Some(ACTION_COPY),
+            Command::PasteClipboard => Some(ACTION_PASTE),
+            Command::SelectAll => Some(ACTION_SELECT_ALL),
+            Command::ClearScrollback => Some(ACTION_CLEAR_SCROLLBACK),
+            Command::ScrollPageUp => Some(ACTION_SCROLL_PAGE_UP),
+            Command::ScrollPageDown => Some(ACTION_SCROLL_PAGE_DOWN),
+            Command::ScrollToTop => Some(ACTION_SCROLL_TO_TOP),
+            Command::ScrollToBottom => Some(ACTION_SCROLL_TO_BOTTOM),
+            Command::OpenLatestUrl => Some(ACTION_OPEN_URL_PICKER),
+            Command::NextTheme => Some(ACTION_NEXT_THEME),
+            Command::PrevTheme => Some(ACTION_PREV_THEME),
+            Command::ToggleTheme => Some(ACTION_TOGGLE_DARK_LIGHT),
+            Command::OpenSettings => Some(ACTION_OPEN_SETTINGS),
+            Command::FontInc => Some(ACTION_ZOOM_IN),
+            Command::FontDec => Some(ACTION_ZOOM_OUT),
+            Command::FontReset => Some(ACTION_ZOOM_RESET),
+            _ => None,
+        }
+    }
 }
 
 /// Action to execute from the palette (a built-in command, shell, recent dir, or opening a detected URL).
@@ -161,6 +208,9 @@ pub fn command_subtitle(cmd: Command) -> &'static str {
     match cmd {
         Command::NewWindow => "Window · Open a fresh Atlas window",
         Command::ToggleSidebar => "View · Toggle tab bar / sidebar mode",
+        Command::SwitchToTopBar => "View · Place tabs at the top of the window",
+        Command::SwitchToSidebar => "View · Place tabs in the sidebar",
+        Command::SwitchToBorderless => "View · Hide the persistent tab bar",
         Command::FindInTerminal => "Search · Find text in terminal output",
         Command::NewTab => "Profiles · Open a tab with the default profile",
         Command::NewTabWsl => "WSL · Launch default WSL distribution",
@@ -231,10 +281,24 @@ mod tests {
 
     #[test]
     fn test_all_commands_have_subtitles() {
-        for (cmd, _, _, _) in &COMMANDS {
+        for (cmd, _, _) in &COMMANDS {
             let sub = command_subtitle(*cmd);
             assert!(!sub.is_empty(), "command subtitle must not be empty");
         }
+    }
+
+    #[test]
+    fn retired_profile_shortcuts_are_absent_from_the_palette() {
+        for command in [
+            Command::NewTabWsl, Command::NewTabCmd, Command::NewTabGitBash,
+            Command::NewTabOpenCode, Command::NewTabAntigravity,
+        ] {
+            assert_eq!(command.shortcut_action(false), None);
+            assert_eq!(command.shortcut_action(true), None);
+        }
+        assert_eq!(Command::ToggleSidebar.shortcut_action(false), None);
+        assert_eq!(Command::ToggleSidebar.shortcut_action(true), Some(crate::config::ACTION_TOGGLE_SIDEBAR));
+        assert_eq!(Command::NewTab.shortcut_action(false), Some(crate::config::ACTION_NEW_TAB));
     }
 
     #[test]
@@ -245,81 +309,59 @@ mod tests {
     }
 }
 
-/// Palette entries: command, vector icon path, label, shortcut hint.
-pub const COMMANDS: [(Command, &str, &str, &str); 40] = [
-    (Command::NewWindow, icons::WINDOW_NEW, "New window", "Ctrl Shift N"),
-    (Command::ToggleSidebar, icons::SIDEBAR_LEFT, "Toggle Sidebar / Tab Bar", "Ctrl B"),
-    (Command::FindInTerminal, icons::SEARCH, "Find in terminal...", "Ctrl F"),
-    (Command::NewTab, icons::PLUS, "New tab (Default Profile)", "Ctrl T"),
-    (Command::NewTabWsl, icons::LINUX, "New WSL tab", "Ctrl Shift 2"),
-    (Command::NewTabCmd, icons::CMD, "New Command Prompt tab", "Ctrl Shift 3"),
-    (Command::NewTabGitBash, icons::GIT, "New Git Bash tab", "Ctrl Shift 4"),
-    (Command::NewTabOpenCode, icons::OPENCODE_MARK, "New OpenCode tab", "Ctrl Shift 5"),
-    (Command::NewTabAntigravity, icons::ANTIGRAVITY_MARK, "New Antigravity tab", "Ctrl Shift 6"),
-    (Command::SplitPane, icons::SPLIT_COLUMNS, "Split pane right (columns)", "Alt Enter"),
-    (Command::SplitPaneDown, icons::SPLIT_ROWS, "Split pane down (rows)", "Alt D"),
-    (Command::SplitPaneWsl, icons::SPLIT_COLUMNS, "Split pane right with WSL", ""),
-    (Command::SplitPaneDownWsl, icons::SPLIT_ROWS, "Split pane down with WSL", ""),
-    (Command::FocusNextPane, icons::CHEVRON_RIGHT, "Focus next split pane", "Alt Right"),
-    (Command::FocusPrevPane, icons::CHEVRON_LEFT, "Focus previous split pane", "Alt Left"),
-    (
-        Command::MaximizePane,
-        icons::WINDOW_MAXIMIZE,
-        "Toggle maximize pane",
-        "Alt Z",
-    ),
-    (Command::Fullscreen, icons::WINDOW_MAXIMIZE, "Toggle fullscreen", "F11"),
-    (Command::CloseTab, icons::CLOSE, "Close pane or tab", "Alt W"),
-    (Command::NextTab, icons::CHEVRON_RIGHT, "Next tab", "Ctrl Tab"),
-    (
-        Command::PrevTab,
-        icons::CHEVRON_LEFT,
-        "Previous tab",
-        "Ctrl Shift Tab",
-    ),
-    (Command::CopySelection, icons::KEYBOARD, "Copy selection", "Ctrl Shift C"),
-    (Command::PasteClipboard, icons::KEYBOARD, "Paste clipboard", "Ctrl Shift V"),
-    (Command::SelectAll, icons::KEYBOARD, "Select all in viewport", "Ctrl Shift A"),
-    (Command::ClearScrollback, icons::REFRESH, "Clear scrollback buffer", "Ctrl Shift K"),
-    (Command::ScrollPageUp, icons::CHEVRON_RIGHT, "Scroll page up", "Shift PageUp"),
-    (Command::ScrollPageDown, icons::CHEVRON_RIGHT, "Scroll page down", "Shift PageDown"),
-    (Command::ScrollToTop, icons::CHEVRON_RIGHT, "Scroll to top of buffer", "Shift Home"),
-    (Command::ScrollToBottom, icons::CHEVRON_RIGHT, "Scroll to bottom of buffer", "Shift End"),
-    (Command::OpenLatestUrl, icons::LINK, "Open latest URL from buffer", "Ctrl Shift U"),
-    (Command::RestartTab, icons::REFRESH, "Restart pane", "R"),
-    (Command::RenameTab, icons::PEN, "Rename tab", ""),
-    (
-        Command::NextTheme,
-        icons::SLIDERS,
-        "Next theme preset",
-        "Alt T",
-    ),
-    (
-        Command::PrevTheme,
-        icons::SLIDERS,
-        "Previous theme preset",
-        "Alt Shift T",
-    ),
-    (
-        Command::ToggleTheme,
-        icons::SUN,
-        "Toggle dark / light mode",
-        "Ctrl Shift L",
-    ),
-    (Command::OpenSettings, icons::SETTINGS, "Open settings", "Ctrl ,"),
-    (Command::FontInc, icons::SETTINGS, "Increase font size", "Ctrl ="),
-    (Command::FontDec, icons::SETTINGS, "Decrease font size", "Ctrl -"),
-    (Command::FontReset, icons::SETTINGS, "Reset font size (default)", "Ctrl 0"),
-    (Command::CheckUpdates, icons::REFRESH, "Check for updates", ""),
-    (Command::About, icons::SPARKLE, "About Atlas+", ""),
+/// Palette entries: command, vector icon path, and label.
+pub const COMMANDS: [(Command, &str, &str); 43] = [
+    (Command::NewWindow, icons::WINDOW_NEW, "New window"),
+    (Command::ToggleSidebar, icons::SIDEBAR_LEFT, "Toggle Sidebar / Tab Bar"),
+    (Command::FindInTerminal, icons::SEARCH, "Find in terminal..."),
+    (Command::NewTab, icons::PLUS, "New tab (Default Profile)"),
+    (Command::NewTabWsl, icons::LINUX, "New WSL tab"),
+    (Command::NewTabCmd, icons::CMD, "New Command Prompt tab"),
+    (Command::NewTabGitBash, icons::GIT, "New Git Bash tab"),
+    (Command::NewTabOpenCode, icons::OPENCODE_MARK, "New OpenCode tab"),
+    (Command::NewTabAntigravity, icons::ANTIGRAVITY_MARK, "New Antigravity tab"),
+    (Command::SplitPane, icons::SPLIT_COLUMNS, "Split pane right (columns)"),
+    (Command::SplitPaneDown, icons::SPLIT_ROWS, "Split pane down (rows)"),
+    (Command::SplitPaneWsl, icons::SPLIT_COLUMNS, "Split pane right with WSL"),
+    (Command::SplitPaneDownWsl, icons::SPLIT_ROWS, "Split pane down with WSL"),
+    (Command::FocusNextPane, icons::CHEVRON_RIGHT, "Focus next split pane"),
+    (Command::FocusPrevPane, icons::CHEVRON_LEFT, "Focus previous split pane"),
+    (Command::MaximizePane, icons::WINDOW_MAXIMIZE, "Toggle maximize pane"),
+    (Command::SwitchToTopBar, icons::WINDOW, "Switch to Top Bar"),
+    (Command::SwitchToSidebar, icons::SIDEBAR_LEFT, "Switch to Sidebar"),
+    (Command::SwitchToBorderless, icons::WINDOW_MAXIMIZE, "Switch to Borderless"),
+    (Command::Fullscreen, icons::WINDOW_MAXIMIZE, "Toggle fullscreen"),
+    (Command::CloseTab, icons::CLOSE, "Close pane or tab"),
+    (Command::NextTab, icons::CHEVRON_RIGHT, "Next tab"),
+    (Command::PrevTab, icons::CHEVRON_LEFT, "Previous tab"),
+    (Command::CopySelection, icons::KEYBOARD, "Copy selection"),
+    (Command::PasteClipboard, icons::KEYBOARD, "Paste clipboard"),
+    (Command::SelectAll, icons::KEYBOARD, "Select all in viewport"),
+    (Command::ClearScrollback, icons::REFRESH, "Clear scrollback buffer"),
+    (Command::ScrollPageUp, icons::CHEVRON_RIGHT, "Scroll page up"),
+    (Command::ScrollPageDown, icons::CHEVRON_RIGHT, "Scroll page down"),
+    (Command::ScrollToTop, icons::CHEVRON_RIGHT, "Scroll to top of buffer"),
+    (Command::ScrollToBottom, icons::CHEVRON_RIGHT, "Scroll to bottom of buffer"),
+    (Command::OpenLatestUrl, icons::LINK, "Open latest URL from buffer"),
+    (Command::RestartTab, icons::REFRESH, "Restart pane"),
+    (Command::RenameTab, icons::PEN, "Rename tab"),
+    (Command::NextTheme, icons::SLIDERS, "Next theme preset"),
+    (Command::PrevTheme, icons::SLIDERS, "Previous theme preset"),
+    (Command::ToggleTheme, icons::SUN, "Toggle dark / light mode"),
+    (Command::OpenSettings, icons::SETTINGS, "Open settings"),
+    (Command::FontInc, icons::SETTINGS, "Increase font size"),
+    (Command::FontDec, icons::SETTINGS, "Decrease font size"),
+    (Command::FontReset, icons::SETTINGS, "Reset font size (default)"),
+    (Command::CheckUpdates, icons::REFRESH, "Check for updates"),
+    (Command::About, icons::SPARKLE, "About Atlas+"),
 ];
 
 impl AtlasView {
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_launch_menu();
+        self.palette_history = cx.default_global::<PaletteHistory>().entries().to_vec();
         self.palette_open = true;
         self.palette_closing = false;
-        self.palette_orig_theme = Some((self.theme_dark_id, self.theme_light_id));
         self.palette_category = PaletteCategory::All;
         self.palette_category_menu_open = false;
         self.palette_query.clear();
@@ -340,22 +382,6 @@ impl AtlasView {
         self.palette_closing = true;
         self.palette_category_menu_open = false;
 
-        // If a theme was previewed but never confirmed with Enter, revert to original theme
-        if let Some((orig_dark, orig_light)) = self.palette_orig_theme.take() {
-            let is_light = match self.theme_mode.as_str() {
-                "light" => true,
-                "dark" => false,
-                _ => crate::theme::is_system_light_mode(),
-            };
-            if is_light {
-                if self.theme_light_id != orig_light {
-                    self.set_light_theme(orig_light, cx);
-                }
-            } else if self.theme_dark_id != orig_dark {
-                self.set_dark_theme(orig_dark, cx);
-            }
-        }
-
         self.focus_main(window);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -374,51 +400,12 @@ impl AtlasView {
     }
 
     pub fn shortcut_for_palette_command(&self, cmd: Command) -> String {
-        use crate::config::*;
-        let action = match cmd {
-            Command::NewWindow => Some(ACTION_NEW_WINDOW),
-            Command::ToggleSidebar => Some(ACTION_TOGGLE_SIDEBAR),
-            Command::FindInTerminal => Some(ACTION_FIND),
-            Command::NewTab => Some(ACTION_NEW_TAB),
-            Command::SplitPane => Some(ACTION_SPLIT_VERTICAL),
-            Command::SplitPaneDown => Some(ACTION_SPLIT_HORIZONTAL),
-            Command::FocusNextPane => Some(ACTION_FOCUS_NEXT_PANE),
-            Command::FocusPrevPane => Some(ACTION_FOCUS_PREV_PANE),
-            Command::MaximizePane => Some(ACTION_TOGGLE_MAXIMIZE),
-            Command::Fullscreen => Some(ACTION_FULLSCREEN),
-            Command::ClosePane | Command::CloseTab => Some(ACTION_CLOSE_TAB),
-            Command::NextTab => Some(ACTION_NEXT_TAB),
-            Command::PrevTab => Some(ACTION_PREV_TAB),
-            Command::CopySelection => Some(ACTION_COPY),
-            Command::PasteClipboard => Some(ACTION_PASTE),
-            Command::SelectAll => Some(ACTION_SELECT_ALL),
-            Command::ClearScrollback => Some(ACTION_CLEAR_SCROLLBACK),
-            Command::ScrollPageUp => Some(ACTION_SCROLL_PAGE_UP),
-            Command::ScrollPageDown => Some(ACTION_SCROLL_PAGE_DOWN),
-            Command::ScrollToTop => Some(ACTION_SCROLL_TO_TOP),
-            Command::ScrollToBottom => Some(ACTION_SCROLL_TO_BOTTOM),
-            Command::OpenLatestUrl => Some(ACTION_OPEN_URL_PICKER),
-            Command::NextTheme => Some(ACTION_NEXT_THEME),
-            Command::PrevTheme => Some(ACTION_PREV_THEME),
-            Command::ToggleTheme => Some(ACTION_TOGGLE_DARK_LIGHT),
-            Command::OpenSettings => Some(ACTION_OPEN_SETTINGS),
-            Command::FontInc => Some(ACTION_ZOOM_IN),
-            Command::FontDec => Some(ACTION_ZOOM_OUT),
-            Command::FontReset => Some(ACTION_ZOOM_RESET),
-            Command::RestartTab => Some("r"),
-            _ => None,
-        };
-
-        if let Some(act) = action {
-            if act == "r" {
-                return "R".to_string();
-            }
-            let chord = self.get_shortcut(act);
-            if !chord.is_empty() {
-                return crate::config::pretty_shortcut(&chord);
-            }
+        if cmd == Command::RestartTab && self.active_pane().is_some_and(|pane| pane.exited) {
+            return "R".to_owned();
         }
-        String::new()
+        cmd.shortcut_action(self.app_settings.tab_bar_position == "sidebar")
+            .map(|action| crate::config::pretty_shortcut(&self.get_shortcut(action)))
+            .unwrap_or_default()
     }
 
     /// Items matching the current query and active category in the Antigravity-style catalog.
@@ -429,7 +416,7 @@ impl AtlasView {
         let has_wsl = self.user_profile.preferred_distro().is_some();
 
         // 1. Built-in Commands
-        for (cmd, icon, label, default_sc) in &COMMANDS {
+        for (cmd, icon, label) in &COMMANDS {
             let launcher_id = match cmd {
                 Command::NewTabCmd => Some("cmd"),
                 Command::NewTabGitBash => Some("gitbash"),
@@ -444,17 +431,13 @@ impl AtlasView {
             {
                 continue;
             }
-            let mut shortcut = self.shortcut_for_palette_command(*cmd);
-            if shortcut.is_empty() && !default_sc.is_empty() {
-                shortcut = default_sc.replace(' ', " + ");
-            }
             all_items.push(PaletteItem {
                 action: PaletteAction::Command(*cmd),
                 category: PaletteCategory::Commands,
                 icon: *icon,
                 title: label.to_string(),
                 subtitle: command_subtitle(*cmd).to_string(),
-                shortcut_or_badge: shortcut,
+                shortcut_or_badge: self.shortcut_for_palette_command(*cmd),
             });
         }
 
@@ -569,32 +552,21 @@ impl AtlasView {
             });
         }
 
-        // Filter by category
-        let filtered_by_category: Vec<PaletteItem> = if self.palette_category == PaletteCategory::All {
-            all_items
-        } else {
-            all_items
-                .into_iter()
-                .filter(|item| item.category == self.palette_category)
-                .collect()
-        };
-
         let query = self.palette_query.trim().to_ascii_lowercase();
-        if query.is_empty() {
-            return filtered_by_category.into_iter().take(100).collect();
-        }
-
-        let words: Vec<&str> = query.split_whitespace().collect();
-        filtered_by_category
-            .into_iter()
-            .filter(|item| {
-                let t = item.title.to_ascii_lowercase();
-                let sub = item.subtitle.to_ascii_lowercase();
-                let b = item.shortcut_or_badge.to_ascii_lowercase();
-                words.iter().all(|w| t.contains(w) || sub.contains(w) || b.contains(w))
-            })
-            .take(100)
-            .collect()
+        let words: Vec<_> = query.split_whitespace().collect();
+        all_items.retain(|item| {
+            if self.palette_category != PaletteCategory::All && item.category != self.palette_category {
+                return false;
+            }
+            if words.is_empty() { return true; }
+            let title = item.title.to_ascii_lowercase();
+            let subtitle = item.subtitle.to_ascii_lowercase();
+            let badge = item.shortcut_or_badge.to_ascii_lowercase();
+            words.iter().all(|word| title.contains(word) || subtitle.contains(word) || badge.contains(word))
+        });
+        history::sort_by_recency(&mut all_items, &self.palette_history, &self.registry);
+        all_items.truncate(100);
+        all_items
     }
 
     /// Palette key routing: type to filter, Tab to cycle categories, ↑/↓ to move, Enter to run, Esc to dismiss.
@@ -639,14 +611,12 @@ impl AtlasView {
             "up" => {
                 self.palette_index = self.palette_index.saturating_sub(1);
                 self.palette_scroll_handle.scroll_to_item(self.palette_index);
-                self.preview_palette_theme_if_selected(cx);
                 cx.notify();
             }
             "down" => {
                 let last = self.palette_matches().len().saturating_sub(1);
                 self.palette_index = (self.palette_index + 1).min(last);
                 self.palette_scroll_handle.scroll_to_item(self.palette_index);
-                self.preview_palette_theme_if_selected(cx);
                 cx.notify();
             }
             "backspace" => {
@@ -654,7 +624,6 @@ impl AtlasView {
                     self.palette_index = 0;
                     self.palette_anim_index = 0.0;
                     self.palette_scroll_handle.set_offset(gpui::Point::default());
-                    self.preview_palette_theme_if_selected(cx);
                 }
                 cx.notify();
             }
@@ -684,7 +653,6 @@ impl AtlasView {
                         self.palette_index = 0;
                         self.palette_anim_index = 0.0;
                         self.palette_scroll_handle.set_offset(gpui::Point::default());
-                        self.preview_palette_theme_if_selected(cx);
                         cx.notify();
                     }
                 }
@@ -692,29 +660,22 @@ impl AtlasView {
         }
     }
 
-    /// Previews the currently selected palette theme live in the background without committing.
-    fn preview_palette_theme_if_selected(&mut self, cx: &mut Context<Self>) {
-        let matches = self.palette_matches();
-        if let Some(item) = matches.get(self.palette_index) {
-            if let PaletteAction::SelectTheme(theme_idx) = item.action {
-                let is_light = match self.theme_mode.as_str() {
-                    "light" => true,
-                    "dark" => false,
-                    _ => crate::theme::is_system_light_mode(),
-                };
-                if is_light {
-                    if self.theme_light_id != theme_idx {
-                        self.set_light_theme(theme_idx, cx);
-                    }
-                } else if self.theme_dark_id != theme_idx {
-                    self.set_dark_theme(theme_idx, cx);
-                }
-            }
+    pub(crate) fn palette_theme_preview(&self, items: &[PaletteItem]) -> Option<Theme> {
+        if self.palette_closing || self.palette_category_menu_open {
+            return None;
         }
+        let PaletteAction::SelectTheme(index) = items.get(self.palette_index)?.action else {
+            return None;
+        };
+        Some(self.registry.resolve(index, &self.theme_mode).0)
     }
 
     /// Run a palette action (command, URL, profile, or folder); the palette fades out on the way.
     pub fn run_palette_action(&mut self, action: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_closing { return; }
+        if let Some(key) = HistoryKey::for_action(&action, &self.registry) {
+            cx.default_global::<PaletteHistory>().record(key);
+        }
         if self.palette_open {
             self.close_palette(window, cx);
         }
@@ -731,9 +692,10 @@ impl AtlasView {
                 } else {
                     self.set_dark_theme(theme_idx, cx);
                 }
-                // Confirmed! Clear backup so it is kept permanently
-                self.palette_orig_theme = None;
-                self.sync_and_save_settings();
+                // Keep the preview visible as it becomes the committed theme.
+                if let Some((_, target, _)) = self.theme_transition.take() {
+                    self.theme = target;
+                }
                 let preset = self.registry.preset(theme_idx);
                 let name = if is_light { preset.light_name() } else { preset.dark_name() };
                 self.show_update_toast(format!("Applied theme '{}'", name), true, cx);
@@ -855,14 +817,8 @@ impl AtlasView {
                 self.toggle_maximize(cx);
                 window.focus(&self.focus);
             }
-            Command::ClosePane => {
+            Command::ClosePane | Command::CloseTab => {
                 self.close_pane(cx);
-                self.focus_main(window);
-            }
-            Command::CloseTab => {
-                if let Some(tab) = self.selected_tab() {
-                    self.close_workspace_tab(tab, cx);
-                }
                 self.focus_main(window);
             }
             Command::NextTab => {
@@ -956,8 +912,11 @@ impl AtlasView {
             Command::ToggleSidebar => {
                 self.toggle_sidebar(cx);
             }
+            Command::SwitchToTopBar => self.set_tab_layout("top", cx),
+            Command::SwitchToSidebar => self.set_tab_layout("sidebar", cx),
+            Command::SwitchToBorderless => self.set_tab_layout("borderless", cx),
             Command::Fullscreen => {
-                crate::rounded_corners::toggle_fullscreen();
+                self.native.toggle_fullscreen();
                 cx.notify();
             }
             Command::About => {
@@ -966,7 +925,13 @@ impl AtlasView {
         }
     }
 
-    pub fn palette(&self, theme: &Theme, viewport: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    pub fn palette(
+        &self,
+        matches: Vec<PaletteItem>,
+        theme: &Theme,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let top = px((f32::from(viewport.height) * 0.13).clamp(18.0, 52.0));
         let panel_max_height = (viewport.height - top - px(8.0)).max(px(0.0));
         let input_height = px(42.0);
@@ -976,7 +941,6 @@ impl AtlasView {
         let visible_rows = ((available_list_height - list_inset) / row_stride).floor().clamp(1.0, 10.0);
         let list_max_height = px((visible_rows * row_stride + list_inset).min(available_list_height));
         let narrow = viewport.width < px(370.0);
-        let matches = self.palette_matches();
         let closing = self.palette_closing;
         let active_cat = self.palette_category;
         let cat_menu_open = self.palette_category_menu_open;
@@ -1119,7 +1083,6 @@ impl AtlasView {
                     .on_mouse_move(cx.listener(move |view, _, _, cx| {
                         if !view.palette_closing && !view.palette_category_menu_open && view.palette_index != index {
                             view.palette_index = index;
-                            view.preview_palette_theme_if_selected(cx);
                             cx.notify();
                         }
                     }))

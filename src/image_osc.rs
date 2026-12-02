@@ -111,6 +111,8 @@ pub enum OscScannerEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellMarker {
     Prompt,
+    RightPrompt,
+    PromptEnd,
     CommandStarted,
     CommandFinished(Option<i32>),
 }
@@ -776,6 +778,8 @@ fn parse_shell_marker(payload: &[u8]) -> Option<ShellMarker> {
     let mut fields = std::str::from_utf8(payload).ok()?.split(';');
     match fields.next()? {
         "A" => Some(ShellMarker::Prompt),
+        "P" if fields.any(|field| field == "k=r") => Some(ShellMarker::RightPrompt),
+        "B" => Some(ShellMarker::PromptEnd),
         "C" => Some(ShellMarker::CommandStarted),
         "D" => {
             let exit_code = match fields.next() {
@@ -1328,6 +1332,27 @@ mod tests {
         match &ev2[1] {
             OscScannerEvent::Bytes(b) => assert_eq!(b, b"\x1b[42CNeweye@PC"),
             _ => panic!("Expected specs in chunk 2"),
+        }
+    }
+
+    #[test]
+    fn right_prompt_markers_preserve_paint_order_across_reads() {
+        let input = b"left\x1b]133;P;k=r\x1b\\right\x1b]133;B\x07input";
+        for split in 0..=input.len() {
+            let mut scanner = Osc1337Scanner::new();
+            let events = scanner.process(&input[..split]).into_iter()
+                .chain(scanner.process(&input[split..]));
+            let mut painted = [Vec::new(), Vec::new(), Vec::new()];
+            let mut markers = Vec::new();
+            for event in events {
+                match event {
+                    OscScannerEvent::Bytes(bytes) => painted[markers.len()].extend(bytes),
+                    OscScannerEvent::ShellMarker(marker) => markers.push(marker),
+                    _ => panic!("unexpected terminal event"),
+                }
+            }
+            assert_eq!(markers, [ShellMarker::RightPrompt, ShellMarker::PromptEnd]);
+            assert_eq!(painted, [b"left".to_vec(), b"right".to_vec(), b"input".to_vec()]);
         }
     }
 

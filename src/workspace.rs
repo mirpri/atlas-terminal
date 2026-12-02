@@ -64,6 +64,8 @@ impl CursorMotionState {
 pub struct Pane {
     /// Bumped on every (re)spawn; stale session messages are dropped.
     pub epoch: u64,
+    /// The window currently receiving events for this live session.
+    pub(crate) watch_owner: Rc<RefCell<gpui::WeakEntity<crate::view::AtlasView>>>,
     /// Which profile this pane runs (Restart reuses it).
     pub profile: Profile,
     /// Latest terminal-reported title (OSC 0/2), or the profile title by default.

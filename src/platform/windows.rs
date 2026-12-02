@@ -3,8 +3,9 @@
 //! Windows 11 rounded corners, acrylic blur & full-bleed client area.
 //! Subclasses the HWND to handle WM_NCCALCSIZE and WM_NCHITTEST with native DWM composition.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, rc::Rc};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use windows_sys::Win32::UI::Shell::{
     NIM_DELETE, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK,
@@ -151,42 +152,47 @@ struct FullscreenSavedState {
     placement: WindowPlacement,
 }
 
-static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
-static FULLSCREEN_STATE: std::sync::Mutex<Option<FullscreenSavedState>> =
-    std::sync::Mutex::new(None);
+const CAPTION_SLOTS: usize = 6;
+const APP_USER_MODEL_ID: &str = "Atlas.Terminal";
+const WM_APP_INIT_FRAME: u32 = 0x8000 + 5;
+const WM_APP_PREVIEW_MOVE: u32 = 0x8000 + 6;
+const WM_APP_PREVIEW_HIDE: u32 = 0x8000 + 7;
+const WM_NCDESTROY: u32 = 0x0082;
 
-/// gpui's original window procedure, called for every message we do not
-/// replace ourselves.
-static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+#[derive(Default)]
+struct WindowState {
+    original_proc: isize,
+    fullscreen: Cell<Option<FullscreenSavedState>>,
+    opacity: Cell<f32>,
+    dark: Cell<bool>,
+    last_zoomed: Cell<bool>,
+    last_monitor: Cell<isize>,
+    title: RefCell<Option<String>>,
+    caption_rects: Cell<[[f32; 4]; CAPTION_SLOTS]>,
+    borderless: Cell<bool>,
+    move_resize_active: Cell<bool>,
+    move_resize_completed: Cell<u32>,
+    snap_enabled: Cell<bool>,
+    frame_ready: Cell<bool>,
+    initial_snap_requested: Cell<bool>,
+    snap_metrics: Cell<[f32; 4]>,
+}
 
-/// Top-level window handle, published once `apply` finds it.
-static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+thread_local! {
+    static WINDOWS: RefCell<BTreeMap<isize, Rc<WindowState>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+pub(crate) struct NativeWindow {
+    hwnd: Hwnd,
+    state: Rc<WindowState>,
+}
+
 static NOTIFICATION_TABS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 static NOTIFICATION_CLICKS: LazyLock<(smol::channel::Sender<u64>, smol::channel::Receiver<u64>)> =
     LazyLock::new(smol::channel::unbounded);
-static INITIAL_OPACITY: AtomicU32 = AtomicU32::new(f32::to_bits(1.0));
-/// Whether the app theme is dark; picks the acrylic frost tint colour.
-static DARK_MODE: AtomicBool = AtomicBool::new(true);
-/// Last observed maximize state, so the backdrop is reasserted only on
-/// restore <-> maximize transitions rather than on every WM_SIZE.
-static LAST_ZOOMED: AtomicBool = AtomicBool::new(false);
-/// Last observed monitor handle to reassert backdrop across multi-monitor shifts.
-static LAST_MONITOR: AtomicIsize = AtomicIsize::new(0);
-
-/// Titlebar drag bands reported by the view on every paint, in logical
-/// client pixels: 4 slots of two f32 bit patterns (top-left, bottom-right).
-/// The bands are disjoint — the titlebar is split by its centred search
-/// pill, so each side reports its own rect.
-const CAPTION_SLOTS: usize = 4;
-static CAPTION_RECTS: [AtomicU32; CAPTION_SLOTS * 4] =
-    [const { AtomicU32::new(0) }; CAPTION_SLOTS * 4];
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, Lparam) -> i32, lparam: Lparam) -> i32;
-    fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
-    fn IsWindowVisible(hwnd: Hwnd) -> i32;
-    fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
     fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
     fn SetWindowLongW(hwnd: Hwnd, index: i32, value: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
@@ -281,7 +287,7 @@ const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
 const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
-unsafe fn apply_composition_accent(hwnd: Hwnd, enabled: bool) -> i32 {
+unsafe fn apply_composition_accent(hwnd: Hwnd, opacity: f32) -> i32 {
     unsafe {
         let name: Vec<u16> = "user32.dll\0".encode_utf16().collect();
         let user32 = GetModuleHandleW(name.as_ptr());
@@ -296,9 +302,9 @@ unsafe fn apply_composition_accent(hwnd: Hwnd, enabled: bool) -> i32 {
             unsafe extern "system" fn(Hwnd, *mut WindowCompositionAttributeData) -> i32;
         let set_composition: SetWindowCompositionAttributeFn = core::mem::transmute(p_fn);
 
+        let enabled = opacity < 0.999;
         let mut policy = if enabled {
-            let op = f32::from_bits(INITIAL_OPACITY.load(Ordering::Relaxed));
-            if op <= 0.005 {
+            if opacity <= 0.005 {
                 // 0% Opacity: Pure transparent glass without acrylic blur or noise
                 AccentPolicy {
                     accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
@@ -357,7 +363,7 @@ unsafe fn apply_composition_accent(hwnd: Hwnd, enabled: bool) -> i32 {
 /// fallback if the accent API is unavailable. `DwmExtendFrameIntoClientArea`
 /// is deliberately never called: with DirectComposition it turns the client
 /// area into an opaque surface.
-fn apply_backdrop(hwnd: Hwnd, translucent: bool) {
+fn apply_backdrop(hwnd: Hwnd, opacity: f32) {
     unsafe {
         // Clear any previous system backdrop before changing the accent;
         // otherwise DWM paints its own tint on top of the acrylic.
@@ -369,12 +375,12 @@ fn apply_backdrop(hwnd: Hwnd, translucent: bool) {
             core::mem::size_of::<i32>() as u32,
         );
 
-        if !translucent {
-            let _ = apply_composition_accent(hwnd, false);
+        if opacity >= 0.999 {
+            let _ = apply_composition_accent(hwnd, opacity);
             return;
         }
 
-        let accent_res = apply_composition_accent(hwnd, true);
+        let accent_res = apply_composition_accent(hwnd, opacity);
         if accent_res != 0 {
             crate::log_line("backdrop: acrylic accent active (GPUI native)");
             return;
@@ -447,61 +453,12 @@ fn resize_hit_test(hwnd: Hwnd, x: i32, y: i32) -> Option<Lresult> {
     })
 }
 
-/// The view reports its titlebar drag bands here on every paint (logical
-/// client pixels); `slot` selects one of `CAPTION_SLOTS` disjoint rects.
-/// A degenerate rect (zero size) marks the slot as unused.
-pub fn set_caption_rect(slot: usize, x: f32, y: f32, w: f32, h: f32) {
-    if slot >= CAPTION_SLOTS {
-        return;
-    }
-    let base = slot * 4;
-    CAPTION_RECTS[base].store(x.to_bits(), Ordering::Relaxed);
-    CAPTION_RECTS[base + 1].store(y.to_bits(), Ordering::Relaxed);
-    CAPTION_RECTS[base + 2].store((x + w).to_bits(), Ordering::Relaxed);
-    CAPTION_RECTS[base + 3].store((y + h).to_bits(), Ordering::Relaxed);
-}
-
-// Terminal paint supplies logical cell sizes and the space taken up by chrome.
-static SNAP_ENABLED: AtomicBool = AtomicBool::new(false);
-static FRAME_READY: AtomicBool = AtomicBool::new(false);
-static INITIAL_SNAP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SNAP_METRICS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-
 fn min_window_track_size(scale: f32) -> (i32, i32) {
     let scale = scale.max(1.0);
     (
         (crate::MIN_WINDOW_WIDTH * scale).round() as i32,
         (crate::MIN_WINDOW_HEIGHT * scale).round() as i32,
     )
-}
-
-/// Enable snapping only while a single terminal pane fills the window.
-pub fn set_grid_snap_enabled(enabled: bool) {
-    SNAP_ENABLED.store(enabled, Ordering::Relaxed);
-}
-
-/// `fixed_w`/`fixed_h`: window size minus the character grid, in logical px.
-pub fn set_grid_snap(cell_w: f32, cell_h: f32, fixed_w: f32, fixed_h: f32) {
-    for (metric, value) in SNAP_METRICS.iter().zip([cell_w, cell_h, fixed_w, fixed_h]) {
-        metric.store(value.to_bits(), Ordering::Relaxed);
-    }
-    if SNAP_ENABLED.load(Ordering::Relaxed) {
-        request_initial_grid_snap();
-    }
-}
-
-fn request_initial_grid_snap() {
-    if !FRAME_READY.load(Ordering::Acquire) {
-        return;
-    }
-    let hwnd = MAIN_HWND.load(Ordering::SeqCst) as Hwnd;
-    if hwnd.is_null() || INITIAL_SNAP_REQUESTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    // Resize after the current paint, once the native frame covers the client area.
-    if unsafe { PostMessageW(hwnd, WM_APP_INITIAL_GRID_SNAP, 0, 0) } == 0 {
-        INITIAL_SNAP_REQUESTED.store(false, Ordering::Release);
-    }
 }
 
 fn snap_extent(size: i32, cell: f64, fixed: f64, minimum: i32) -> i32 {
@@ -540,13 +497,11 @@ mod grid_snap_tests {
     }
 }
 
-fn snapped_window_size(hwnd: Hwnd, width: i32, height: i32) -> Option<(i32, i32)> {
-    if !SNAP_ENABLED.load(Ordering::Relaxed) || is_fullscreen() || unsafe { IsZoomed(hwnd) } != 0 {
+fn snapped_window_size(hwnd: Hwnd, state: &WindowState, width: i32, height: i32) -> Option<(i32, i32)> {
+    if !state.snap_enabled.get() || state.fullscreen.get().is_some() || unsafe { IsZoomed(hwnd) } != 0 {
         return None;
     }
-    let [cw, ch, fw, fh] = SNAP_METRICS.each_ref().map(|metric| {
-        f64::from(f32::from_bits(metric.load(Ordering::Relaxed)))
-    });
+    let [cw, ch, fw, fh] = state.snap_metrics.get().map(f64::from);
     if cw < 1.0 || ch < 1.0 || ![cw, ch, fw, fh].iter().all(|value| value.is_finite()) {
         return None;
     }
@@ -559,10 +514,10 @@ fn snapped_window_size(hwnd: Hwnd, width: i32, height: i32) -> Option<(i32, i32)
     ))
 }
 
-fn snap_initial_window(hwnd: Hwnd) -> bool {
+fn snap_initial_window(hwnd: Hwnd, state: &WindowState) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
 
-    if MOVE_RESIZE_ACTIVE.load(Ordering::Relaxed) || unsafe { IsIconic(hwnd) } != 0 {
+    if state.move_resize_active.get() || unsafe { IsIconic(hwnd) } != 0 {
         return true;
     }
     let mut rect = Rect::default();
@@ -570,8 +525,8 @@ fn snap_initial_window(hwnd: Hwnd) -> bool {
         return false;
     }
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-    let Some((new_w, new_h)) = snapped_window_size(hwnd, width, height) else {
-        return is_fullscreen() || unsafe { IsZoomed(hwnd) } != 0;
+    let Some((new_w, new_h)) = snapped_window_size(hwnd, state, width, height) else {
+        return state.fullscreen.get().is_some() || unsafe { IsZoomed(hwnd) } != 0;
     };
     if (new_w, new_h) == (width, height) {
         return true;
@@ -591,9 +546,9 @@ fn snap_initial_window(hwnd: Hwnd) -> bool {
 }
 
 /// Adjust a proposed WM_SIZING rect so the terminal grid fits whole cells.
-fn snap_sizing_rect(hwnd: Hwnd, edge: usize, rect: &mut Rect) {
+fn snap_sizing_rect(hwnd: Hwnd, state: &WindowState, edge: usize, rect: &mut Rect) {
     let Some((new_w, new_h)) =
-        snapped_window_size(hwnd, rect.right - rect.left, rect.bottom - rect.top)
+        snapped_window_size(hwnd, state, rect.right - rect.left, rect.bottom - rect.top)
     else {
         return;
     };
@@ -611,149 +566,387 @@ fn snap_sizing_rect(hwnd: Hwnd, edge: usize, rect: &mut Rect) {
     }
 }
 
-static IS_BORDERLESS: AtomicBool = AtomicBool::new(false);
-static MOVE_RESIZE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static MOVE_RESIZE_COMPLETED: AtomicU32 = AtomicU32::new(0);
-
-pub(crate) fn window_move_resize() -> super::WindowMoveResize {
-    super::WindowMoveResize {
-        active: MOVE_RESIZE_ACTIVE.load(Ordering::Relaxed),
-        completed: MOVE_RESIZE_COMPLETED.load(Ordering::Relaxed),
-    }
-}
-
-pub(crate) fn pointer_over_window() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
-
-    let hwnd = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
-    if hwnd.is_null() {
-        return false;
-    }
-    let mut position = Default::default();
-    // Safety: `position` is writable and WindowFromPoint uses screen coordinates.
-    unsafe { GetCursorPos(&mut position) != 0 && WindowFromPoint(position) == hwnd }
-}
-
-/// Clear drag bands before the current frame reports its visible caption spacers.
-pub fn begin_window_frame(borderless: bool) {
-    IS_BORDERLESS.store(borderless, Ordering::Relaxed);
-    for rect in &CAPTION_RECTS {
-        rect.store(0, Ordering::Relaxed);
-    }
-}
-
-/// True when a physical client point lies inside one of the reported drag
-/// bands.
-fn caption_hit(hwnd: Hwnd, client_x: f32, client_y: f32) -> bool {
-    // Safety: `hwnd` is a live top-level window.
-    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-    for slot in 0..CAPTION_SLOTS {
-        let base = slot * 4;
-        let x0 = f32::from_bits(CAPTION_RECTS[base].load(Ordering::Relaxed));
-        let y0 = f32::from_bits(CAPTION_RECTS[base + 1].load(Ordering::Relaxed));
-        let x1 = f32::from_bits(CAPTION_RECTS[base + 2].load(Ordering::Relaxed));
-        let y1 = f32::from_bits(CAPTION_RECTS[base + 3].load(Ordering::Relaxed));
-        if x1 <= x0 || y1 <= y0 {
-            continue;
+impl NativeWindow {
+    pub(crate) fn attach(window: &gpui::Window) -> Self {
+        let hwnd = Self::hwnd(window).unwrap_or_default();
+        if !hwnd.is_null() {
+            if let Err(error) = set_window_app_identity(hwnd) {
+                crate::log_line(&format!("taskbar: setting the window application ID failed ({error})"));
+            }
         }
-        if client_x >= x0 * scale
-            && client_x < x1 * scale
-            && client_y >= y0 * scale
-            && client_y < y1 * scale
+        let original_proc = if hwnd.is_null() {
+            0
+        } else {
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }
+        };
+        let state = Rc::new(WindowState {
+            original_proc,
+            opacity: Cell::new(1.0),
+            dark: Cell::new(true),
+            ..WindowState::default()
+        });
+        if original_proc != 0 {
+            WINDOWS.with_borrow_mut(|windows| windows.insert(hwnd as isize, state.clone()));
+            if unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize) } != 0 {
+                super::window_launch::set_window_receiver(hwnd, true);
+                unsafe { PostMessageW(hwnd, WM_APP_INIT_FRAME, 0, 0); }
+            } else {
+                WINDOWS.with_borrow_mut(|windows| windows.remove(&(hwnd as isize)));
+                crate::log_line("dwm corners: could not subclass window");
+            }
+        }
+        Self { hwnd, state }
+    }
+
+    fn hwnd(window: &gpui::Window) -> Option<Hwnd> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as Hwnd),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn for_window(window: &gpui::Window) -> Option<Self> {
+        let hwnd = Self::hwnd(window)?;
+        Some(Self { hwnd, state: chrome_state(hwnd)? })
+    }
+
+    pub(crate) fn begin_window_frame(&self, borderless: bool) {
+        self.state.borderless.set(borderless);
+        self.state.caption_rects.set(Default::default());
+    }
+
+    pub(crate) fn set_caption_rect(&self, slot: usize, x: f32, y: f32, w: f32, h: f32) {
+        let mut rects = self.state.caption_rects.get();
+        if let Some(rect) = rects.get_mut(slot) {
+            *rect = [x, y, x + w, y + h];
+            self.state.caption_rects.set(rects);
+        }
+    }
+
+    pub(crate) fn set_grid_snap_enabled(&self, enabled: bool) {
+        self.state.snap_enabled.set(enabled);
+    }
+
+    pub(crate) fn set_grid_snap(&self, cell_w: f32, cell_h: f32, fixed_w: f32, fixed_h: f32) {
+        self.state.snap_metrics.set([cell_w, cell_h, fixed_w, fixed_h]);
+        if self.state.snap_enabled.get() {
+            request_initial_grid_snap(self.hwnd, &self.state);
+        }
+    }
+
+    pub(crate) fn window_move_resize(&self) -> super::WindowMoveResize {
+        super::WindowMoveResize {
+            active: self.state.move_resize_active.get(),
+            completed: self.state.move_resize_completed.get(),
+        }
+    }
+
+    pub(crate) fn pointer_over_window(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+        let mut position = Default::default();
+        !self.hwnd.is_null()
+            && unsafe { GetCursorPos(&mut position) != 0 && WindowFromPoint(position) == self.hwnd }
+    }
+
+    pub(crate) fn desktop_point(&self, position: gpui::Point<gpui::Pixels>, scale: f32) -> Option<super::DesktopPoint> {
+        use ::windows::Win32::Foundation::{HWND, POINT};
+        use ::windows::Win32::Graphics::Gdi::ClientToScreen;
+
+        let mut point = POINT {
+            x: (f32::from(position.x) * scale).round() as i32,
+            y: (f32::from(position.y) * scale).round() as i32,
+        };
+        (!self.hwnd.is_null() && unsafe { ClientToScreen(HWND(self.hwnd), &mut point).as_bool() })
+            .then_some(super::DesktopPoint { x: point.x, y: point.y })
+    }
+
+    pub(crate) fn position_under_pointer(&self, position: super::DesktopPoint) -> Option<gpui::Point<gpui::Pixels>> {
+        use ::windows::Win32::Foundation::{HWND, POINT};
+        use ::windows::Win32::Graphics::Gdi::ScreenToClient;
+        use ::windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+
+        let mut point = POINT { x: position.x, y: position.y };
+        let hwnd = HWND(self.hwnd);
+        if self.hwnd.is_null() || unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) } != hwnd
+            || !unsafe { ScreenToClient(hwnd, &mut point).as_bool() }
         {
-            return true;
+            return None;
+        }
+        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(1.0);
+        Some(gpui::point(gpui::px(point.x as f32 / scale), gpui::px(point.y as f32 / scale)))
+    }
+
+    pub(crate) fn window_button(&self, index: usize) {
+        let command = match index {
+            0 => SC_MINIMIZE,
+            1 if self.is_zoomed() => SC_RESTORE,
+            1 => SC_MAXIMIZE,
+            _ => SC_CLOSE,
+        };
+        if !self.hwnd.is_null() {
+            unsafe { PostMessageW(self.hwnd, WM_SYSCOMMAND, command, 0); }
         }
     }
-    false
-}
 
-/// Window controls from the titlebar buttons: 0 minimize, 1 toggle
-/// maximize, 2 close. Dispatches native WM_SYSCOMMAND messages so Windows
-/// DWM executes fluid window zoom animations and Explorer registers the
-/// state for Win+M and Win+Shift+M.
-pub fn window_button(index: usize) {
-    let raw = MAIN_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return;
+    pub(crate) fn set_window_title(&self, title: &str) {
+        if self.hwnd.is_null() || self.state.title.borrow().as_deref() == Some(title) {
+            return;
+        }
+        self.state.title.replace(Some(title.to_owned()));
+        let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
+        unsafe { SetWindowTextW(self.hwnd, wide.as_ptr()); }
     }
-    let hwnd = raw as Hwnd;
-    // Safety: `hwnd` is the process's main window, checked non-null above.
-    unsafe {
-        match index {
-            0 => {
-                PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-            }
-            1 => {
-                let cmd = if IsZoomed(hwnd) != 0 {
-                    SC_RESTORE
-                } else {
-                    SC_MAXIMIZE
-                };
-                PostMessageW(hwnd, WM_SYSCOMMAND, cmd, 0);
-            }
-            _ => {
-                PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
-            }
+
+    pub(crate) fn is_zoomed(&self) -> bool {
+        !self.hwnd.is_null() && unsafe { IsZoomed(self.hwnd) != 0 }
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.state.fullscreen.get().is_some()
+    }
+
+    pub(crate) fn toggle_fullscreen(&self) {
+        if !self.hwnd.is_null() {
+            unsafe { PostMessageW(self.hwnd, WM_APP_FULLSCREEN, 0, 0); }
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !self.hwnd.is_null() && unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    pub(crate) fn set_dark_mode(&self, dark: bool) {
+        let changed = self.state.dark.replace(dark) != dark;
+        if changed && self.state.frame_ready.get() {
+            apply_dark_mode(self.hwnd, dark);
+            unsafe { PostMessageW(self.hwnd, WM_APP_BACKDROP, 0, 0); }
+        }
+    }
+
+    pub(crate) fn set_opacity(&self, opacity: f32) {
+        if self.state.opacity.replace(opacity) != opacity && self.state.frame_ready.get() {
+            apply_backdrop(self.hwnd, opacity);
         }
     }
 }
 
-static LAST_WINDOW_TITLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(crate) fn configure_tab_drag_preview(
+    window: &gpui::Window,
+    size: gpui::Size<gpui::Pixels>,
+) -> bool {
+    NativeWindow::hwnd(window).is_some_and(|hwnd| prepare_tab_preview_window(hwnd, size))
+}
 
-/// Set the native OS window title (shown in Taskbar thumbnail preview, Alt+Tab, and Task Manager).
-pub fn set_window_title(title: &str) {
-    let mut last = LAST_WINDOW_TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    let raw = MAIN_HWND.load(Ordering::Relaxed);
-    if raw == 0 {
-        *last = Some(title.to_string());
-        return;
-    }
-    if last.as_deref() == Some(title) {
-        return;
-    }
-    *last = Some(title.to_string());
-    let mut wide: Vec<u16> = title.encode_utf16().collect();
-    wide.push(0);
+fn prepare_tab_preview_window(hwnd: Hwnd, size: gpui::Size<gpui::Pixels>) -> bool {
+    use ::windows::Win32::Foundation::HWND;
+    use ::windows::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT};
+
+    // Keep the logical width and height in the subclass reference data.
+    let extent = |value: gpui::Pixels| {
+        f32::from(value).round().clamp(1.0, f32::from(u16::MAX)) as usize
+    };
+    let logical_size = extent(size.width) | (extent(size.height) << 16);
     unsafe {
-        SetWindowTextW(raw as Hwnd, wide.as_ptr());
+        if !SetWindowSubclass(HWND(hwnd), Some(tab_preview_proc), 1, logical_size).as_bool() {
+            return false;
+        }
+        // A captioned overlapped window can impose a minimum height on the preview.
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        SetWindowLongW(hwnd, GWL_STYLE, (style | WS_POPUP) & !(WS_CAPTION | WS_THICKFRAME));
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) as i32);
+    }
+    true
+}
+
+pub(crate) fn move_tab_drag_preview(window: &gpui::Window, position: Option<super::DesktopPoint>) {
+    let Some(hwnd) = NativeWindow::hwnd(window) else { return };
+    unsafe {
+        if let Some(position) = position {
+            // Moving the popup can synchronously notify GPUI about its bounds.
+            PostMessageW(hwnd, WM_APP_PREVIEW_MOVE, position.x as usize, position.y as isize);
+        } else {
+            PostMessageW(hwnd, WM_APP_PREVIEW_HIDE, 0, 0);
+        }
     }
 }
 
-/// Maximized state of the main window: the maximize caption button shows
-/// the restore glyph while this is true.
-pub fn is_zoomed() -> bool {
-    let raw = MAIN_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return false;
+unsafe extern "system" fn tab_preview_proc(
+    hwnd: ::windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: ::windows::Win32::Foundation::WPARAM,
+    lparam: ::windows::Win32::Foundation::LPARAM,
+    subclass: usize,
+    logical_size: usize,
+) -> ::windows::Win32::Foundation::LRESULT {
+    use ::windows::Win32::Foundation::LRESULT;
+    use ::windows::Win32::Graphics::Gdi::HMONITOR;
+    use ::windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use ::windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_SHOWWINDOW, ShowWindow,
+    };
+
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_APP_PREVIEW_MOVE => {
+            let x = wparam.0 as i32;
+            let y = lparam.0 as i32;
+            let pointer_gap = 8;
+            let mut left = x.saturating_add(pointer_gap);
+            let mut top = y.saturating_add(pointer_gap);
+            let pointer = Rect {
+                left: x,
+                top: y,
+                right: x.saturating_add(1),
+                bottom: y.saturating_add(1),
+            };
+            let monitor = unsafe { MonitorFromRect(&pointer, MONITOR_DEFAULTTONEAREST) };
+            let (mut dpi_x, mut dpi_y) = (0, 0);
+            if unsafe {
+                GetDpiForMonitor(HMONITOR(monitor), MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+            }
+            .is_err()
+            {
+                dpi_x = unsafe { GetDpiForWindow(hwnd.0) }.max(96);
+                dpi_y = dpi_x;
+            }
+            let device_extent = |extent: u16, dpi: u32| {
+                (f64::from(extent) * f64::from(dpi) / 96.0).round().max(1.0) as i32
+            };
+            let width = device_extent(logical_size as u16, dpi_x);
+            let height = device_extent((logical_size >> 16) as u16, dpi_y);
+            let mut info = MonitorInfo {
+                cb_size: size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            };
+            if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut info) != 0 } {
+                if left.saturating_add(width) > info.rc_work.right {
+                    left = x.saturating_sub(pointer_gap + width);
+                }
+                if top.saturating_add(height) > info.rc_work.bottom {
+                    top = y.saturating_sub(pointer_gap + height);
+                }
+                left = left.clamp(
+                    info.rc_work.left,
+                    (info.rc_work.right - width).max(info.rc_work.left),
+                );
+                top = top.clamp(
+                    info.rc_work.top,
+                    (info.rc_work.bottom - height).max(info.rc_work.top),
+                );
+            }
+            // GPUI defers placement for hidden windows. Set the size before showing.
+            unsafe {
+                let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                if IsWindowVisible(hwnd.0) == 0 {
+                    flags |= SWP_FRAMECHANGED;
+                }
+                SetWindowPos(hwnd.0, HWND_TOPMOST, left, top, width, height, flags);
+            }
+            LRESULT(0)
+        }
+        WM_APP_PREVIEW_HIDE => {
+            unsafe { ShowWindow(hwnd.0, SW_HIDE) };
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(tab_preview_proc), subclass) };
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
     }
-    // Safety: `hwnd` is the process's main window, stored once found.
-    unsafe { IsZoomed(raw as Hwnd) != 0 }
 }
 
-/// Whether the main window is currently in borderless fullscreen mode.
-pub fn is_fullscreen() -> bool {
-    IS_FULLSCREEN.load(Ordering::Relaxed)
+#[cfg(test)]
+#[test]
+fn tab_preview_resizes_the_hidden_native_window_before_showing() {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, IsWindowVisible, LWA_ALPHA, SendMessageW,
+        SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    };
+
+    let preview_size = gpui::size(gpui::px(108.0), gpui::px(34.0));
+    // Start with a hidden window much larger than the requested tab preview.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            windows_sys::w!("STATIC"),
+            null(),
+            0,
+            0,
+            0,
+            1200,
+            800,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    let mut bounds = Rect::default();
+    let (configured, visible, dpi, read_bounds) = unsafe {
+        // Keep the fixture invisible to the user while exercising the show path.
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        let configured = prepare_tab_preview_window(hwnd, preview_size);
+        SendMessageW(hwnd, WM_APP_PREVIEW_MOVE, 40, 40);
+        let result = (
+            configured,
+            IsWindowVisible(hwnd) != 0,
+            GetDpiForWindow(hwnd),
+            GetWindowRect(hwnd, &mut bounds) != 0,
+        );
+        DestroyWindow(hwnd);
+        result
+    };
+    assert!(configured && visible && read_bounds);
+    let scale = dpi as f32 / 96.0;
+    assert_eq!(bounds.right - bounds.left, (108.0 * scale).round() as i32);
+    assert_eq!(bounds.bottom - bounds.top, (34.0 * scale).round() as i32);
 }
 
-/// Toggle true borderless fullscreen covering the entire monitor (including taskbar),
-/// saving and restoring the prior window style and placement (normal or maximized).
-pub fn toggle_fullscreen() {
-    let raw = MAIN_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
+fn chrome_state(hwnd: Hwnd) -> Option<Rc<WindowState>> {
+    WINDOWS.with_borrow(|windows| windows.get(&(hwnd as isize)).cloned())
+}
+
+fn apply_dark_mode(hwnd: Hwnd, dark: bool) {
+    let value = i32::from(dark);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const i32 as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+fn request_initial_grid_snap(hwnd: Hwnd, state: &WindowState) {
+    if !state.frame_ready.get() || state.initial_snap_requested.replace(true) {
         return;
     }
-    unsafe {
-        PostMessageW(raw as Hwnd, WM_APP_FULLSCREEN, 0, 0);
+    if unsafe { PostMessageW(hwnd, WM_APP_INITIAL_GRID_SNAP, 0, 0) } == 0 {
+        state.initial_snap_requested.set(false);
     }
 }
 
-fn apply_toggle_fullscreen(hwnd: Hwnd) {
-    let mut guard = FULLSCREEN_STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+fn caption_hit(hwnd: Hwnd, state: &WindowState, client_x: f32, client_y: f32) -> bool {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    let x = client_x / scale;
+    let y = client_y / scale;
+    state.caption_rects.get().into_iter().any(|[left, top, right, bottom]| {
+        x >= left && x < right && y >= top && y < bottom
+    })
+}
 
-    if let Some(saved) = guard.take() {
-        IS_FULLSCREEN.store(false, Ordering::SeqCst);
+fn apply_toggle_fullscreen(hwnd: Hwnd, state: &WindowState) {
+    if let Some(saved) = state.fullscreen.take() {
         unsafe {
             let corner_pref: i32 = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -781,7 +974,7 @@ fn apply_toggle_fullscreen(hwnd: Hwnd) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
         }
-        let opacity = f32::from_bits(INITIAL_OPACITY.load(Ordering::SeqCst));
+        let opacity = state.opacity.get();
         if opacity < 0.999 {
             unsafe { PostMessageW(hwnd, WM_APP_BACKDROP, 0, 0) };
         }
@@ -811,8 +1004,7 @@ fn apply_toggle_fullscreen(hwnd: Hwnd) {
             return;
         }
 
-        *guard = Some(FullscreenSavedState { style, placement });
-        IS_FULLSCREEN.store(true, Ordering::SeqCst);
+        state.fullscreen.set(Some(FullscreenSavedState { style, placement }));
 
         let fs_style = style
             & !(WS_CAPTION
@@ -845,62 +1037,10 @@ fn apply_toggle_fullscreen(hwnd: Hwnd) {
             mi.rc_monitor.bottom - mi.rc_monitor.top,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
-        let opacity = f32::from_bits(INITIAL_OPACITY.load(Ordering::SeqCst));
+        let opacity = state.opacity.get();
         if opacity < 0.999 {
             PostMessageW(hwnd, WM_APP_BACKDROP, 0, 0);
         }
-    }
-}
-
-/// Whether the Atlas main window is currently the active foreground window.
-pub fn is_active() -> bool {
-    let raw = MAIN_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return false;
-    }
-    unsafe { GetForegroundWindow() == (raw as Hwnd) }
-}
-
-/// Update Windows 11 DWM immersive dark mode to match theme luminance.
-pub fn set_dark_mode(dark: bool) {
-    let previous = DARK_MODE.swap(dark, Ordering::SeqCst);
-    let raw = MAIN_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return;
-    }
-    if previous != dark {
-        // Repaint the accent so a light/dark switch does not leave the old tint behind.
-        unsafe {
-            PostMessageW(raw as Hwnd, WM_APP_BACKDROP, 0, 0);
-        }
-    }
-    let hwnd = raw as Hwnd;
-    let value: i32 = if dark { 1 } else { 0 };
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &value as *const i32 as *const core::ffi::c_void,
-            core::mem::size_of::<i32>() as u32,
-        );
-    }
-}
-
-/// Update the native window backdrop to match the opacity slider.
-///
-/// Called from the view every frame; the atomic compare makes this a no-op
-/// until the slider actually moves. The initial backdrop is queued by
-/// `apply()` as `WM_APP_BACKDROP` and applied by `window_proc` on the UI
-/// thread.
-pub fn set_opacity(opacity: f32) {
-    let bits = opacity.to_bits();
-    if INITIAL_OPACITY.swap(bits, Ordering::SeqCst) == bits {
-        return;
-    }
-    let raw = MAIN_HWND.load(Ordering::SeqCst);
-    if raw != 0 {
-        let hwnd = raw as Hwnd;
-        apply_backdrop(hwnd, opacity < 0.999);
     }
 }
 
@@ -919,16 +1059,19 @@ unsafe extern "system" fn window_proc(
     wparam: Wparam,
     lparam: Lparam,
 ) -> Lresult {
+    let Some(state) = chrome_state(hwnd) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
     if msg == WM_ENTERSIZEMOVE {
-        MOVE_RESIZE_ACTIVE.store(true, Ordering::Relaxed);
+        state.move_resize_active.set(true);
     } else if msg == WM_EXITSIZEMOVE {
-        MOVE_RESIZE_ACTIVE.store(false, Ordering::Relaxed);
-        MOVE_RESIZE_COMPLETED.fetch_add(1, Ordering::Relaxed);
+        state.move_resize_active.set(false);
+        state.move_resize_completed.set(state.move_resize_completed.get().wrapping_add(1));
     }
 
     match msg {
         WM_GETMINMAXINFO => {
-            let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
+            let prev = state.original_proc;
             let result = if prev == 0 {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             } else {
@@ -950,10 +1093,10 @@ unsafe extern "system" fn window_proc(
         WM_SIZING => {
             let rect = lparam as *mut Rect;
             if !rect.is_null() {
-                snap_sizing_rect(hwnd, wparam as usize, unsafe { &mut *rect });
+                snap_sizing_rect(hwnd, &state, wparam as usize, unsafe { &mut *rect });
                 return 1;
             }
-            let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
+            let prev = state.original_proc;
             if prev == 0 {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             } else {
@@ -968,7 +1111,7 @@ unsafe extern "system" fn window_proc(
             // We resolve the monitor from the proposed window rect rather than MonitorFromWindow(hwnd):
             // during multi-monitor movement (Win+Shift+Left/Right), hwnd is still on the source display
             // while the proposed rect holds the target monitor coordinates.
-            if !IS_FULLSCREEN.load(Ordering::Relaxed) && unsafe { IsZoomed(hwnd) } != 0 {
+            if !state.fullscreen.get().is_some() && unsafe { IsZoomed(hwnd) } != 0 {
                 let rect_ptr = if wparam != 0 {
                     let params = unsafe { &mut *(lparam as *mut NcCalcSizeParams) };
                     &mut params.rgrc[0] as *mut Rect
@@ -996,7 +1139,7 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_NCHITTEST => {
-            if IS_FULLSCREEN.load(Ordering::Relaxed) {
+            if state.fullscreen.get().is_some() {
                 return HTCLIENT;
             }
             let x = (lparam as usize & 0xFFFF) as u16 as i16 as i32;
@@ -1014,14 +1157,14 @@ unsafe extern "system" fn window_proc(
                 let client_y = (y - rect.top) as f32;
 
                 // Alt+drag keeps a way to move the window while its top bar is hidden.
-                if IS_BORDERLESS.load(Ordering::Relaxed) && !zoomed {
+                if state.borderless.get() && !zoomed {
                     const VK_MENU: i32 = 0x12;
                     if unsafe { GetAsyncKeyState(VK_MENU) } < 0 {
                         return HTCAPTION;
                     }
                 }
 
-                if caption_hit(hwnd, client_x, client_y) {
+                if caption_hit(hwnd, &state, client_x, client_y) {
                     return HTCAPTION;
                 }
             }
@@ -1047,7 +1190,7 @@ unsafe extern "system" fn window_proc(
             ) {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             } else {
-                let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
+                let prev = state.original_proc;
                 if prev == 0 {
                     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
                 } else {
@@ -1059,12 +1202,12 @@ unsafe extern "system" fn window_proc(
             // A maximize/restore transition or multi-monitor hop can leave DWM with
             // a stale or dropped accent. Reassert it once per state or display change.
             let zoomed = IsZoomed(hwnd) != 0;
-            let zoomed_changed = LAST_ZOOMED.swap(zoomed, Ordering::SeqCst) != zoomed;
+            let zoomed_changed = state.last_zoomed.replace(zoomed) != zoomed;
             let cur_monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as isize;
-            let monitor_changed = cur_monitor != 0 && LAST_MONITOR.swap(cur_monitor, Ordering::SeqCst) != cur_monitor;
+            let monitor_changed = cur_monitor != 0 && state.last_monitor.replace(cur_monitor) != cur_monitor;
 
             if zoomed_changed || monitor_changed {
-                let opacity = f32::from_bits(INITIAL_OPACITY.load(Ordering::SeqCst));
+                let opacity = state.opacity.get();
                 if opacity < 0.999 {
                     crate::log_line(&format!(
                         "backdrop: zoomed={zoomed} (changed={zoomed_changed}), monitor_changed={monitor_changed}, reasserting acrylic"
@@ -1087,7 +1230,7 @@ unsafe extern "system" fn window_proc(
                     unsafe { PostMessageW(hwnd, WM_APP_BACKDROP, 0, 0) };
                 }
             }
-            let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
+            let prev = state.original_proc;
             if prev == 0 {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             } else {
@@ -1100,20 +1243,33 @@ unsafe extern "system" fn window_proc(
             // Explorer tracks the minimized window for Win+Shift+M.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_NCDESTROY => {
+            super::window_launch::set_window_receiver(hwnd, false);
+            let result = unsafe { CallWindowProcW(state.original_proc, hwnd, msg, wparam, lparam) };
+            WINDOWS.with_borrow_mut(|windows| windows.remove(&(hwnd as isize)));
+            result
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {
+            unsafe { super::window_launch::accept_launch(lparam) }
+        }
+        WM_APP_INIT_FRAME => {
+            initialize_frame(hwnd, &state);
+            0
+        }
         WM_APP_BACKDROP => {
             // USER32/DWM composition calls run here, on the window's UI
             // thread, rather than on the helper thread that subclasses it.
-            let opacity = f32::from_bits(INITIAL_OPACITY.load(Ordering::SeqCst));
-            apply_backdrop(hwnd, opacity < 0.999);
+            let opacity = state.opacity.get();
+            apply_backdrop(hwnd, opacity);
             0
         }
         WM_APP_FULLSCREEN => {
-            apply_toggle_fullscreen(hwnd);
+            apply_toggle_fullscreen(hwnd, &state);
             0
         }
         WM_APP_INITIAL_GRID_SNAP => {
-            if !snap_initial_window(hwnd) {
-                INITIAL_SNAP_REQUESTED.store(false, Ordering::Release);
+            if !snap_initial_window(hwnd, &state) {
+                state.initial_snap_requested.set(false);
             }
             0
         }
@@ -1127,7 +1283,7 @@ unsafe extern "system" fn window_proc(
             0
         }
         _ => {
-            let prev = ORIGINAL_WNDPROC.load(Ordering::SeqCst);
+            let prev = state.original_proc;
             if prev == 0 {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             } else {
@@ -1137,201 +1293,203 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// First visible, unowned top-level window belonging to this process.
-fn find_main_window() -> Option<Hwnd> {
-    struct Search {
-        pid: u32,
-        found: Hwnd,
-    }
+fn initialize_frame(hwnd: Hwnd, state: &WindowState) {
+    unsafe {
+        // 2. Windows 11 DWM rounded corners, animations, and compositor shadows require
+        //    standard desktop styles (WS_THICKFRAME, WS_CAPTION, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX).
+        //    Because our WM_NCCALCSIZE returns 0, the custom client chrome covers 100%
+        //    of the window so no native caption/border is drawn, while DWM preserves full
+        //    native minimize/maximize animations and Win+Shift+M restore capability.
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let styled = (style | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME) & !WS_POPUP;
+        SetWindowLongW(hwnd, GWL_STYLE, styled);
 
-    unsafe extern "system" fn visit(hwnd: Hwnd, lparam: Lparam) -> i32 {
-        // Safety: `lparam` is the `&mut Search` handed to `EnumWindows`.
-        let search = unsafe { &mut *(lparam as *mut Search) };
-        let mut pid = 0u32;
-        // Safety: `hwnd` comes from the OS enumeration callback.
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        // GW_OWNER (4): skip owned popups such as tooltips and menus.
-        if pid == search.pid
-            && unsafe { GetWindow(hwnd, 4) }.is_null()
-            && unsafe { IsWindowVisible(hwnd) } != 0
-        {
-            search.found = hwnd;
-            return 0; // stop enumerating
+        // 3. Force the frame change: reruns WM_NCCALCSIZE
+        //    through the subclass and makes DWM re-evaluate the
+        //    window frame (rounding + shadow) for the new style.
+        //
+        //    Do NOT call DwmExtendFrameIntoClientArea here.
+        //    With DirectComposition + WS_EX_NOREDIRECTIONBITMAP
+        //    it turns the client area into an opaque DWM
+        //    "sheet of glass" surface, which is exactly the
+        //    solid black background we are fixing.
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE,
+        );
+
+        // 3b. The client area just grew by the old non-client
+        //     ring; nudge the window size by one pixel so gpui
+        //     is guaranteed to see a WM_SIZE for it.
+        let mut window_rect = Rect::default();
+        if GetWindowRect(hwnd, &mut window_rect) != 0 {
+            let width = window_rect.right - window_rect.left;
+            let height = window_rect.bottom - window_rect.top;
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                width + 1,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
-        1
-    }
 
-    let mut search = Search {
-        pid: std::process::id(),
-        found: std::ptr::null_mut(),
+        // 4. Ask DWM for enabled non-client rendering policy and rounded corners.
+        //    CRITICAL: DWMNCRP_ENABLED is 2 (1 is DWMNCRP_DISABLED!).
+        let nc_policy: i32 = DWMNCRP_ENABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &nc_policy as *const i32 as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+        let preference: i32 = DWMWCP_ROUND;
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const i32 as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+        // Restore native Windows 11 border so Windows 11 Snap Layouts / tiling manager
+        // draws the native hairline/accent border around the window.
+        let border: u32 = DWMWA_COLOR_DEFAULT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+
+        state.last_zoomed.set(IsZoomed(hwnd) != 0);
+        apply_dark_mode(hwnd, state.dark.get());
+
+        // 5b. Explicitly set window icon (big and small) from embedded resource #1
+        let hmodule = GetModuleHandleW(std::ptr::null());
+        let icon_res = 1usize as *const u16;
+        let hicon_big = LoadImageW(hmodule, icon_res, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+        let hicon_small = LoadImageW(hmodule, icon_res, IMAGE_ICON, 16, 16, LR_SHARED);
+        if !hicon_big.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big as isize);
+        }
+        if !hicon_small.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small as isize);
+        }
+
+        // 5c. Apply the initial native backdrop on the window's
+        //     UI thread. `apply_backdrop` touches USER32
+        //     composition state, so posting lets the GPUI
+        //     message loop dispatch it with the correct thread
+        //     affinity.
+        if PostMessageW(hwnd, WM_APP_BACKDROP, 0, 0) == 0 {
+            crate::log_line("backdrop: PostMessageW(WM_APP_BACKDROP) failed");
+        }
+
+        // 6. Diagnostics: with the ring gone the client should
+        //    match the window size.
+        let mut client_rect = Rect::default();
+        GetClientRect(hwnd, &mut client_rect);
+        crate::log_line(&format!(
+            "dwm corners: style {style:#010x}->{styled:#010x}, \
+             client {}x{} / window {}x{}, round hr={hr:#010x}",
+            client_rect.right - client_rect.left,
+            client_rect.bottom - client_rect.top,
+            window_rect.right - window_rect.left,
+            window_rect.bottom - window_rect.top,
+        ));
+    }
+    state.frame_ready.set(true);
+    if state.snap_enabled.get() {
+        request_initial_grid_snap(hwnd, state);
+    }
+}
+
+fn set_window_app_identity(hwnd: Hwnd) -> ::windows::core::Result<()> {
+    use ::windows::Win32::Foundation::{HWND, PROPERTYKEY};
+    use ::windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+    use ::windows::Win32::System::Variant::VT_LPWSTR;
+    use ::windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreForWindow,
     };
-    // Safety: `visit` reads exactly the `Search` we pass in.
-    unsafe { EnumWindows(visit, &mut search as *mut Search as Lparam) };
-    (!search.found.is_null()).then_some(search.found)
+    use ::windows::Win32::UI::Shell::SHStrDupW;
+    use ::windows::core::PCWSTR;
+
+    let app_id: Vec<u16> = APP_USER_MODEL_ID.encode_utf16().chain([0]).collect();
+    // The Explorer command runs in a packaged surrogate. An explicit window ID
+    // keeps its terminal windows in the same taskbar group as normal launches.
+    // GPUI initializes OLE on this thread before creating the window.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(HWND(hwnd))?;
+        let mut key = PROPERTYKEY::default();
+        PSGetPropertyKeyFromName(::windows::core::w!("System.AppUserModel.ID"), &mut key)?;
+        let mut value = PROPVARIANT::default();
+        let fields = &mut value.Anonymous.Anonymous;
+        fields.vt = VT_LPWSTR;
+        fields.Anonymous.pwszVal = SHStrDupW(PCWSTR(app_id.as_ptr()))?;
+        let result = store.SetValue(&key, &value);
+        let cleared = PropVariantClear(&mut value);
+        result.and(cleared)
+    }
 }
 
-pub fn apply() {
-    std::thread::spawn(|| {
-        for _ in 0..40 {
-            if let Some(hwnd) = find_main_window() {
-                MAIN_HWND.store(hwnd as isize, Ordering::SeqCst);
-                // Safety: `hwnd` is a live top-level window of this process.
-                unsafe {
-                    // 1. Subclass first so the frame change below runs
-                    //    through our WM_NCCALCSIZE.
-                    let original = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-                    ORIGINAL_WNDPROC.store(original, Ordering::SeqCst);
-                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize);
+#[cfg(test)]
+#[test]
+fn taskbar_group_is_set_on_the_native_window() {
+    use ::windows::Win32::Foundation::{HWND, PROPERTYKEY};
+    use ::windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToString};
+    use ::windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreForWindow,
+    };
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
 
-                    // 2. Windows 11 DWM rounded corners, animations, and compositor shadows require
-                    //    standard desktop styles (WS_THICKFRAME, WS_CAPTION, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX).
-                    //    Because our WM_NCCALCSIZE returns 0, the custom client chrome covers 100%
-                    //    of the window so no native caption/border is drawn, while DWM preserves full
-                    //    native minimize/maximize animations and Win+Shift+M restore capability.
-                    let style = GetWindowLongW(hwnd, GWL_STYLE);
-                    let styled = (style | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME) & !WS_POPUP;
-                    SetWindowLongW(hwnd, GWL_STYLE, styled);
-
-                    // 2b. Set initial native window title for taskbar preview, Alt+Tab, and Task Manager.
-                    let initial_title = {
-                        let last = LAST_WINDOW_TITLE.lock().unwrap_or_else(|e| e.into_inner());
-                        last.clone().unwrap_or_else(|| "Atlas+".to_string())
-                    };
-                    let mut wide: Vec<u16> = initial_title.encode_utf16().collect();
-                    wide.push(0);
-                    SetWindowTextW(hwnd, wide.as_ptr());
-
-                    // 3. Force the frame change: reruns WM_NCCALCSIZE
-                    //    through the subclass and makes DWM re-evaluate the
-                    //    window frame (rounding + shadow) for the new style.
-                    //
-                    //    Do NOT call DwmExtendFrameIntoClientArea here.
-                    //    With DirectComposition + WS_EX_NOREDIRECTIONBITMAP
-                    //    it turns the client area into an opaque DWM
-                    //    "sheet of glass" surface, which is exactly the
-                    //    solid black background we are fixing.
-                    SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_FRAMECHANGED
-                            | SWP_NOMOVE
-                            | SWP_NOSIZE
-                            | SWP_NOZORDER
-                            | SWP_NOACTIVATE,
-                    );
-
-                    // 3b. The client area just grew by the old non-client
-                    //     ring; nudge the window size by one pixel so gpui
-                    //     is guaranteed to see a WM_SIZE for it.
-                    let mut window_rect = Rect::default();
-                    if GetWindowRect(hwnd, &mut window_rect) != 0 {
-                        let width = window_rect.right - window_rect.left;
-                        let height = window_rect.bottom - window_rect.top;
-                        SetWindowPos(
-                            hwnd,
-                            std::ptr::null_mut(),
-                            0,
-                            0,
-                            width + 1,
-                            height,
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                        SetWindowPos(
-                            hwnd,
-                            std::ptr::null_mut(),
-                            0,
-                            0,
-                            width,
-                            height,
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-
-                    // 4. Ask DWM for enabled non-client rendering policy and rounded corners.
-                    //    CRITICAL: DWMNCRP_ENABLED is 2 (1 is DWMNCRP_DISABLED!).
-                    let nc_policy: i32 = DWMNCRP_ENABLED;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_NCRENDERING_POLICY,
-                        &nc_policy as *const i32 as *const core::ffi::c_void,
-                        core::mem::size_of::<i32>() as u32,
-                    );
-                    let preference: i32 = DWMWCP_ROUND;
-                    let hr = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        &preference as *const i32 as *const core::ffi::c_void,
-                        core::mem::size_of::<i32>() as u32,
-                    );
-                    // Restore native Windows 11 border so Windows 11 Snap Layouts / tiling manager
-                    // draws the native hairline/accent border around the window.
-                    let border: u32 = DWMWA_COLOR_DEFAULT;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_BORDER_COLOR,
-                        &border as *const u32 as *const core::ffi::c_void,
-                        core::mem::size_of::<u32>() as u32,
-                    );
-
-                    // 5. Set initial immersive dark mode (1 for dark default theme).
-                    LAST_ZOOMED.store(IsZoomed(hwnd) != 0, Ordering::SeqCst);
-                    let dark_mode: i32 = 1;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_USE_IMMERSIVE_DARK_MODE,
-                        &dark_mode as *const i32 as *const core::ffi::c_void,
-                        core::mem::size_of::<i32>() as u32,
-                    );
-
-                    // 5b. Explicitly set window icon (big and small) from embedded resource #1
-                    let hmodule = GetModuleHandleW(std::ptr::null());
-                    let icon_res = 1usize as *const u16;
-                    let hicon_big = LoadImageW(hmodule, icon_res, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
-                    let hicon_small = LoadImageW(hmodule, icon_res, IMAGE_ICON, 16, 16, LR_SHARED);
-                    if !hicon_big.is_null() {
-                        let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big as isize);
-                    }
-                    if !hicon_small.is_null() {
-                        let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small as isize);
-                    }
-
-                    // 5c. Apply the initial native backdrop on the window's
-                    //     UI thread. `apply_backdrop` touches USER32
-                    //     composition state, so posting lets the GPUI
-                    //     message loop dispatch it with the correct thread
-                    //     affinity.
-                    if PostMessageW(hwnd, WM_APP_BACKDROP, 0, 0) == 0 {
-                        crate::log_line("backdrop: PostMessageW(WM_APP_BACKDROP) failed");
-                    }
-
-                    // 6. Diagnostics: with the ring gone the client should
-                    //    match the window size.
-                    let mut client_rect = Rect::default();
-                    GetClientRect(hwnd, &mut client_rect);
-                    crate::log_line(&format!(
-                        "dwm corners: style {style:#010x}->{styled:#010x}, \
-                         client {}x{} / window {}x{}, round hr={hr:#010x}",
-                        client_rect.right - client_rect.left,
-                        client_rect.bottom - client_rect.top,
-                        window_rect.right - window_rect.left,
-                        window_rect.bottom - window_rect.top,
-                    ));
-                }
-                FRAME_READY.store(true, Ordering::Release);
-                request_initial_grid_snap();
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        crate::log_line("dwm corners: own window never appeared");
-    });
+    let result = unsafe {
+        assert!(CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0);
+        let hwnd = CreateWindowExW(
+            0, windows_sys::w!("STATIC"), std::ptr::null(), WS_POPUP as u32,
+            0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null(),
+        );
+        let read_identity = || -> ::windows::core::Result<String> {
+            set_window_app_identity(hwnd)?;
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(HWND(hwnd))?;
+            let mut key = PROPERTYKEY::default();
+            PSGetPropertyKeyFromName(::windows::core::w!("System.AppUserModel.ID"), &mut key)?;
+            let mut value = store.GetValue(&key)?;
+            let mut text = [0; 128];
+            let read = PropVariantToString(&value, &mut text);
+            let cleared = PropVariantClear(&mut value);
+            read.and(cleared)?;
+            let end = text.iter().position(|unit| *unit == 0).unwrap_or(text.len());
+            Ok(String::from_utf16_lossy(&text[..end]))
+        };
+        let result = read_identity();
+        DestroyWindow(hwnd);
+        CoUninitialize();
+        result
+    };
+    assert_eq!(result.unwrap(), APP_USER_MODEL_ID);
 }
 
-/// Publish the shell's notification branding for installed and portable builds.
 pub(crate) fn register_app_identity() {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
@@ -1342,8 +1500,7 @@ pub(crate) fn register_app_identity() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
     // Keep the AUMID stable so Windows retains notification preferences and grouping.
-    const APP_ID: &str = "Atlas.Terminal";
-    let app_id: Vec<u16> = APP_ID.encode_utf16().chain([0]).collect();
+    let app_id: Vec<u16> = APP_USER_MODEL_ID.encode_utf16().chain([0]).collect();
     let status = unsafe { SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr()) };
     if status < 0 {
         crate::log_line(&format!(
@@ -1351,7 +1508,7 @@ pub(crate) fn register_app_identity() {
         ));
     }
 
-    let subkey: Vec<u16> = format!(r"Software\Classes\AppUserModelId\{APP_ID}")
+    let subkey: Vec<u16> = format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}")
         .encode_utf16()
         .chain([0])
         .collect();
@@ -1482,70 +1639,72 @@ fn write_notification_text(buffer: &mut [u16], text: &str) {
     }
 }
 
-/// Send a native Windows notification through the notification area.
-pub(crate) fn send_desktop_notification(title: &str, message: &str, tab_id: u64) {
-    use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
-
-    static NEXT_NOTIFICATION_ID: AtomicU32 = AtomicU32::new(1);
-
-    let raw = MAIN_HWND.load(Ordering::Relaxed);
-    if raw == 0 {
-        return;
-    }
-    let title = title.to_owned();
-    let message = message.to_owned();
-
-    std::thread::spawn(move || {
-        let hwnd = raw as Hwnd;
-        let id = NEXT_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
-        let (tray_icon, balloon_icon) = unsafe {
-            let module = GetModuleHandleW(core::ptr::null());
-            let icon_resource = 1usize as *const u16;
-            let small = LoadImageW(module, icon_resource, IMAGE_ICON, 16, 16, LR_SHARED);
-            let large = LoadImageW(
-                module, icon_resource, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED,
-            );
-            let tray_icon = if small.is_null() {
-                LoadIconW(core::ptr::null_mut(), IDI_APPLICATION)
-            } else {
-                small
-            };
-            let balloon_icon = if large.is_null() { tray_icon } else { large };
-            (tray_icon, balloon_icon)
+impl NativeWindow {
+    /// Send a native Windows notification through the notification area.
+    pub(crate) fn send_desktop_notification(&self, title: &str, message: &str, tab_id: u64) {
+        use windows_sys::Win32::UI::Shell::{
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD,
         };
-        let mut notification = NOTIFYICONDATAW {
-            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: id,
-            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_INFO,
-            uCallbackMessage: WM_APP_TRAY_NOTIFICATION,
-            hIcon: tray_icon,
-            dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
-            hBalloonIcon: balloon_icon,
-            ..Default::default()
-        };
-        write_notification_text(&mut notification.szTip, "Atlas+");
-        write_notification_text(&mut notification.szInfoTitle, &title);
-        write_notification_text(&mut notification.szInfo, &message);
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
 
-        NOTIFICATION_TABS.lock().unwrap().insert(id, tab_id);
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &notification) } == 0 {
-            NOTIFICATION_TABS.lock().unwrap().remove(&id);
-            crate::log_line("notification: Shell_NotifyIconW rejected NIM_ADD");
+        static NEXT_NOTIFICATION_ID: AtomicU32 = AtomicU32::new(1);
+
+        let raw = self.hwnd as isize;
+        if raw == 0 {
             return;
         }
-        crate::log_line("notification: Windows accepted the desktop notification");
+        let title = title.to_owned();
+        let message = message.to_owned();
 
-        // The dismissal callback removes the icon normally. Clean up if Explorer
-        // suppresses or queues the notification without sending a callback.
-        smol::spawn(async move {
-            smol::Timer::after(std::time::Duration::from_secs(60)).await;
-            if NOTIFICATION_TABS.lock().unwrap().remove(&id).is_some() {
-                smol::unblock(move || remove_tray_notification(raw as Hwnd, id)).await;
+        std::thread::spawn(move || {
+            let hwnd = raw as Hwnd;
+            let id = NEXT_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+            let (tray_icon, balloon_icon) = unsafe {
+                let module = GetModuleHandleW(core::ptr::null());
+                let icon_resource = 1usize as *const u16;
+                let small = LoadImageW(module, icon_resource, IMAGE_ICON, 16, 16, LR_SHARED);
+                let large = LoadImageW(
+                    module, icon_resource, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED,
+                );
+                let tray_icon = if small.is_null() {
+                    LoadIconW(core::ptr::null_mut(), IDI_APPLICATION)
+                } else {
+                    small
+                };
+                let balloon_icon = if large.is_null() { tray_icon } else { large };
+                (tray_icon, balloon_icon)
+            };
+            let mut notification = NOTIFYICONDATAW {
+                cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: id,
+                uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_INFO,
+                uCallbackMessage: WM_APP_TRAY_NOTIFICATION,
+                hIcon: tray_icon,
+                dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
+                hBalloonIcon: balloon_icon,
+                ..Default::default()
+            };
+            write_notification_text(&mut notification.szTip, "Atlas+");
+            write_notification_text(&mut notification.szInfoTitle, &title);
+            write_notification_text(&mut notification.szInfo, &message);
+
+            NOTIFICATION_TABS.lock().unwrap().insert(id, tab_id);
+            if unsafe { Shell_NotifyIconW(NIM_ADD, &notification) } == 0 {
+                NOTIFICATION_TABS.lock().unwrap().remove(&id);
+                crate::log_line("notification: Shell_NotifyIconW rejected NIM_ADD");
+                return;
             }
-        }).detach();
-    });
+            crate::log_line("notification: Windows accepted the desktop notification");
+
+            // The dismissal callback removes the icon normally. Clean up if Explorer
+            // suppresses or queues the notification without sending a callback.
+            smol::spawn(async move {
+                smol::Timer::after(std::time::Duration::from_secs(60)).await;
+                if NOTIFICATION_TABS.lock().unwrap().remove(&id).is_some() {
+                    smol::unblock(move || remove_tray_notification(raw as Hwnd, id)).await;
+                }
+            }).detach();
+        });
+    }
 }

@@ -1,14 +1,22 @@
-use gpui::{Context, Window};
+use gpui::{AppContext as _, Bounds, Context, Pixels, Point, Size, Window, point, px};
 
 use crate::icons;
 use crate::workspace::{Tab, TabMotion, session_icon_for_pane};
 
 use super::AtlasView;
+use super::tab_drag::DropTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabKey {
     Terminal(u64),
     Settings,
+}
+
+pub(super) fn drop_outside_tab_strip(start: Point<Pixels>, drop: Point<Pixels>, strip: Size<Pixels>) -> bool {
+    let margin = px(16.0);
+    let outside = drop.x < -margin || drop.y < -margin
+        || drop.x > strip.width + margin || drop.y > strip.height + margin;
+    outside && f32::from(drop.x - start.x).hypot(f32::from(drop.y - start.y)) >= 8.0
 }
 
 impl TabKey {
@@ -64,7 +72,7 @@ impl<'a> TabEntry<'a> {
     }
 }
 
-fn tab_scroll_child_index(slot: usize, has_separators: bool) -> usize {
+pub(super) fn tab_scroll_child_index(slot: usize, has_separators: bool) -> usize {
     if has_separators { slot * 2 } else { slot }
 }
 
@@ -244,8 +252,8 @@ impl AtlasView {
                         .as_ref()
                         .is_some_and(|tab| !tab.motion.closing)
                     {
-                        self.save_session();
-                        cx.quit();
+                        self.save_session(cx);
+                        self.close_own_window(cx);
                     }
                     return;
                 };
@@ -275,6 +283,115 @@ impl AtlasView {
         removed
     }
 
+    pub(super) fn receive_tab(&mut self, mut tab: Tab, before: Option<TabKey>, cx: &mut Context<Self>) {
+        let entries = self.tab_entries();
+        let slot = before.and_then(|key| entries.iter().position(|entry| entry.key() == key))
+            .unwrap_or(entries.len());
+        let index = entries[..slot].iter().filter(|entry| matches!(entry, TabEntry::Terminal(_))).count();
+        if let Some(settings) = &mut self.settings_workspace_tab {
+            if slot <= settings.slot { settings.slot += 1; }
+        }
+        let owner = cx.entity().downgrade();
+        for pane in &mut tab.panes {
+            pane.watch_owner.replace(owner.clone());
+        }
+        tab.motion = Default::default();
+        let key = TabKey::Terminal(tab.id);
+        self.tabs.insert(index, tab);
+        self.activate_tab(key, cx);
+        cx.notify();
+    }
+
+    fn take_tab_for_transfer(&mut self, index: usize, selected: bool) -> Tab {
+        if selected {
+            if let Some(session) = self.focused_terminal.take().and_then(|session| session.upgrade()) {
+                session.borrow_mut().report_focus(false);
+            }
+        }
+        self.remove_terminal_tab(index)
+    }
+
+    fn finish_tab_transfer(&mut self, selected: bool, neighbor: Option<TabKey>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(neighbor) = neighbor {
+            if selected { self.activate_tab(neighbor, cx); }
+            self.reveal_selected_tab = true;
+            cx.notify();
+        } else {
+            window.remove_window();
+        }
+        self.save_session(cx);
+    }
+
+    pub(super) fn transfer_tab(&mut self, id: u64, target: DropTarget, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.terminal_index(id) else { return false };
+        if self.tabs[index].motion.closing { return false; }
+        let key = TabKey::Terminal(id);
+        let selected = self.selected_tab() == Some(key);
+        let neighbor = self.neighbor_after_close(key);
+        let transferred = target.window.update(cx, |view, window, cx| {
+            if !view.can_drag_window() || (!view.top_bar_visible() && !view.sidebar_visible()) {
+                return false;
+            }
+            let tab = self.take_tab_for_transfer(index, selected);
+            view.receive_tab(tab, target.position.before, cx);
+            view.focus_main(window);
+            window.activate_window();
+            true
+        }).unwrap_or(false);
+        if transferred {
+            self.finish_tab_transfer(selected, neighbor, window, cx);
+        }
+        transferred
+    }
+
+    pub(super) fn detach_tab(
+        &mut self,
+        id: u64,
+        drop: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.terminal_index(id) else { return };
+        if self.tabs[index].motion.closing {
+            return;
+        }
+
+        let key = TabKey::Terminal(id);
+        let was_selected = self.selected_tab() == Some(key);
+        let neighbor = self.neighbor_after_close(key);
+        let mut bounds = window.bounds();
+        let drop = bounds.origin + drop;
+        bounds.origin = drop - point(px(80.0), px(20.0));
+        let display = cx.displays().into_iter().find(|display| display.bounds().contains(&drop))
+            .or_else(|| window.display(cx));
+        if let Some(display) = &display {
+            let screen = display.bounds();
+            let size = bounds.size.min(&screen.size);
+            let origin = point(
+                bounds.origin.x.clamp(screen.left(), screen.right() - size.width),
+                bounds.origin.y.clamp(screen.top(), screen.bottom() - size.height),
+            );
+            bounds = Bounds::new(origin, size);
+        }
+        let options = crate::terminal_window_options(&self.app_settings, bounds, display.map(|display| display.id()));
+        let result = cx.open_window(options, |window, cx| {
+            // GPUI calls the root builder only after the platform window is ready.
+            // A creation failure leaves the tab in the source window.
+            let tab = self.take_tab_for_transfer(index, was_selected);
+            cx.new(|cx| Self::new(window, super::InitialWorkspace::Detached(tab), cx))
+        });
+        match result {
+            Ok(new_window) => {
+                let _ = new_window.update(cx, |_, window, _| window.activate_window());
+                self.finish_tab_transfer(was_selected, neighbor, window, cx);
+            }
+            Err(error) => {
+                crate::log_line(&format!("detach tab {id}: {error:#}"));
+                self.show_update_toast("Could not move the tab to a new window.".into(), false, cx);
+            }
+        }
+    }
+
     pub(super) fn reorder_tab(&mut self, from: TabKey, to: TabKey, cx: &mut Context<Self>) {
         if from == to {
             return;
@@ -298,7 +415,7 @@ impl AtlasView {
             if let Some(index) = current.and_then(|id| self.terminal_index(id)) {
                 self.active = index;
             }
-            self.save_session();
+            self.save_session(cx);
         }
         if let Some(settings) = &mut self.settings_workspace_tab {
             if let Some(index) = order.iter().position(|key| *key == TabKey::Settings) {
@@ -352,7 +469,9 @@ impl AtlasView {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabKey, following_tab, move_tab, tab_scroll_child_index};
+    use gpui::{point, px, size};
+
+    use super::{TabKey, drop_outside_tab_strip, following_tab, move_tab, tab_scroll_child_index};
     use TabKey::{Settings, Terminal};
 
     #[test]
@@ -363,6 +482,21 @@ mod tests {
 
         assert_eq!(move_tab(&mut tabs, Terminal(2), Settings), Some(1));
         assert_eq!(tabs, [Terminal(1), Terminal(2), Settings]);
+    }
+
+    #[test]
+    fn tab_drop_detaches_only_past_the_strip_margin() {
+        let start = point(px(100.0), px(20.0));
+        let top = size(px(800.0), px(40.0));
+        assert!(!drop_outside_tab_strip(start, point(px(640.0), px(20.0)), top));
+        assert!(!drop_outside_tab_strip(start, point(px(100.0), px(49.0)), top));
+        assert!(drop_outside_tab_strip(start, point(px(100.0), px(80.0)), top));
+        assert!(drop_outside_tab_strip(start, point(px(-40.0), px(20.0)), top));
+
+        let start = point(px(20.0), px(60.0));
+        let sidebar = size(px(52.0), px(600.0));
+        assert!(!drop_outside_tab_strip(start, point(px(20.0), px(400.0)), sidebar));
+        assert!(drop_outside_tab_strip(start, point(px(100.0), px(60.0)), sidebar));
     }
 
     #[test]

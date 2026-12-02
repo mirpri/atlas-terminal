@@ -1,15 +1,21 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, relative, rgba, ClickEvent, Context, ElementId, FontWeight,
-    IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, Rgba,
+    ClickEvent, Context, ElementId, IntoElement, MouseButton, MouseDownEvent, Rgba, div, px,
+    relative, rgba,
 };
 use crate::icons;
 use crate::motion::Motion;
 use crate::theme::Theme;
 use crate::ui::overlay::caption_spacer;
 use super::AtlasView;
+use super::tab_bar::{
+    CHROME_BUTTON_GAP, CHROME_BUTTON_SIZE, TAB_CLOSE_SIZE, TAB_HEIGHT, TAB_ICON_SIZE, TAB_RADIUS,
+    TOP_BAR_HEIGHT, chrome_button, tab_close_button, tab_label,
+};
 
-pub(super) const COMPACT_WIDTH: f32 = 52.0;
+const COMPACT_BUTTON_WIDTH: f32 = 26.0;
+const COMPACT_HEADER_PADDING: f32 = 2.0;
+pub(super) const COMPACT_WIDTH: f32 = (COMPACT_BUTTON_WIDTH + COMPACT_HEADER_PADDING) * 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarMode {
@@ -26,14 +32,12 @@ impl AtlasView {
         is_translucent: bool,
         chrome_bg: Rgba,
         sheet_bg: Rgba,
-        zoomed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tb = theme.clone();
         let current_w = self.sidebar_current_width;
         let sb_width = current_w.round().max(0.0);
 
-        let _ = is_translucent;
         let sidebar_bg = chrome_bg;
 
         let chrome_ink = if is_translucent {
@@ -43,59 +47,46 @@ impl AtlasView {
         };
 
         let is_compact = sb_width < 100.0;
-        let tab_height = px(32.0);
+        let tab_height = px(TAB_HEIGHT);
         let tab_gap = px(3.0);
         let tab_list_padding = px(6.0);
         let resize_handle_width = px(5.0);
-        let can_drag_window = !self.profile_menu
-            && !self.palette_open
-            && !self.rename_open
-            && self.pending_close_tab.is_none()
-            && !self.pending_close_window;
+        let can_drag_window = self.can_drag_window();
 
-        let header_button = |id: &'static str, glyph, size| {
-            div()
-                .id(id)
-                .flex_none()
-                .w(px(24.0))
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.0))
-                .hover(move |style| style.bg(tb.card_hover))
-                .active(|style| style.opacity(0.75))
-                .cursor_pointer()
-                .child(icons::icon(glyph).size(px(size)).text_color(chrome_ink))
+        let (button_width, header_left, header_right, header_gap) = if is_compact {
+            (COMPACT_BUTTON_WIDTH, COMPACT_HEADER_PADDING, COMPACT_HEADER_PADDING, 0.0)
+        } else {
+            (CHROME_BUTTON_SIZE, 3.0, 8.0, CHROME_BUTTON_GAP)
         };
-        let cycle = header_button("sidebar-cycle", icons::SIDEBAR_LEFT, 15.0)
+        let cycle = chrome_button("sidebar-cycle".into(), button_width, theme)
+            .child(
+                icons::icon(icons::SIDEBAR_LEFT)
+                    .size(px(TAB_ICON_SIZE))
+                    .text_color(tb.chrome_fg_active),
+            )
             .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                 view.cycle_sidebar_mode(cx);
             }));
-        let new_tab = header_button("sidebar-new-tab", icons::PLUS, 14.0)
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                let profile = view.get_default_profile();
-                view.new_tab(profile, cx);
-                window.focus(&view.focus);
-            }));
-        let menu_bg = if self.profile_menu { tb.card_hover } else { rgba(0x00000000) };
-        let new_tab = new_tab.when(is_compact, |button| {
-            button.bg(menu_bg).on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|view, _: &MouseDownEvent, _window, cx| {
-                    view.toggle_profile_menu(cx);
-                }),
-            )
-        });
+        let new_tab = self.new_tab_button("sidebar-new-tab".into(), theme, cx)
+            .when(is_compact, |button| {
+                button
+                    .w(px(button_width))
+                    .when(self.profile_menu, |button| button.bg(tb.card_hover))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, _: &MouseDownEvent, _window, cx| {
+                            view.toggle_profile_menu(cx);
+                        }),
+                    )
+            });
         let header = div()
             .flex_none()
-            .h(px(if zoomed { 36.0 } else { 32.0 }))
-            .pt(px(if zoomed { 4.0 } else { 0.0 }))
-            .pl(px(2.0))
-            .pr(px(if is_compact { 2.0 } else { 6.0 }))
+            .h(px(TOP_BAR_HEIGHT))
+            .pl(px(header_left))
+            .pr(px(header_right))
             .flex()
             .items_center()
-            .gap(px(if is_compact { 0.0 } else { 2.0 }))
+            .gap(px(header_gap))
             .child(cycle)
             .when(!is_compact, |row| {
                 row.child(div().flex_1().h_full().flex().when(can_drag_window, |spacer| {
@@ -104,21 +95,10 @@ impl AtlasView {
             })
             .child(new_tab)
             .when(!is_compact, |row| {
-                row.child(
-                    header_button("sidebar-profile-menu", icons::CHEVRON_DOWN, 12.0)
-                        .bg(menu_bg)
-                        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                            view.toggle_profile_menu(cx);
-                            window.focus(&view.focus);
-                        })),
-                )
+                row.child(self.profile_menu_button("sidebar-profile-menu".into(), theme, cx))
             });
 
-        // =========================================================================
-        // 1. COMPACT MODE (Icon Rail — 52px slim dock)
-        // =========================================================================
         if is_compact {
-            // Icon tiles stack
             let mut tab_list = div()
                 .id(ElementId::named_usize("sidebar-compact-tab-list", 0))
                 .flex_1()
@@ -127,7 +107,7 @@ impl AtlasView {
                 .flex()
                 .flex_col()
                 .gap(tab_gap)
-                .pl(px(8.0))
+                .pl(px(6.0))
                 .pb(tab_list_padding)
                 .overflow_y_scroll()
                 .track_scroll(&self.sidebar_scroll_handle);
@@ -154,11 +134,11 @@ impl AtlasView {
                     .w(relative(1.0))
                     .h(tab_height)
                     .flex_none()
-                    .pr(px(8.0))
+                    .pr(px(6.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_l(px(8.0))
+                    .rounded_l(px(TAB_RADIUS))
                     .bg(card_bg)
                     .cursor_pointer()
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
@@ -171,6 +151,13 @@ impl AtlasView {
                     }
                     tile = tile
                         .active(|s| s.opacity(0.82))
+                        .when(self.tab_is_dragging && self.tab_drag_origin == Some(key), |tile| tile.cursor_grabbing())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &MouseDownEvent, _window, _cx| {
+                                view.begin_tab_drag(key, event);
+                            }),
+                        )
                         .on_mouse_down(
                             MouseButton::Middle,
                             cx.listener(move |view, _: &MouseDownEvent, window, cx| {
@@ -179,45 +166,30 @@ impl AtlasView {
                             }),
                         )
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                            view.select_tab(key, window, cx);
+                            if !view.tab_is_dragging {
+                                view.select_tab(key, window, cx);
+                            }
                         }));
                 }
 
                 tile = tile.child(
-                    icons::icon(icon).size(px(16.0)).text_color(icon_color),
+                    icons::icon(icon).size(px(TAB_ICON_SIZE)).text_color(icon_color),
                 );
 
-                // Quick close button badge on hover
                 if is_hovered && !motion.closing {
                     tile = tile.child(
-                        div()
-                            .id(ElementId::named_usize("sidebar-compact-close-btn", key.element_index()))
-                            .absolute()
-                            .top(px(2.0))
-                            .right(px(4.0))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(tb.elevated_bg)
-                            .border_1()
-                            .border_color(tb.elevated_border)
-                            .shadow_sm()
-                            .hover(move |s| s.bg(tb.card_hover))
-                            .active(|s| s.opacity(0.75))
-                            .cursor_pointer()
-                            .child(
-                                icons::icon(icons::CLOSE)
-                                    .size(px(9.0))
-                                    .text_color(tb.chrome_fg_active),
-                            )
-                            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                view.close_workspace_tab(key, cx);
-                                view.focus_main(window);
-                            })),
+                        tab_close_button(
+                            ElementId::named_usize("sidebar-compact-close-btn", key.element_index()),
+                            theme,
+                        )
+                        .absolute()
+                        .top(px((TAB_HEIGHT - TAB_CLOSE_SIZE) / 2.0))
+                        .right(px(2.0))
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            view.close_workspace_tab(key, cx);
+                            view.focus_main(window);
+                        })),
                     );
                 }
 
@@ -244,9 +216,6 @@ impl AtlasView {
                 .child(tab_list.when(can_drag_window, |list| list.child(caption_spacer(3))));
         }
 
-        // =========================================================================
-        // 2. EXPANDED MODE (Full Workspace Sidebar with Titles and Resize Handle)
-        // =========================================================================
         let mut tab_list = div()
             .id(ElementId::named_usize("sidebar-tab-list", 0))
             .flex_1()
@@ -302,12 +271,12 @@ impl AtlasView {
                 .w(relative(1.0))
                 .flex_none()
                 .pl(px(10.0))
-                .pr(px(8.0))
+                .pr(px(10.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded_l(px(8.0))
+                .rounded_l(px(TAB_RADIUS))
                 .bg(pill_bg)
                 .text_color(pill_fg)
                 .cursor_pointer();
@@ -336,20 +305,7 @@ impl AtlasView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &MouseDownEvent, _window, _cx| {
-                            view.tab_drag_candidate = Some((key, f32::from(event.position.x), f32::from(event.position.y)));
-                            view.tab_is_dragging = false;
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|view, _: &MouseUpEvent, _window, cx| {
-                            let had_drag = view.tab_drag_candidate.is_some() || view.tab_is_dragging || view.tab_drag_origin.is_some();
-                            view.tab_drag_candidate = None;
-                            view.tab_is_dragging = false;
-                            view.tab_drag_origin = None;
-                            if had_drag {
-                                cx.notify();
-                            }
+                            view.begin_tab_drag(key, event);
                         }),
                     )
                     .on_mouse_down(
@@ -369,39 +325,28 @@ impl AtlasView {
             tab_row = tab_row
                 .child(
                     div()
-                        .text_color(pill_icon)
-                        .child(icons::icon(icon).size(px(15.0)).text_color(pill_icon)),
+                        .flex_none()
+                        .child(icons::icon(icon).size(px(TAB_ICON_SIZE)).text_color(pill_icon)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::NORMAL)
-                        .truncate()
-                        .child(label),
-                );
+                .child(tab_label(label));
 
             if !motion.closing {
-                let close_alpha = if active { motion.close_hover_progress.clamp(0.6, 1.0) } else { motion.close_hover_progress.clamp(0.0, 1.0) };
+                let close_alpha = if active {
+                    motion.close_hover_progress.clamp(0.6, 1.0)
+                } else {
+                    motion.close_hover_progress.clamp(0.0, 1.0)
+                };
                 tab_row = tab_row.child(
-                    div()
-                        .id(ElementId::named_usize("sidebar-tab-close", key.element_index()))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .opacity(close_alpha)
-                        .hover(move |s| s.bg(tb.card_hover))
-                        .active(|s| s.opacity(0.75))
-                        .child(icons::icon(icons::CLOSE).size(px(11.0)).text_color(tb.faint_fg))
-                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            view.close_workspace_tab(key, cx);
-                            view.focus_main(window);
-                        })),
+                    tab_close_button(
+                        ElementId::named_usize("sidebar-tab-close", key.element_index()),
+                        theme,
+                    )
+                    .opacity(close_alpha)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.close_workspace_tab(key, cx);
+                        view.focus_main(window);
+                    })),
                 );
             }
 

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, ElementId, FontWeight,
-    MouseButton, MouseDownEvent, MouseUpEvent, Rgba,
+    ClickEvent, Context, Div, ElementId, FontWeight,
+    MouseButton, MouseDownEvent, Rgba, Stateful,
     div, px, relative, rgb, rgba,
 };
 
@@ -21,11 +21,61 @@ use crate::ui::overlay::{
 };
 use super::AtlasView;
 
-pub(super) const TOP_BAR_HEIGHT: f32 = 40.0;
+pub(crate) const TOP_BAR_HEIGHT: f32 = 40.0;
+pub(super) const TAB_HEIGHT: f32 = TOP_BAR_HEIGHT - 6.0;
+pub(super) const TAB_RADIUS: f32 = 8.0;
+pub(super) const TAB_ICON_SIZE: f32 = 16.0;
+pub(super) const TAB_CLOSE_SIZE: f32 = 18.0;
+pub(super) const CHROME_BUTTON_SIZE: f32 = 28.0;
+pub(super) const CHROME_BUTTON_GAP: f32 = 2.0;
 const WINDOW_CONTROL_WIDTH: f32 = 44.0;
 pub(super) const WINDOW_CONTROLS_WIDTH: f32 = 3.0 * WINDOW_CONTROL_WIDTH;
 const BORDERLESS_TOP_BAR_TIMEOUT: Duration = Duration::from_millis(1000);
 const BORDERLESS_TOP_BAR_SLIDE: Duration = Duration::from_millis(50);
+
+pub(super) fn chrome_button(id: ElementId, width: f32, theme: &Theme) -> Stateful<Div> {
+    let hover = theme.card_hover;
+    div()
+        .id(id)
+        .w(px(width))
+        .h(px(CHROME_BUTTON_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .hover(move |style| style.bg(hover))
+        .active(|style| style.opacity(0.75))
+        .cursor_pointer()
+}
+
+pub(super) fn tab_label(label: impl IntoElement) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::NORMAL)
+        .truncate()
+        .child(label)
+}
+
+pub(super) fn tab_close_button(id: ElementId, theme: &Theme) -> Stateful<Div> {
+    let hover = theme.card_hover;
+    div()
+        .id(id)
+        .size(px(TAB_CLOSE_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .hover(move |style| style.bg(hover))
+        .active(|style| style.opacity(0.75))
+        .child(
+            icons::icon(icons::CLOSE)
+                .size(px(11.0))
+                .text_color(theme.faint_fg),
+        )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BorderlessTopBar {
@@ -89,6 +139,61 @@ impl BorderlessTopBar {
 }
 
 impl AtlasView {
+    pub(super) fn new_tab_button(
+        &self,
+        id: ElementId,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ink = if self.hover_mark == Some(HOVER_MARK_CAPSULE_PLUS) {
+            theme.fg
+        } else {
+            theme.chrome_fg_active
+        };
+        chrome_button(id, CHROME_BUTTON_SIZE, theme)
+            .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
+                set_hover_mark(view, HOVER_MARK_CAPSULE_PLUS, *hovered, cx);
+            }))
+            .child(icons::icon(icons::PLUS).size(px(15.5)).text_color(ink))
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                let profile = view.get_default_profile();
+                view.new_tab(profile, cx);
+                window.focus(&view.focus);
+            }))
+    }
+
+    pub(super) fn profile_menu_button(
+        &self,
+        id: ElementId,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let open = self.profile_menu;
+        let ink = if open || self.hover_mark == Some(HOVER_MARK_CAPSULE_CHEVRON) {
+            theme.fg
+        } else {
+            theme.chrome_fg_active
+        };
+        chrome_button(id, 22.0, theme)
+            .when(open, |button| button.bg(theme.card_hover))
+            .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
+                set_hover_mark(view, HOVER_MARK_CAPSULE_CHEVRON, *hovered, cx);
+            }))
+            .child(icons::icon(icons::CHEVRON_DOWN).size(px(13.5)).text_color(ink))
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                view.toggle_profile_menu(cx);
+                window.focus(&view.focus);
+            }))
+    }
+
+    pub(super) fn can_drag_window(&self) -> bool {
+        !self.profile_menu
+            && !self.palette_open
+            && !self.rename_open
+            && self.pending_close_tab.is_none()
+            && !self.pending_close_window
+    }
+
     pub(crate) fn render_top_bar(
         &self,
         theme: &Theme,
@@ -106,113 +211,40 @@ impl AtlasView {
         // since WM_NCCALCSIZE already pins the maximized client rect to rc_work.
         let bar_h = px(TOP_BAR_HEIGHT);
         let bar_pt = px(0.0);
-        let bar_pl = px(10.0);
+        let can_drag_window = self.can_drag_window();
+        let drag_spacer = |width, slot| {
+            div()
+                .w(width)
+                .h(bar_h)
+                .flex_none()
+                .when(can_drag_window, |spacer| spacer.child(caption_spacer(slot)))
+        };
 
         let mut bar = div()
             .flex()
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
             .w(relative(1.0))
             .h(bar_h)
             .pt(bar_pt)
-            .pl(bar_pl)
             .relative()
             .bg(chrome_bg);
 
-        // Left Anchor: Unified Split Capsule ( + │ ▾ )
-        let is_menu_open = self.profile_menu;
-        let capsule_bg = tb.elevated_bg;
-        let capsule_border = if is_menu_open { tb.accent } else { tb.elevated_border };
-
-        let plus_hovered = self.hover_mark == Some(HOVER_MARK_CAPSULE_PLUS);
-        let chevron_hovered = self.hover_mark == Some(HOVER_MARK_CAPSULE_CHEVRON);
-
-        let plus_ink = if plus_hovered {
-            tb.fg
-        } else {
-            tb.chrome_fg_active
-        };
-
-        let chevron_ink = if is_menu_open || chevron_hovered {
-            tb.fg
-        } else {
-            tb.chrome_fg_active
-        };
-
-        let plus_btn = div()
-            .id(ElementId::named_usize("capsule-plus", 0))
-            .w(px(28.0))
-            .h(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .hover(move |s| s.bg(tb.card_hover))
-            .active(move |s| s.opacity(0.75))
-            .cursor_pointer()
-            .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
-                set_hover_mark(view, HOVER_MARK_CAPSULE_PLUS, *hovered, cx);
-            }))
-            .child(
-                icons::icon(icons::PLUS)
-                    .size(px(15.5))
-                    .text_color(plus_ink),
-            )
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                let prof = view.get_default_profile();
-                view.new_tab(prof, cx);
-                window.focus(&view.focus);
-            }));
-
-        let chevron_btn = div()
-            .id(ElementId::named_usize("capsule-chevron", 0))
-            .w(px(22.0))
-            .h(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .bg(if is_menu_open { tb.card_hover } else { rgba(0x00000000) })
-            .hover(move |s| s.bg(tb.card_hover))
-            .active(move |s| s.opacity(0.75))
-            .cursor_pointer()
-            .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
-                set_hover_mark(view, HOVER_MARK_CAPSULE_CHEVRON, *hovered, cx);
-            }))
-            .child(
-                icons::icon(icons::CHEVRON_DOWN)
-                    .size(px(13.5))
-                    .text_color(chevron_ink),
-            )
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                view.toggle_profile_menu(cx);
-                window.focus(&view.focus);
-            }));
-
         let capsule = div()
             .id(ElementId::named_usize("topbar-launch-capsule", 0))
-            .h(px(28.0))
+            .h(px(CHROME_BUTTON_SIZE))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(2.0))
-            .child(plus_btn)
-            .child(chevron_btn);
+            .gap(px(CHROME_BUTTON_GAP))
+            .child(self.new_tab_button(ElementId::named_usize("capsule-plus", 0), theme, cx))
+            .child(self.profile_menu_button(ElementId::named_usize("capsule-chevron", 0), theme, cx));
 
-        if let Some(tab) = self.tabs.get(self.active) {
-            let label = tab.title();
-            let win_title = if label == "Terminal" || label.is_empty() {
-                "Atlas+".to_string()
-            } else {
-                format!("{label} — Atlas+")
-            };
-            crate::rounded_corners::set_window_title(&win_title);
-        }
-
-        bar = bar.child(capsule);
-        bar = bar.child(div().w(px(6.0)).flex_none());
+        bar = bar
+            .child(drag_spacer(px(10.0), 4))
+            .child(capsule)
+            .child(drag_spacer(px(18.0), 5));
 
         let mut tabs_tray = div()
             .id(ElementId::named_usize("topbar-tabs-tray", 0))
@@ -226,7 +258,7 @@ impl AtlasView {
             .overflow_x_scroll()
             .track_scroll(&self.tab_bar_scroll_handle);
 
-        let tab_h = bar_h - bar_pt - px(6.0);
+        let tab_h = px(TAB_HEIGHT);
         let active_tab_bg = if sheet_bg.a < 0.999 {
             let sheet_lum = 0.2126 * sheet_bg.r + 0.7152 * sheet_bg.g + 0.0722 * sheet_bg.b;
             let chrome_lum = 0.2126 * chrome_bg.r + 0.7152 * chrome_bg.g + 0.0722 * chrome_bg.b;
@@ -254,14 +286,6 @@ impl AtlasView {
             let key = tab.key();
             let active = selected_tab == Some(key);
             let label = tab.label();
-            if active {
-                let win_title = if label == "Terminal" || label.is_empty() {
-                    "Atlas Terminal".to_string()
-                } else {
-                    format!("{label} — Atlas Terminal")
-                };
-                crate::rounded_corners::set_window_title(&win_title);
-            }
             let icon = tab.icon();
             let motion = tab.motion();
             let (pill_bg, pill_border, pill_fg, pill_icon) = pill_colors(active);
@@ -302,7 +326,7 @@ impl AtlasView {
                 .opacity(opacity)
                 .overflow_hidden()
                 .flex_shrink()
-                .rounded_t(px(8.0))
+                .rounded_t(px(TAB_RADIUS))
                 .bg(if is_dragged { tb.elevated_bg } else { pill_bg })
                 .text_color(pill_fg);
 
@@ -330,20 +354,7 @@ impl AtlasView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &MouseDownEvent, _window, _cx| {
-                            view.tab_drag_candidate = Some((key, f32::from(event.position.x), f32::from(event.position.y)));
-                            view.tab_is_dragging = false;
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|view, _: &MouseUpEvent, _window, cx| {
-                            let had_drag = view.tab_drag_candidate.is_some() || view.tab_is_dragging || view.tab_drag_origin.is_some();
-                            view.tab_drag_candidate = None;
-                            view.tab_is_dragging = false;
-                            view.tab_drag_origin = None;
-                            if had_drag {
-                                cx.notify();
-                            }
+                            view.begin_tab_drag(key, event);
                         }),
                     )
                     .on_mouse_down(
@@ -365,17 +376,9 @@ impl AtlasView {
                     div()
                         .flex_none()
                         .text_color(pill_icon)
-                        .child(icons::icon(icon).size(px(16.0)).text_color(pill_icon)),
+                        .child(icons::icon(icon).size(px(TAB_ICON_SIZE)).text_color(pill_icon)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::NORMAL)
-                        .truncate()
-                        .child(label),
-                );
+                .child(tab_label(label));
 
             let close_alpha = if active {
                 motion.close_hover_progress.clamp(0.6, 1.0)
@@ -384,27 +387,15 @@ impl AtlasView {
             };
             if !motion.closing {
                 pill = pill.child(
-                    div()
-                        .id(ElementId::named_usize("tab-close", key.element_index()))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .opacity(close_alpha)
-                        .hover(move |style| style.bg(tb.card_hover))
-                        .active(move |style| style.opacity(0.75))
-                        .child(
-                            icons::icon(icons::CLOSE)
-                                .size(px(11.0))
-                                .text_color(tb.faint_fg),
-                        )
-                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                            view.close_workspace_tab(key, cx);
-                            view.focus_main(window);
-                        })),
+                    tab_close_button(
+                        ElementId::named_usize("tab-close", key.element_index()),
+                        theme,
+                    )
+                    .opacity(close_alpha)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        view.close_workspace_tab(key, cx);
+                        view.focus_main(window);
+                    })),
                 );
             }
 
@@ -535,18 +526,12 @@ impl AtlasView {
             prev_active = is_active;
             tabs_tray = tabs_tray.child(element);
         }
-        tabs_tray = tabs_tray.child(caption_spacer(0));
+        tabs_tray = tabs_tray.when(can_drag_window, |tray| tray.child(caption_spacer(0)));
         bar = bar.child(tabs_tray);
 
         // Dedicated guaranteed drag spacer: ensures the window remains draggable even
         // when many tabs are open.
-        bar = bar.child(
-            div()
-                .w(px(24.0))
-                .h(bar_h)
-                .flex_none()
-                .child(caption_spacer(1)),
-        );
+        bar = bar.child(drag_spacer(px(36.0), 1));
 
         let resting_btn_bg = if is_dark_theme { tb.card_hover } else { tb.elevated_bg };
         let resting_btn_border = if is_dark_theme { tb.hairline } else { tb.elevated_border };
@@ -695,8 +680,8 @@ impl AtlasView {
                     set_hover_mark(view, hover_id, *hovered, cx);
                 }))
                 .child(icons::window_control(icon_path, btn_fg))
-                .on_click(cx.listener(move |_view, _: &ClickEvent, _window, cx| {
-                    crate::rounded_corners::window_button(index);
+                .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
+                    view.native.window_button(index);
                     cx.notify();
                 }));
             row = row.child(ctrl);
