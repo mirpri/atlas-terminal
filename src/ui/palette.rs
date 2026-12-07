@@ -7,7 +7,7 @@ use gpui::prelude::*;
 use serde::{Deserialize, Serialize};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement,
-    Keystroke, MouseButton, MouseDownEvent, Pixels, Size, Window, div, px, relative,
+    Keystroke, MouseButton, MouseDownEvent, Window, div, px, relative,
 };
 
 use crate::discovery::LauncherKind;
@@ -364,10 +364,8 @@ impl AtlasView {
         self.palette_closing = false;
         self.palette_category = PaletteCategory::All;
         self.palette_category_menu_open = false;
-        self.palette_query.clear();
-        self.palette_index = 0;
-        self.palette_anim_index = 0.0;
-        self.palette_scroll_handle.set_offset(gpui::Point::default());
+        self.palette_query.set(String::new());
+        self.reset_palette_selection();
         self.profile_menu = false;
         window.focus(&self.palette_focus);
         cx.notify();
@@ -381,6 +379,7 @@ impl AtlasView {
         }
         self.palette_closing = true;
         self.palette_category_menu_open = false;
+        self.palette_query.cancel_composition();
 
         self.focus_main(window);
         cx.notify();
@@ -552,7 +551,7 @@ impl AtlasView {
             });
         }
 
-        let query = self.palette_query.trim().to_ascii_lowercase();
+        let query = self.palette_query.text().trim().to_ascii_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
         all_items.retain(|item| {
             if self.palette_category != PaletteCategory::All && item.category != self.palette_category {
@@ -577,7 +576,7 @@ impl AtlasView {
         cx: &mut Context<Self>,
     ) {
         match ks.key.as_str() {
-            "escape" => {
+            "escape" | "esc" => {
                 if self.palette_category_menu_open {
                     self.palette_category_menu_open = false;
                     cx.notify();
@@ -595,12 +594,10 @@ impl AtlasView {
                     self.palette_category = if ks.modifiers.shift { PaletteCategory::Shells } else { PaletteCategory::All };
                 }
                 self.palette_category_menu_open = false;
-                self.palette_index = 0;
-                self.palette_anim_index = 0.0;
-                self.palette_scroll_handle.set_offset(gpui::Point::default());
+                self.reset_palette_selection();
                 cx.notify();
             }
-            "enter" => {
+            "enter" | "return" => {
                 let matches = self.palette_matches();
                 let index = self.palette_index.min(matches.len().saturating_sub(1));
                 match matches.get(index).cloned() {
@@ -620,44 +617,20 @@ impl AtlasView {
                 cx.notify();
             }
             "backspace" => {
-                if self.palette_query.pop().is_some() {
-                    self.palette_index = 0;
-                    self.palette_anim_index = 0.0;
-                    self.palette_scroll_handle.set_offset(gpui::Point::default());
+                if self.palette_query.backspace() {
+                    self.reset_palette_selection();
                 }
                 cx.notify();
             }
-            _ => {
-                if !ks.modifiers.control && !ks.modifiers.alt {
-                    // The space bar arrives without `key_char` (gpui treats
-                    // it as an immutable key), so type it by hand.
-                    let raw_typed: String = if ks.key == "space" {
-                        " ".to_string()
-                    } else if let Some(text) = ks.key_char.as_deref() {
-                        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-                        if !filtered.is_empty() {
-                            filtered
-                        } else if ks.key.chars().count() == 1 && !ks.key.chars().next().unwrap().is_control() {
-                            ks.key.clone()
-                        } else {
-                            String::new()
-                        }
-                    } else if ks.key.chars().count() == 1 && !ks.key.chars().next().unwrap().is_control() {
-                        ks.key.clone()
-                    } else {
-                        String::new()
-                    };
-                    let typed = crate::keymap::adjust_for_caps_lock(&raw_typed, ks.modifiers.shift);
-                    if !typed.is_empty() {
-                        self.palette_query.push_str(&typed);
-                        self.palette_index = 0;
-                        self.palette_anim_index = 0.0;
-                        self.palette_scroll_handle.set_offset(gpui::Point::default());
-                        cx.notify();
-                    }
-                }
-            }
+            _ => return,
         }
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn reset_palette_selection(&mut self) {
+        self.palette_index = 0;
+        self.palette_anim_index = 0.0;
+        self.palette_scroll_handle.set_offset(gpui::Point::default());
     }
 
     pub(crate) fn palette_theme_preview(&self, items: &[PaletteItem]) -> Option<Theme> {
@@ -929,9 +902,10 @@ impl AtlasView {
         &self,
         matches: Vec<PaletteItem>,
         theme: &Theme,
-        viewport: Size<Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let viewport = window.viewport_size();
         let top = px((f32::from(viewport.height) * 0.13).clamp(18.0, 52.0));
         let panel_max_height = (viewport.height - top - px(8.0)).max(px(0.0));
         let input_height = px(42.0);
@@ -944,7 +918,7 @@ impl AtlasView {
         let closing = self.palette_closing;
         let active_cat = self.palette_category;
         let cat_menu_open = self.palette_category_menu_open;
-        let has_query = !self.palette_query.is_empty();
+        let has_query = !self.palette_query.text().is_empty();
 
         let cat_btn = div()
             .id(ElementId::named_usize("palette-category-btn", 0))
@@ -974,38 +948,22 @@ impl AtlasView {
                 cx.notify();
             }));
 
+        let input = self.palette_query.render(
+            if narrow { "Search…" } else { active_cat.placeholder() },
+            theme,
+            &self.palette_focus,
+            crate::view::input::QueryTarget::Palette,
+            self.palette_focus.is_focused(window) && window.is_window_active() && self.cursor_on,
+            cx,
+        );
         let text_row = div()
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(3.0))
             .flex_1()
             .min_w(px(0.0))
             .text_size(px(15.0))
-            .line_height(px(20.0));
-        let caret = div()
-            .flex_none()
-            .w(px(1.0))
-            .h(px(17.0))
-            .rounded_full()
-            .bg(theme.accent)
-            .opacity(if self.cursor_on { 1.0 } else { 0.0 });
-        let text = div()
-            .min_w(px(0.0))
-            .truncate()
-            .text_color(if has_query { theme.chrome_fg_active } else { theme.chrome_fg })
-            .child(if has_query {
-                self.palette_query.clone()
-            } else if narrow {
-                "Search…".to_owned()
-            } else {
-                active_cat.placeholder().to_owned()
-            });
-        let text_row = if has_query {
-            text_row.child(text).child(caret)
-        } else {
-            text_row.child(caret).child(text)
-        };
+            .line_height(px(20.0))
+            .child(input);
 
         let clear_btn = has_query.then(|| {
             div()
@@ -1021,10 +979,8 @@ impl AtlasView {
                 .child(icons::icon(icons::CLOSE).size(px(12.0)).text_color(theme.faint_fg))
                 .on_mouse_down(MouseButton::Left, cx.listener(|view, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    view.palette_query.clear();
-                    view.palette_index = 0;
-                    view.palette_anim_index = 0.0;
-                    view.palette_scroll_handle.set_offset(gpui::Point::default());
+                    view.palette_query.set(String::new());
+                    view.reset_palette_selection();
                     window.focus(&view.palette_focus);
                     cx.notify();
                 }))
@@ -1040,7 +996,7 @@ impl AtlasView {
             .px(px(MENU_PADDING + MENU_ROW_INSET))
             .when(!narrow, |row| row.child(menu_icon(icons::SEARCH, theme)))
             .child(text_row)
-            .when_some(clear_btn, |row, button| row.child(button))
+            .child(div().flex_none().w(px(22.0)).children(clear_btn))
             .child(cat_btn);
 
         let mut list = div()
@@ -1144,9 +1100,7 @@ impl AtlasView {
                         cx.stop_propagation();
                         view.palette_category = cat;
                         view.palette_category_menu_open = false;
-                        view.palette_index = 0;
-                        view.palette_anim_index = 0.0;
-                        view.palette_scroll_handle.set_offset(gpui::Point::default());
+                        view.reset_palette_selection();
                         window.focus(&view.palette_focus);
                         cx.notify();
                     }));

@@ -6,8 +6,8 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use gpui::{
     div, px, relative, rgba, Animation, AnimationExt, AnyElement, ClipboardItem,
-    Context, ElementId, ExternalPaths, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Rgba,
+    Context, Edges, ElementId, ExternalPaths, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Rgba,
     ScrollWheelEvent, Styled,
 };
 use crate::terminal::TerminalElement;
@@ -18,11 +18,9 @@ use crate::view::AtlasView;
 use crate::workspace::Tab;
 
 impl AtlasView {
-    /// Render the terminal workspace according to the Hyprland binary tiling tree.
     pub(crate) fn render_tiled_workspace(
         &self,
         tab: &Tab,
-        tab_ix: usize,
         theme: &Theme,
         is_translucent: bool,
         active_bg: Rgba,
@@ -38,11 +36,10 @@ impl AtlasView {
                 .child(self.render_single_pane(
                     tab.active_pane,
                     tab,
-                    tab_ix,
                     theme,
                     is_translucent,
                     active_bg,
-                    false,
+                    None,
                     cx,
                 ))
                 .into_any_element()
@@ -56,11 +53,10 @@ impl AtlasView {
                 .child(self.render_single_pane(
                     0,
                     tab,
-                    tab_ix,
                     theme,
                     is_translucent,
                     active_bg,
-                    false,
+                    None,
                     cx,
                 ))
                 .into_any_element()
@@ -76,7 +72,7 @@ impl AtlasView {
                 .child(self.render_tile_node(
                     &tab.tile_tree.root,
                     tab,
-                    tab_ix,
+                    Edges::all(px(gap / 2.0)),
                     theme,
                     is_translucent,
                     active_bg,
@@ -93,7 +89,7 @@ impl AtlasView {
         &self,
         node: &TileNode,
         tab: &Tab,
-        tab_ix: usize,
+        frame_outset: Edges<Pixels>,
         theme: &Theme,
         is_translucent: bool,
         active_bg: Rgba,
@@ -107,11 +103,10 @@ impl AtlasView {
                     self.render_single_pane(
                         *pane_ix,
                         tab,
-                        tab_ix,
                         theme,
                         is_translucent,
                         active_bg,
-                        true,
+                        Some(frame_outset),
                         cx,
                     )
                 } else {
@@ -128,30 +123,21 @@ impl AtlasView {
                 let split_id = *id;
                 let split_axis = *axis;
                 let split_ratio = *ratio;
-                let tb_divider = theme.clone();
-
-                let gap = self.app_settings.tiling_gap.clamp(0.0, 16.0);
-                let div_size = gap.max(2.0);
+                let gap = px(self.app_settings.tiling_gap.clamp(0.0, 16.0));
+                let divider_width = gap.max(px(8.0));
+                // Each adjacent frame contributes one outer margin (half the configured gap).
+                let inner_frame_outset = (divider_width - gap) / 2.0;
+                let divider_hover = Rgba { a: 0.15, ..theme.accent };
 
                 match split_axis {
                     SplitAxis::Columns => {
                         let divider = div()
                             .id(ElementId::named_usize("split-divider-v", split_id as usize))
-                            .w(px(8.0_f32.max(div_size)))
+                            .w(divider_width)
                             .h(relative(1.0))
                             .flex_none()
                             .cursor_col_resize()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(Rgba { a: 0.15, ..tb_divider.accent }))
-                            .child(
-                                div()
-                                    .w(px(div_size))
-                                    .h(relative(1.0))
-                                    .rounded(px(div_size * 0.5))
-                                    .bg(theme.hairline)
-                            )
+                            .hover(move |s| s.bg(divider_hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
@@ -184,7 +170,7 @@ impl AtlasView {
                                     .child(self.render_tile_node(
                                         first,
                                         tab,
-                                        tab_ix,
+                                        Edges { right: inner_frame_outset, ..frame_outset.clone() },
                                         theme,
                                         is_translucent,
                                         active_bg,
@@ -204,7 +190,7 @@ impl AtlasView {
                                     .child(self.render_tile_node(
                                         second,
                                         tab,
-                                        tab_ix,
+                                        Edges { left: inner_frame_outset, ..frame_outset },
                                         theme,
                                         is_translucent,
                                         active_bg,
@@ -218,21 +204,11 @@ impl AtlasView {
                     SplitAxis::Rows => {
                         let divider = div()
                             .id(ElementId::named_usize("split-divider-h", split_id as usize))
-                            .h(px(8.0_f32.max(div_size)))
+                            .h(divider_width)
                             .w(relative(1.0))
                             .flex_none()
                             .cursor_row_resize()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(Rgba { a: 0.15, ..tb_divider.accent }))
-                            .child(
-                                div()
-                                    .h(px(div_size))
-                                    .w(relative(1.0))
-                                    .rounded(px(div_size * 0.5))
-                                    .bg(theme.hairline)
-                            )
+                            .hover(move |s| s.bg(divider_hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
@@ -265,7 +241,7 @@ impl AtlasView {
                                     .child(self.render_tile_node(
                                         first,
                                         tab,
-                                        tab_ix,
+                                        Edges { bottom: inner_frame_outset, ..frame_outset.clone() },
                                         theme,
                                         is_translucent,
                                         active_bg,
@@ -285,7 +261,7 @@ impl AtlasView {
                                     .child(self.render_tile_node(
                                         second,
                                         tab,
-                                        tab_ix,
+                                        Edges { top: inner_frame_outset, ..frame_outset },
                                         theme,
                                         is_translucent,
                                         active_bg,
@@ -301,16 +277,14 @@ impl AtlasView {
         }
     }
 
-    /// Render a single pane card with its mini header bar, borders, and TerminalElement.
     fn render_single_pane(
         &self,
         pane_ix: usize,
         tab: &Tab,
-        _tab_ix: usize,
         theme: &Theme,
         is_translucent: bool,
         active_bg: Rgba,
-        is_tiled: bool,
+        frame_outset: Option<Edges<Pixels>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(pane) = tab.panes.get(pane_ix) else {
@@ -342,28 +316,8 @@ impl AtlasView {
             .min_h(px(0.0))
             .overflow_hidden();
 
-        if pane.pane_expansion < 0.999 {
-            cell = cell.opacity(pane.pane_expansion);
-        }
-
-        if is_tiled {
-            let gap = self.app_settings.tiling_gap.clamp(0.0, 16.0);
-            let corner = if gap <= 1.0 { px(0.0) } else { px(8.0) };
-            let border_color = crate::theme::lerp_color(theme.hairline, theme.accent, pane.focus_progress);
-            cell = cell
-                .rounded(corner)
-                .border_1()
-                .border_color(border_color)
-                .shadow_md()
-                .bg(if pane_is_tui {
-                    pane_bg
-                } else if is_translucent {
-                    rgba(0x00000000)
-                } else if is_focused_pane || is_light {
-                    theme.bg
-                } else {
-                    theme.panel_bg
-                });
+        if frame_outset.is_some() {
+            cell = cell.p(px(1.0));
         } else {
             cell = cell.bg(if pane_is_tui {
                 pane_bg
@@ -883,8 +837,9 @@ impl AtlasView {
                 .filter(|(bound, _)| Rc::ptr_eq(bound, &pane.session))
                 .map_or(0.0, |(_, motion)| motion.fractional_offset());
 
-            let typing_recent = self.cursor_last_typing.elapsed().as_millis() < 450;
-            let cursor_alpha = if !self.cursor_blink || typing_recent {
+            let cursor_alpha = if !is_focused_pane {
+                0.45
+            } else if !self.cursor_blink || self.cursor_last_typing.elapsed().as_millis() < 450 {
                 1.0
             } else {
                 0.25 + 0.75 * (self.cursor_breath_phase.sin() * 0.5 + 0.5)
@@ -945,7 +900,7 @@ impl AtlasView {
                 font: self.font.clone(),
                 font_size: tab_font,
                 line_height: self.line_height,
-                cursor_on: self.cursor_on,
+                cursor_on: !is_focused_pane || self.cursor_on,
                 cursor_override: self.cursor_style,
                 cursor_motion: pane.cursor_motion,
                 cursor_alpha,
@@ -978,8 +933,6 @@ impl AtlasView {
                 input_handler_target: if pane_ix == tab.active_pane
                     && !self.settings_open
                     && !self.about_open
-                    && !self.palette_open
-                    && !self.search_open
                     && !self.rename_open
                 {
                     Some((self.focus.clone(), cx.entity()))
@@ -987,6 +940,34 @@ impl AtlasView {
                     None
                 },
             });
+        }
+
+        if let Some(outset) = frame_outset {
+            let corner = if self.app_settings.tiling_gap <= 1.0 { px(0.0) } else { px(8.0) };
+            let border_color =
+                crate::theme::lerp_color(theme.hairline, theme.accent, pane.focus_progress);
+            let outline = div()
+                .absolute()
+                .top(-outset.top)
+                .right(-outset.right)
+                .bottom(-outset.bottom)
+                .left(-outset.left)
+                .rounded(corner)
+                .border_1()
+                .border_color(border_color);
+            cell = div()
+                .id(ElementId::named_usize("pane-frame", pane_ix))
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(cell)
+                .child(outline);
+        }
+        if pane.pane_expansion < 0.999 {
+            cell = cell.opacity(pane.pane_expansion);
         }
 
         cell.with_animation(

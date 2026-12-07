@@ -1,12 +1,14 @@
 //! Keyboard chords, mouse drag selection, coordinate hit-testing, and clipboard bridging.
 
+use std::ops::Range;
+
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    Bounds, ClipboardItem, Context, EntityInputHandler, Keystroke, Pixels, Rgba, UTF16Selection,
-    Window, px,
+    App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, InputHandler, Keystroke,
+    Pixels, Rgba, UTF16Selection, Window, px,
 };
 
 use crate::config::{
@@ -23,6 +25,7 @@ use crate::config::{
 use crate::keymap;
 use crate::session::Profile;
 use crate::theme::Theme;
+use crate::ui::query_input::QueryInput;
 use crate::url::DetectedUrl;
 use crate::workspace::{Pane, SplitAxis};
 
@@ -329,14 +332,8 @@ impl AtlasView {
             crate::url::open_url(&u);
             self.focus_main(window);
         } else {
-            self.palette_open = true;
-            self.palette_closing = false;
-            self.palette_query = "open link".to_string();
-            self.palette_index = 0;
-            self.palette_anim_index = 0.0;
-            self.profile_menu = false;
-            window.focus(&self.palette_focus);
-            cx.notify();
+            self.open_palette(window, cx);
+            self.palette_query.set("open link".into());
         }
     }
 
@@ -620,27 +617,31 @@ impl AtlasView {
             return;
         }
 
-        // When search is active, route all keystrokes exclusively to the search handler.
-        // Prevent any typed characters from leaking into the underlying shell PTY.
-        if self.search_open {
-            if modifiers.control && (key == "f" || key == "F") {
-                self.close_search(window, cx);
-                return;
+        if let Some(target) = self.focused_query(window) {
+            let chord = format_keystroke_chord(ks);
+            if modifiers.control && key.eq_ignore_ascii_case("v") && !modifiers.shift && !modifiers.alt {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.commit_query(target, None, &text, cx);
+                }
+                cx.stop_propagation();
+            } else {
+                match target {
+                    QueryTarget::Search if chord.as_deref().is_some_and(|chord| {
+                        chord == "ctrl+f" || chord == self.get_shortcut(ACTION_FIND)
+                    }) => {
+                        self.close_search(window, cx);
+                        cx.stop_propagation();
+                    }
+                    QueryTarget::Palette if chord.as_deref().is_some_and(|chord| {
+                        matches!(chord, "ctrl+k" | "ctrl+shift+p") || chord == self.get_shortcut(ACTION_PALETTE)
+                    }) => {
+                        self.close_palette(window, cx);
+                        cx.stop_propagation();
+                    }
+                    QueryTarget::Search => self.handle_search_key(ks, window, cx),
+                    QueryTarget::Palette => self.handle_palette_key(ks, window, cx),
+                }
             }
-            self.handle_search_key(ks, window, cx);
-            return;
-        }
-
-        // When palette is active, route all keystrokes exclusively to the palette handler.
-        // Prevent any typed characters from leaking into the underlying shell PTY.
-        if self.palette_open {
-            if (modifiers.control && (key == "k" || key == "K"))
-                || (modifiers.control && modifiers.shift && (key == "p" || key == "P"))
-            {
-                self.close_palette(window, cx);
-                return;
-            }
-            self.handle_palette_key(ks, window, cx);
             return;
         }
 
@@ -1297,6 +1298,131 @@ impl AtlasView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryTarget {
+    Search,
+    Palette,
+}
+
+pub(crate) struct QueryInputHandler {
+    pub view: Entity<AtlasView>,
+    pub target: QueryTarget,
+    pub caret: Bounds<Pixels>,
+}
+
+impl QueryInputHandler {
+    fn query<'a>(&self, window: &Window, cx: &'a App) -> Option<&'a QueryInput> {
+        let view = self.view.read(cx);
+        (view.focused_query(window) == Some(self.target)).then(|| view.query(self.target))
+    }
+}
+
+impl InputHandler for QueryInputHandler {
+    fn selected_text_range(&mut self, _: bool, window: &mut Window, cx: &mut App) -> Option<UTF16Selection> {
+        Some(self.query(window, cx)?.selection())
+    }
+
+    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.query(window, cx)?.marked_range()
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        Some(self.query(window, cx)?.text_for_range(range, adjusted))
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.view.update(cx, |view, cx| {
+            if view.focused_query(window) == Some(self.target) {
+                view.commit_query(self.target, range, text, cx);
+            }
+        });
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.view.update(cx, |view, cx| {
+            if view.focused_query(window) == Some(self.target) {
+                view.query_mut(self.target).mark(range, text, selection);
+                cx.notify();
+            }
+        });
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        self.replace_and_mark_text_in_range(None, "", None, window, cx);
+    }
+
+    fn bounds_for_range(&mut self, _: Range<usize>, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        self.query(window, cx).map(|_| self.caret)
+    }
+
+    fn character_index_for_point(&mut self, _: gpui::Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> {
+        None
+    }
+}
+
+impl AtlasView {
+    fn focused_query(&self, window: &Window) -> Option<QueryTarget> {
+        if self.search_open && self.search_focus.is_focused(window) {
+            Some(QueryTarget::Search)
+        } else if self.palette_open && !self.palette_closing && self.palette_focus.is_focused(window) {
+            Some(QueryTarget::Palette)
+        } else {
+            None
+        }
+    }
+
+    fn query(&self, target: QueryTarget) -> &QueryInput {
+        match target {
+            QueryTarget::Search => &self.search_query,
+            QueryTarget::Palette => &self.palette_query,
+        }
+    }
+
+    fn query_mut(&mut self, target: QueryTarget) -> &mut QueryInput {
+        match target {
+            QueryTarget::Search => &mut self.search_query,
+            QueryTarget::Palette => &mut self.palette_query,
+        }
+    }
+
+    fn commit_query(
+        &mut self,
+        target: QueryTarget,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.query_mut(target).commit(range, text) {
+            self.cursor_on = true;
+            self.cursor_last_typing = std::time::Instant::now();
+            match target {
+                QueryTarget::Search => self.perform_search(cx),
+                QueryTarget::Palette => self.reset_palette_selection(),
+            }
+        }
+        cx.notify();
+    }
+}
+
 impl EntityInputHandler for AtlasView {
     fn text_for_range(
         &mut self,
@@ -1342,12 +1468,12 @@ impl EntityInputHandler for AtlasView {
         &mut self,
         _range: Option<std::ops::Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.ime_marked_text = None;
         self.ime_marked_cursor = None;
-        if !text.is_empty() {
+        if self.focus.is_focused(window) && !text.is_empty() {
             self.dismiss_borderless_top_bar(cx);
             self.cursor_on = true;
             self.cursor_last_typing = std::time::Instant::now();
@@ -1362,10 +1488,10 @@ impl EntityInputHandler for AtlasView {
         _range: Option<std::ops::Range<usize>>,
         new_text: &str,
         new_selected_range: Option<std::ops::Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if new_text.is_empty() {
+        if new_text.is_empty() || !self.focus.is_focused(window) {
             self.ime_marked_text = None;
             self.ime_marked_cursor = None;
         } else {

@@ -12,8 +12,8 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::TermMode;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, FontWeight, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, Rgba, Window, div, px, rgb, rgba, svg,
+    AnyElement, ClickEvent, Context, ElementId, FontWeight, IntoElement, Keystroke,
+    MouseButton, Rgba, Window, div, px, rgb, svg,
 };
 
 use crate::session::{Profile, Session, SessionMsg, TerminalNotice};
@@ -1109,7 +1109,7 @@ impl AtlasView {
             self.close_rename(window, cx);
         }
         window.focus(&self.search_focus);
-        if !self.search_query.is_empty() {
+        if !self.search_query.text().is_empty() {
             self.perform_search(cx);
         }
         cx.notify();
@@ -1117,13 +1117,14 @@ impl AtlasView {
 
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
+        self.search_query.cancel_composition();
         self.search_matches.clear();
         self.focus_main(window);
         cx.notify();
     }
 
     pub fn perform_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.search_query.trim().to_lowercase();
+        let query = self.search_query.text().trim().to_lowercase();
         self.search_matches.clear();
         self.search_index = 0;
 
@@ -1274,8 +1275,8 @@ impl AtlasView {
 
     pub fn handle_search_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         match ks.key.as_str() {
-            "escape" => self.close_search(window, cx),
-            "enter" => {
+            "escape" | "esc" => self.close_search(window, cx),
+            "enter" | "return" => {
                 if ks.modifiers.shift {
                     self.prev_search_match(cx);
                 } else {
@@ -1285,35 +1286,21 @@ impl AtlasView {
             "up" => self.prev_search_match(cx),
             "down" => self.next_search_match(cx),
             "backspace" => {
-                if self.search_query.pop().is_some() {
+                if self.search_query.backspace() {
                     self.perform_search(cx);
                 }
             }
-            _ => {
-                if !ks.modifiers.control && !ks.modifiers.alt {
-                    let raw_typed: String = if ks.key == "space" {
-                        " ".to_string()
-                    } else {
-                        ks.key_char
-                            .as_deref()
-                            .map(|text| {
-                                text.chars().filter(|c| !c.is_control()).collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let typed = crate::keymap::adjust_for_caps_lock(&raw_typed, ks.modifiers.shift);
-                    if !typed.is_empty() {
-                        self.search_query.push_str(&typed);
-                        self.perform_search(cx);
-                    }
-                }
-            }
+            _ => return,
         }
+        cx.stop_propagation();
     }
 
-    pub(crate) fn search_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn search_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let width = px(358.0).min((window.viewport_size().width - px(24.0)).max(px(0.0)));
+        let show_count = width >= px(260.0);
+        let has_query = !self.search_query.text().is_empty();
         let match_count = self.search_matches.len();
-        let count_text = if self.search_query.is_empty() {
+        let count_text = if !has_query {
             String::new()
         } else if match_count == 0 {
             "No results".to_string()
@@ -1321,27 +1308,20 @@ impl AtlasView {
             format!("{} of {}", self.search_index + 1, match_count)
         };
 
-        let is_no_results = match_count == 0 && !self.search_query.is_empty();
-
-        let query_text = if self.search_query.is_empty() {
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.chrome_fg)
-                .child("Find in terminal...")
-        } else {
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.chrome_fg_active)
-                .child(self.search_query.clone())
-        };
-
-        let caret = div()
-            .w(px(1.5))
-            .h(px(14.0))
-            .bg(if self.cursor_on { theme.accent } else { rgba(0x00000000) });
+        let is_no_results = match_count == 0 && has_query;
+        let focused = self.search_focus.is_focused(window);
+        let input = self.search_query.render(
+            "Find in terminal...",
+            theme,
+            &self.search_focus,
+            super::input::QueryTarget::Search,
+            focused && window.is_window_active() && self.cursor_on,
+            cx,
+        );
 
         let prev_btn = div()
             .id(ElementId::named_usize("search-prev", 0))
+            .flex_none()
             .w(px(22.0))
             .h(px(22.0))
             .flex()
@@ -1357,6 +1337,7 @@ impl AtlasView {
 
         let next_btn = div()
             .id(ElementId::named_usize("search-next", 0))
+            .flex_none()
             .w(px(22.0))
             .h(px(22.0))
             .flex()
@@ -1372,6 +1353,7 @@ impl AtlasView {
 
         let close_btn = div()
             .id(ElementId::named_usize("search-close", 0))
+            .flex_none()
             .w(px(22.0))
             .h(px(22.0))
             .flex()
@@ -1385,11 +1367,12 @@ impl AtlasView {
             }))
             .child(svg().path(crate::icons::CLOSE).size(px(11.0)).text_color(theme.chrome_fg));
 
-        let mut row = div()
+        div()
             .id(ElementId::named_usize("search-bar-pill", 0))
             .absolute()
             .top(px(44.0))
-            .right(px(20.0))
+            .right(px(12.0))
+            .w(width)
             .h(px(34.0))
             .flex()
             .flex_row()
@@ -1402,12 +1385,18 @@ impl AtlasView {
             .px(px(8.0))
             .gap(px(6.0))
             .track_focus(&self.search_focus)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                if view.search_open {
+                    window.focus(&view.search_focus);
+                }
                 cx.stop_propagation();
-            })
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                cx.stop_propagation();
-                view.handle_search_key(&event.keystroke, window, cx);
+            }))
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| {
+                if view.search_focus.is_focused(window) {
+                    view.search_query.cancel_composition();
+                    view.focus_main(window);
+                    cx.notify();
+                }
             }))
             .child(
                 svg()
@@ -1417,33 +1406,30 @@ impl AtlasView {
             )
             .child(
                 div()
-                    .min_w(px(140.0))
-                    .max_w(px(220.0))
-                    .overflow_hidden()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
-                    .gap(px(1.0))
-                    .child(query_text)
-                    .child(caret),
-            );
-
-        if !count_text.is_empty() {
-            row = row.child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_no_results { rgb(0xE06C75) } else { theme.chrome_fg })
-                    .px(px(4.0))
-                    .child(count_text),
-            );
-        }
-
-        row = row
-            .child(div().w(px(1.0)).h(px(16.0)).bg(theme.elevated_border))
+                    .text_size(px(12.0))
+                    .child(input),
+            )
+            .when(show_count, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .w(px(72.0))
+                        .text_right()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_no_results { rgb(0xE06C75) } else { theme.chrome_fg })
+                        .child(count_text),
+                )
+            })
+            .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.elevated_border))
             .child(prev_btn)
             .child(next_btn)
-            .child(close_btn);
-
-        row.into_any_element()
+            .child(close_btn)
+            .into_any_element()
     }
 }

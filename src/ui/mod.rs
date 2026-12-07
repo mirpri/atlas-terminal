@@ -6,6 +6,7 @@ pub(crate) mod editor;
 pub mod fonts;
 pub mod overlay;
 pub mod palette;
+pub(crate) mod query_input;
 pub mod rename;
 pub mod settings;
 pub mod updater;

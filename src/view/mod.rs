@@ -143,7 +143,7 @@ pub struct AtlasView {
     pub(crate) palette_open: bool,
     pub(crate) palette_category: crate::ui::palette::PaletteCategory,
     pub(crate) palette_category_menu_open: bool,
-    pub(crate) palette_query: String,
+    pub(crate) palette_query: crate::ui::query_input::QueryInput,
     pub(crate) palette_history: Vec<crate::ui::palette::HistoryKey>,
     pub(crate) palette_index: usize,
     /// Smoothly gliding floating pill index in the command palette.
@@ -172,7 +172,7 @@ pub struct AtlasView {
     pub(crate) search_focus: FocusHandle,
     /// Find in Terminal search state.
     pub(crate) search_open: bool,
-    pub(crate) search_query: String,
+    pub(crate) search_query: crate::ui::query_input::QueryInput,
     pub(crate) search_matches: Vec<(alacritty_terminal::index::Point, alacritty_terminal::index::Point)>,
     pub(crate) search_index: usize,
     /// Fade-out flags: an overlay stays mounted while it animates away and a
@@ -425,7 +425,7 @@ impl AtlasView {
             palette_open: false,
             palette_category: crate::ui::palette::PaletteCategory::All,
             palette_category_menu_open: false,
-            palette_query: String::new(),
+            palette_query: Default::default(),
             palette_history: Vec::new(),
             palette_index: 0,
             palette_anim_index: 0.0,
@@ -443,7 +443,7 @@ impl AtlasView {
             rename_focus: cx.focus_handle(),
             search_focus: cx.focus_handle(),
             search_open: false,
-            search_query: String::new(),
+            search_query: Default::default(),
             search_matches: Vec::new(),
             search_index: 0,
             palette_closing: false,
@@ -563,6 +563,14 @@ impl AtlasView {
             InitialWorkspace::Detached(tab) => view.receive_tab(tab, None, cx),
         }
         window.focus(&view.focus);
+        cx.on_blur(&view.search_focus, window, |view, _, cx| {
+            view.search_query.cancel_composition();
+            cx.notify();
+        }).detach();
+        cx.on_blur(&view.palette_focus, window, |view, _, cx| {
+            view.palette_query.cancel_composition();
+            cx.notify();
+        }).detach();
         cx.observe_window_activation(window, |view, window, cx| {
             view.sync_terminal_focus(window);
             if !window.is_window_active() {
@@ -1490,8 +1498,9 @@ impl Render for AtlasView {
         } else if self.tabs.is_empty() {
             div().flex_1().into_any_element()
         } else {
-            // Snapshot cursor targets and update warp smear motion state for active panes
-            for pane in &mut self.tabs[index].panes {
+            // Only the focused pane animates between cursor cells.
+            let tab = &mut self.tabs[index];
+            for (pane_ix, pane) in tab.panes.iter_mut().enumerate() {
                 let (tgt_col, tgt_row) = {
                     let session = pane.session.borrow();
                     let content = session.term.renderable_content();
@@ -1501,7 +1510,9 @@ impl Render for AtlasView {
                         (content.cursor.point.line.0 + offset) as f32,
                     )
                 };
-                if pane.cursor_motion.target_pos != (tgt_col, tgt_row) {
+                if pane_ix != tab.active_pane {
+                    pane.cursor_motion.snap_to((tgt_col, tgt_row));
+                } else if pane.cursor_motion.target_pos != (tgt_col, tgt_row) {
                     let d_col = tgt_col - pane.cursor_motion.target_pos.0;
                     let d_row = tgt_row - pane.cursor_motion.target_pos.1;
                     let is_line_wrap = d_row == 1.0 && d_col < -20.0;
@@ -1525,7 +1536,7 @@ impl Render for AtlasView {
             }
 
             let tab = &self.tabs[index];
-            let area = self.render_tiled_workspace(tab, index, &theme, is_translucent, active_bg, cx);
+            let area = self.render_tiled_workspace(tab, &theme, is_translucent, active_bg, cx);
             let mut container = div().flex().flex_col().flex_1().relative().child(area);
             if tab.maximized && tab.panes.len() > 1 {
                 let tb_z = theme.clone();
@@ -1773,7 +1784,7 @@ impl Render for AtlasView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _: &MouseDownEvent, window, _cx| {
-                    if !view.settings_open && !view.about_open && !view.palette_open && !view.profile_menu && !view.search_open {
+                    if !view.settings_open && !view.about_open && !view.palette_open && !view.profile_menu {
                         window.focus(&view.focus);
                     }
                 }),
@@ -1914,7 +1925,7 @@ impl Render for AtlasView {
                 },
                 cx,
             ));
-            root = root.child(self.palette(items, &theme, window.viewport_size(), cx));
+            root = root.child(self.palette(items, &theme, window, cx));
         }
         if self.rename_open {
             root = root.child(overlay_backdrop(
@@ -1948,8 +1959,8 @@ impl Render for AtlasView {
             }
         }
 
-        if self.search_open {
-            root = root.child(self.search_bar(&theme, cx));
+        if self.search_open && !self.palette_open {
+            root = root.child(self.search_bar(&theme, window, cx));
         }
 
         root
