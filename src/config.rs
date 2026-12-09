@@ -256,7 +256,6 @@ pub enum SettingsTab {
     Scrolling,
     Window,
     Tools,
-    PixelArt,
     Shortcuts,
     Updates,
 }
@@ -272,7 +271,6 @@ impl SettingsTab {
             Self::Scrolling => "scrolling",
             Self::Window => "window",
             Self::Tools => "tools",
-            Self::PixelArt => "pixel",
             Self::Shortcuts => "shortcuts",
             Self::Updates => "updates",
         }
@@ -287,7 +285,6 @@ impl SettingsTab {
             "scrolling" | "scroll" | "mouse" => Self::Scrolling,
             "window" | "layout" | "splits" => Self::Window,
             "tools" | "satellites" => Self::Tools,
-            "pixel" | "pixelart" | "companion" => Self::PixelArt,
             "shortcuts" | "keyboard" => Self::Shortcuts,
             "updates" | "config" => Self::Updates,
             _ => Self::General,
@@ -713,7 +710,6 @@ mod tests {
             SettingsTab::Scrolling,
             SettingsTab::Window,
             SettingsTab::Tools,
-            SettingsTab::PixelArt,
             SettingsTab::Shortcuts,
             SettingsTab::Updates,
         ];
@@ -721,6 +717,7 @@ mod tests {
             assert_eq!(SettingsTab::from_str_name(tab.as_str()), tab);
         }
         assert_eq!(SettingsTab::from_str_name("unknown"), SettingsTab::General);
+        assert_eq!(SettingsTab::from_str_name("pixel"), SettingsTab::General);
     }
 
     #[test]

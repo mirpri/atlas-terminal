@@ -47,7 +47,6 @@ Get the latest stable release for Windows (x64 & ARM64):
 - **🌐 Smart URL Launcher (`Ctrl + Click` / `Ctrl+Shift+U`)**: Open links directly in your default browser or browse active screen URLs with the keyboard link picker.
 - **⌨️ Command Palette (`Ctrl+K` / `Ctrl+Shift+P`)**: Instant Raycast-style palette with fuzzy search to switch themes, launch shells, and run actions.
 - **🔔 Background Job Notifications**: Windows Action Center notifications when long-running commands finish while the window is unfocused.
-- **🐱 Pixel Art Companions**: Optional animated pixel art sprites (White Cat, Penguin, Fox, Bat, Knight) for your top bar.
 
 ---
 

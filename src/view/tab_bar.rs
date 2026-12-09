@@ -583,55 +583,9 @@ impl AtlasView {
                 view.toggle_theme(cx);
             }));
 
-        let mut right_cluster = div()
-            .id(ElementId::named_usize("topbar-right-cluster", 0))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0));
-
-        if false && self.pixel_art.enabled {
-            let companion_canvas = crate::ui::pixel_art::render_pixel_canvas(
-                self.pixel_art.active_preset.clone(),
-                self.pixel_art_frame,
-                self.pixel_art.color_mode.clone(),
-                theme.clone(),
-                is_dark_theme,
-                26.0,
-                26.0,
-            );
-
-            let companion_capsule = div()
-                .id(ElementId::named_usize("topbar-pixel-companion", 0))
-                .w(px(48.0))
-                .h(px(28.0))
-                .px(px(4.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .bg(resting_btn_bg)
-                .border_1()
-                .border_color(resting_btn_border)
-                .hover(move |s| s.bg(tb.card_hover).border_color(tb.accent))
-                .cursor_pointer()
-                .child(companion_canvas)
-                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                    crate::ui::pixel_art::sync_sprites_cache(true);
-                    view.settings_tab = crate::config::SettingsTab::PixelArt;
-                    view.open_settings_tab(window, cx);
-                    view.sync_and_save_settings();
-                    cx.notify();
-                }));
-
-            right_cluster = right_cluster.child(companion_capsule);
-        }
-
         let _ = (search_capsule, theme_btn);
 
-        bar.child(right_cluster.child(self.render_window_controls(theme, zoomed, cx)))
+        bar.child(self.render_window_controls(theme, zoomed, cx))
     }
 
     pub(super) fn render_window_controls(

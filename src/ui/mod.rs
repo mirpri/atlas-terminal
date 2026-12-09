@@ -10,7 +10,6 @@ pub(crate) mod query_input;
 pub mod rename;
 pub mod settings;
 pub mod updater;
-pub mod pixel_art;
 pub mod about;
 
 #[allow(unused_imports)]

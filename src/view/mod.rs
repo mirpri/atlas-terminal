@@ -260,10 +260,6 @@ pub struct AtlasView {
     pub(crate) active_split_resize: Option<(u64, crate::tiling::SplitAxis, f32, f32, f32)>,
     pub(crate) last_settings_mtime: Option<std::time::SystemTime>,
     pub(crate) user_profile: crate::discovery::UserProfile,
-    pub(crate) pixel_art: crate::ui::pixel_art::PixelArtConfig,
-    pub(crate) pixel_art_frame: u64,
-    pub(crate) pixel_art_last_frame: std::time::Instant,
-    pub(crate) pixel_art_category_filter: &'static str,
 }
 
 pub(crate) enum InitialWorkspace {
@@ -530,10 +526,6 @@ impl AtlasView {
             active_split_resize: None,
             last_settings_mtime: std::fs::metadata(crate::user_data_dir().join("settings.json")).and_then(|m| m.modified()).ok(),
             user_profile,
-            pixel_art: crate::ui::pixel_art::PixelArtConfig::load(),
-            pixel_art_frame: 0,
-            pixel_art_last_frame: std::time::Instant::now(),
-            pixel_art_category_filter: "all",
         };
         view.native.set_dark_mode(is_dark);
         view.native.set_opacity(opacity);
@@ -631,33 +623,6 @@ impl AtlasView {
                         needs_paint = true;
                     } else if view.cursor_breath_phase != 0.0 {
                         view.cursor_breath_phase = 0.0;
-                    }
-
-                    // 1b. Top Bar Pixel Art Companion continuous animation ticker
-                    let pixel_art_active = view.pixel_art.enabled || (view.settings_open && view.settings_tab == crate::config::SettingsTab::PixelArt);
-                    let mut pixel_art_animating = false;
-                    if pixel_art_active {
-                        if view.pixel_art.fps == 0 {
-                            if view.pixel_art_frame != 0 {
-                                view.pixel_art_frame = 0;
-                                needs_paint = true;
-                            }
-                        } else {
-                            let typing_recent = view.cursor_last_typing.elapsed().as_millis() < 800;
-                            let base_fps = view.pixel_art.fps.clamp(1, 60);
-                            let effective_fps = if view.pixel_art.speed_boost_on_activity && typing_recent {
-                                (base_fps * 5) / 4
-                            } else {
-                                base_fps
-                            };
-                            let frame_interval_ms = (1000 / effective_fps.max(1)) as u128;
-                            if view.pixel_art_last_frame.elapsed().as_millis() >= frame_interval_ms {
-                                view.pixel_art_frame = view.pixel_art_frame.wrapping_add(1);
-                                view.pixel_art_last_frame = std::time::Instant::now();
-                                needs_paint = true;
-                            }
-                            pixel_art_animating = true;
-                        }
                     }
 
                     // 2. Theme crossfade interpolation (zero-flash smooth transition)
@@ -925,13 +890,13 @@ impl AtlasView {
                         cx.notify();
                     }
 
-                    (active_motion, should_breathe, pixel_art_animating)
+                    (active_motion, should_breathe)
                 });
                 match alive {
-                    Ok((active_motion, should_breathe, pixel_art_animating)) => {
+                    Ok((active_motion, should_breathe)) => {
                         next_sleep_ms = if active_motion {
                             4
-                        } else if should_breathe || pixel_art_animating {
+                        } else if should_breathe {
                             16
                         } else {
                             33
