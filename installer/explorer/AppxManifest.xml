@@ -10,7 +10,7 @@
   <Identity Name="AtlasPlus.Explorer.Dev" Publisher="CN=Atlas Plus Explorer Development" Version="0.1.0.2" ProcessorArchitecture="neutral" />
   <Properties>
     <DisplayName>Atlas+ Explorer Preview</DisplayName>
-    <PublisherDisplayName>Atlas+ Contributors</PublisherDisplayName>
+    <PublisherDisplayName>Mirpri</PublisherDisplayName>
     <Logo>Assets\Logo50.png</Logo>
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
   </Properties>

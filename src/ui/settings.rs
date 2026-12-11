@@ -1978,6 +1978,8 @@ impl AtlasView {
 
         let shortcut_row = || {
             div()
+                .w(relative(1.0))
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -2033,6 +2035,7 @@ impl AtlasView {
             let mut left_col = div()
                 .flex()
                 .flex_col()
+                .flex_1()
                 .min_w(px(0.0))
                 .gap(px(2.0))
                 .child(
@@ -2170,12 +2173,15 @@ impl AtlasView {
             shortcut_row()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(13.0))
                         .text_color(sc_label)
                         .child(desc),
                 )
                 .child(
                     shortcut_keycap()
+                        .flex_none()
                         .bg(ref_keycap_bg)
                         .border_color(ref_keycap_border)
                         .text_color(sc_label)
@@ -2984,18 +2990,28 @@ impl AtlasView {
             let thumb_top = track_padding + travel_space * scroll_ratio;
 
             let is_dragging = self.settings_scrollbar_drag.is_some();
-            let opacity = if self.app_settings.scrollbar_mode == "always" || is_dragging {
+            let is_highlighted = is_dragging || self.settings_scrollbar_hovered;
+            let hl_t = self.settings_scrollbar_highlight.clamp(0.0, 1.0);
+            let opacity = if self.app_settings.scrollbar_mode == "always" || is_highlighted {
                 1.0
             } else {
                 self.settings_scrollbar_opacity.clamp(0.0, 1.0)
             };
 
-            // High-contrast macOS glass thumb: clearly visible against dark and light sheets
+            // High-contrast macOS glass thumb: smooth width & translucent color transition
             let thumb_base = if is_dark {
-                rgba(0xFFFFFF80) // 0.50 white on dark sheet
+                Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.45 }
             } else {
-                rgba(0x00000066) // 0.40 black on light sheet
+                Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.36 }
             };
+            let hl_alpha = if is_dragging { 0.80 } else { 0.65 };
+            let thumb_color = Rgba {
+                r: thumb_base.r + (theme.accent.r - thumb_base.r) * hl_t,
+                g: thumb_base.g + (theme.accent.g - thumb_base.g) * hl_t,
+                b: thumb_base.b + (theme.accent.b - thumb_base.b) * hl_t,
+                a: thumb_base.a + (hl_alpha - thumb_base.a) * hl_t,
+            };
+            let thumb_visual_w = 6.0 + 4.0 * hl_t;
 
             Some(
                 div()
@@ -3004,7 +3020,7 @@ impl AtlasView {
                     .top(px(0.0))
                     .bottom(px(0.0))
                     .right(px(0.0))
-                    .w(px(14.0))
+                    .w(px(16.0))
                     .cursor_default()
                     .opacity(opacity)
                     .on_hover(cx.listener(|view, hovered: &bool, _window, cx| {
@@ -3020,15 +3036,21 @@ impl AtlasView {
                             .absolute()
                             .right(px(3.0))
                             .top(px(thumb_top))
-                            .w(if is_dragging { px(8.0) } else { px(6.0) })
+                            .w(px(10.0))
                             .h(px(thumb_h))
-                            .rounded_full()
-                            .bg(if is_dragging {
-                                theme.accent
-                            } else {
-                                thumb_base
-                            })
-                            .hover(move |s| s.w(px(8.0)).bg(theme.accent))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .on_hover(cx.listener(|view, hovered: &bool, _window, cx| {
+                                if view.settings_scrollbar_hovered != *hovered {
+                                    view.settings_scrollbar_hovered = *hovered;
+                                    if *hovered {
+                                        view.settings_scrollbar_opacity = 1.0;
+                                        view.settings_last_scroll_time = std::time::Instant::now();
+                                    }
+                                    cx.notify();
+                                }
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
@@ -3042,6 +3064,13 @@ impl AtlasView {
                                     view.settings_last_scroll_time = std::time::Instant::now();
                                     cx.notify();
                                 }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(thumb_visual_w))
+                                    .h(px(thumb_h))
+                                    .rounded_full()
+                                    .bg(thumb_color),
                             ),
                     ),
             )

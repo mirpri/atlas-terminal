@@ -7,7 +7,7 @@
 #endif
 
 #define MyAppName "Atlas Terminal"
-#define MyAppPublisher "Atlas Terminal Team"
+#define MyAppPublisher "Mirpri"
 #define MyAppURL "https://github.com/akrram0/atlas-terminal"
 #define MyAppExeName "atlas-terminal.exe"
 #define MyAppId "{{B4C26E92-3B47-4E28-86F0-55E04F2F125E}"

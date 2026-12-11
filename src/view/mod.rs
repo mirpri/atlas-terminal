@@ -184,8 +184,12 @@ pub struct AtlasView {
     /// Floating auto-hiding scrollbar opacity and activity timer.
     pub(crate) scrollbar_opacity: f32,
     pub(crate) scrollbar_drag: Option<ScrollbarDragState>,
+    pub(crate) scrollbar_hovered: Option<usize>,
+    pub(crate) scrollbar_highlight: f32,
     pub(crate) last_scroll_time: std::time::Instant,
     pub(crate) settings_scrollbar_drag: Option<SettingsScrollbarDragState>,
+    pub(crate) settings_scrollbar_hovered: bool,
+    pub(crate) settings_scrollbar_highlight: f32,
     pub(crate) settings_scrollbar_opacity: f32,
     pub(crate) settings_last_scroll_time: std::time::Instant,
     borderless_top_bar: BorderlessTopBar,
@@ -447,8 +451,12 @@ impl AtlasView {
             scroll_anim: None,
             scrollbar_opacity: 0.0,
             scrollbar_drag: None,
+            scrollbar_hovered: None,
+            scrollbar_highlight: 0.0,
             last_scroll_time: std::time::Instant::now(),
             settings_scrollbar_drag: None,
+            settings_scrollbar_hovered: false,
+            settings_scrollbar_highlight: 0.0,
             settings_scrollbar_opacity: 0.0,
             settings_last_scroll_time: std::time::Instant::now(),
             borderless_top_bar: BorderlessTopBar::Hidden,
@@ -671,7 +679,10 @@ impl AtlasView {
                     }
 
                     // 4. Floating scrollbar fade / visibility
-                    if view.app_settings.scrollbar_mode == "always" || view.scrollbar_drag.is_some() {
+                    if view.app_settings.scrollbar_mode == "always"
+                        || view.scrollbar_drag.is_some()
+                        || view.scrollbar_hovered.is_some()
+                    {
                         if view.scrollbar_opacity < 1.0 {
                             view.scrollbar_opacity = 1.0;
                             needs_paint = true;
@@ -698,7 +709,10 @@ impl AtlasView {
 
                     // 4a. Settings scrollbar fade / visibility
                     if view.settings_open {
-                        if view.app_settings.scrollbar_mode == "always" || view.settings_scrollbar_drag.is_some() {
+                        if view.app_settings.scrollbar_mode == "always"
+                            || view.settings_scrollbar_drag.is_some()
+                            || view.settings_scrollbar_hovered
+                        {
                             if view.settings_scrollbar_opacity < 1.0 {
                                 view.settings_scrollbar_opacity = 1.0;
                                 needs_paint = true;
@@ -721,6 +735,41 @@ impl AtlasView {
                                 view.settings_scrollbar_opacity = (view.settings_scrollbar_opacity - dt * 3.5).max(0.0);
                                 needs_paint = true;
                             }
+                        }
+                    }
+
+                    // 4b. Smooth scrollbar highlight (width & color) transitions
+                    let term_hl_target = if view.scrollbar_drag.is_some() || view.scrollbar_hovered.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let term_hl_diff = term_hl_target - view.scrollbar_highlight;
+                    if term_hl_diff.abs() > 0.005 {
+                        active_motion = true;
+                        let factor = (1.0 - (-20.0 * dt).exp()).clamp(0.0, 1.0);
+                        view.scrollbar_highlight += term_hl_diff * factor;
+                        needs_paint = true;
+                    } else if view.scrollbar_highlight != term_hl_target {
+                        view.scrollbar_highlight = term_hl_target;
+                        needs_paint = true;
+                    }
+
+                    if view.settings_open {
+                        let set_hl_target = if view.settings_scrollbar_drag.is_some() || view.settings_scrollbar_hovered {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let set_hl_diff = set_hl_target - view.settings_scrollbar_highlight;
+                        if set_hl_diff.abs() > 0.005 {
+                            active_motion = true;
+                            let factor = (1.0 - (-20.0 * dt).exp()).clamp(0.0, 1.0);
+                            view.settings_scrollbar_highlight += set_hl_diff * factor;
+                            needs_paint = true;
+                        } else if view.settings_scrollbar_highlight != set_hl_target {
+                            view.settings_scrollbar_highlight = set_hl_target;
+                            needs_paint = true;
                         }
                     }
 
@@ -753,12 +802,10 @@ impl AtlasView {
                     }
 
 
-                    // 5. Tab hover and close animations
-                    let selected = view.selected_tab();
+                    // 5. Tab close animations
                     let mut tabs_to_remove = Vec::new();
                     for (i, tab) in view.tabs.iter_mut().enumerate() {
-                        let key = Some(TabKey::Terminal(tab.id));
-                        let changed = tab.motion.tick(dt, view.hover_tab == key, selected == key);
+                        let changed = tab.motion.tick(dt);
                         active_motion |= changed;
                         needs_paint |= changed;
                         if tab.motion.closed() {
@@ -766,8 +813,7 @@ impl AtlasView {
                         }
                     }
                     if let Some(tab) = &mut view.settings_workspace_tab {
-                        let key = Some(TabKey::Settings);
-                        let changed = tab.motion.tick(dt, view.hover_tab == key, selected == key);
+                        let changed = tab.motion.tick(dt);
                         active_motion |= changed;
                         needs_paint |= changed;
                         if tab.motion.closed() {
@@ -1665,7 +1711,14 @@ impl Render for AtlasView {
             }));
 
         let container = if self.top_bar_visible() {
-            let bar = self.render_top_bar(&theme, chrome_bg, sheet_bg, zoomed, cx);
+            let bar = self.render_top_bar(
+                &theme,
+                chrome_bg,
+                sheet_bg,
+                zoomed,
+                f32::from(window.viewport_size().width),
+                cx,
+            );
             let bar = if self.borderless_top_bar_visible() {
                 let window_motion = self.native.window_move_resize();
                 let height = if window_motion.active || window_motion.completed != self.completed_window_moves {

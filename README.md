@@ -139,8 +139,8 @@ Run `atlas tools` for the full list of available satellite commands.
 git clone https://github.com/akrram0/atlas-terminal.git
 cd atlas-terminal
 
-# 2. Compile and run release build
-cargo run --release
+# 2. Compile and run the terminal
+cargo run --bin atlas-terminal
 ```
 
 ---

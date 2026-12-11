@@ -35,6 +35,7 @@ pub struct TerminalElement {
     pub scroll_fraction: f32,
     pub scrollbar_opacity: f32,
     pub scrollbar_dragging: bool,
+    pub scrollbar_highlight: f32,
     pub scrollbar_mode: String,
     pub hovered_link: Option<crate::url::DetectedUrl>,
     pub search_matches: Vec<(alacritty_terminal::index::Point, alacritty_terminal::index::Point)>,
@@ -1399,10 +1400,19 @@ impl Element for TerminalElement {
             let travel_space = (view_height - thumb_height - 8.0).max(0.0);
             let thumb_top = f32::from(bounds.top()) + 4.0 + travel_space * scroll_ratio;
             let thumb_right = f32::from(bounds.right()) - 3.0;
-            let thumb_left = thumb_right - 6.0;
-            let thumb_bounds = (effective_opacity > 0.01 && history > 0 && thumb_height > 0.0).then(|| {
+            let hit_width = 10.0;
+            let t = self.scrollbar_highlight.clamp(0.0, 1.0);
+            let visual_width = 6.0 + (hit_width - 6.0) * t;
+            let active = effective_opacity > 0.01 && history > 0 && thumb_height > 0.0;
+            let hit_bounds = active.then(|| {
                 Bounds::from_corners(
-                    point(px(thumb_left), px(thumb_top)),
+                    point(px(thumb_right - hit_width), px(thumb_top)),
+                    point(px(thumb_right), px(thumb_top + thumb_height)),
+                )
+            });
+            let visual_bounds = active.then(|| {
+                Bounds::from_corners(
+                    point(px(thumb_right - visual_width), px(thumb_top)),
                     point(px(thumb_right), px(thumb_top + thumb_height)),
                 )
             });
@@ -1411,37 +1421,29 @@ impl Element for TerminalElement {
                 bounds_right: f32::from(bounds.right()),
                 bounds_top: f32::from(bounds.top()),
                 bounds_bottom: f32::from(bounds.bottom()),
-                thumb_bounds,
+                thumb_bounds: hit_bounds,
                 travel_space,
                 history,
                 offset,
             });
 
-            if let Some(thumb_bounds) = thumb_bounds {
-                let thumb_color = if self.scrollbar_dragging {
-                    theme.accent
-                } else if theme.is_light() {
-                    Rgba {
-                        r: theme.chrome_fg.r,
-                        g: theme.chrome_fg.g,
-                        b: theme.chrome_fg.b,
-                        a: (0.65 * effective_opacity).clamp(0.0, 1.0),
-                    }
-                } else {
-                    Rgba {
-                        r: theme.chrome_fg.r,
-                        g: theme.chrome_fg.g,
-                        b: theme.chrome_fg.b,
-                        a: (0.50 * effective_opacity).clamp(0.0, 1.0),
-                    }
+            if let Some(thumb_bounds) = visual_bounds {
+                let idle_alpha = if theme.is_light() { 0.55 } else { 0.42 };
+                let hl_alpha = if self.scrollbar_dragging { 0.80 } else { 0.65 };
+                let thumb_color = Rgba {
+                    r: theme.chrome_fg.r + (theme.accent.r - theme.chrome_fg.r) * t,
+                    g: theme.chrome_fg.g + (theme.accent.g - theme.chrome_fg.g) * t,
+                    b: theme.chrome_fg.b + (theme.accent.b - theme.chrome_fg.b) * t,
+                    a: ((idle_alpha + (hl_alpha - idle_alpha) * t) * effective_opacity).clamp(0.0, 1.0),
                 };
 
+                let radius = px(visual_width * 0.5);
                 let mut thumb_quad = fill(thumb_bounds, thumb_color);
                 thumb_quad.corner_radii = Corners {
-                    top_left: px(3.0),
-                    top_right: px(3.0),
-                    bottom_left: px(3.0),
-                    bottom_right: px(3.0),
+                    top_left: radius,
+                    top_right: radius,
+                    bottom_left: radius,
+                    bottom_right: radius,
                 };
                 window.paint_quad(thumb_quad);
             }

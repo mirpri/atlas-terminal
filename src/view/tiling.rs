@@ -678,17 +678,29 @@ impl AtlasView {
                 if let Some(geom) = hover_geom {
                     let mx = f32::from(event.position.x);
                     let my = f32::from(event.position.y);
-                    if mx >= geom.bounds_right - 16.0
+                    let in_wake_zone = mx >= geom.bounds_right - 24.0
                         && mx <= geom.bounds_right + 4.0
                         && my >= geom.bounds_top
-                        && my <= geom.bounds_bottom
-                    {
-                        if view.scrollbar_opacity < 0.99 {
-                            view.scrollbar_opacity = 1.0;
-                            view.last_scroll_time = std::time::Instant::now();
-                            cx.notify();
-                        }
+                        && my <= geom.bounds_bottom;
+                    if in_wake_zone && view.scrollbar_opacity < 0.99 {
+                        view.scrollbar_opacity = 1.0;
+                        view.last_scroll_time = std::time::Instant::now();
+                        cx.notify();
                     }
+                    let over_thumb = geom
+                        .thumb_bounds
+                        .is_some_and(|b| b.contains(&event.position));
+                    let next_hovered = if over_thumb { Some(pane_move) } else { None };
+                    if view.scrollbar_hovered != next_hovered {
+                        if view.scrollbar_hovered.is_some() && next_hovered.is_none() {
+                            view.last_scroll_time = std::time::Instant::now();
+                        }
+                        view.scrollbar_hovered = next_hovered;
+                        cx.notify();
+                    }
+                } else if view.scrollbar_hovered == Some(pane_move) {
+                    view.scrollbar_hovered = None;
+                    cx.notify();
                 }
 
                 if !event.modifiers.shift {
@@ -907,6 +919,13 @@ impl AtlasView {
                 scroll_fraction,
                 scrollbar_opacity: self.scrollbar_opacity,
                 scrollbar_dragging: self.scrollbar_drag.as_ref().map_or(false, |d| d.pane_ix == pane_ix),
+                scrollbar_highlight: if self.scrollbar_hovered == Some(pane_ix)
+                    || self.scrollbar_drag.as_ref().is_some_and(|d| d.pane_ix == pane_ix)
+                {
+                    self.scrollbar_highlight
+                } else {
+                    0.0
+                },
                 scrollbar_mode: self.app_settings.scrollbar_mode.clone(),
                 hovered_link: hovered_link.cloned(),
                 search_matches: if self.search_open {

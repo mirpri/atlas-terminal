@@ -176,7 +176,7 @@ impl AtlasView {
                     icons::icon(icon).size(px(TAB_ICON_SIZE)).text_color(icon_color),
                 );
 
-                if is_hovered && !motion.closing {
+                if (active || is_hovered) && !motion.closing {
                     tile = tile.child(
                         tab_close_button(
                             ElementId::named_usize("sidebar-compact-close-btn", key.element_index()),
@@ -185,6 +185,7 @@ impl AtlasView {
                         .absolute()
                         .top(px((TAB_HEIGHT - TAB_CLOSE_SIZE) / 2.0))
                         .right(px(2.0))
+                        .opacity(if is_hovered { 1.0 } else { 0.65 })
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             view.close_workspace_tab(key, cx);
@@ -330,18 +331,14 @@ impl AtlasView {
                 )
                 .child(tab_label(label));
 
-            if !motion.closing {
-                let close_alpha = if active {
-                    motion.close_hover_progress.clamp(0.6, 1.0)
-                } else {
-                    motion.close_hover_progress.clamp(0.0, 1.0)
-                };
+            let hovered = self.hover_tab == Some(key);
+            if !motion.closing && (active || hovered) {
                 tab_row = tab_row.child(
                     tab_close_button(
                         ElementId::named_usize("sidebar-tab-close", key.element_index()),
                         theme,
                     )
-                    .opacity(close_alpha)
+                    .opacity(if hovered { 1.0 } else { 0.65 })
                     .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         view.close_workspace_tab(key, cx);

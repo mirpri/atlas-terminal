@@ -418,7 +418,7 @@ fn resize_hit_test(hwnd: Hwnd, x: i32, y: i32) -> Option<Lresult> {
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).max(1.0) };
-    let border = (8.0 * scale).round() as i32;
+    let border = (6.0 * scale).round() as i32;
     let corner = (16.0 * scale).round() as i32;
 
     let left = x - rect.left;

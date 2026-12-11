@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     ClickEvent, Context, Div, ElementId, FontWeight,
-    MouseButton, MouseDownEvent, Rgba, Stateful,
+    MouseButton, MouseDownEvent, Rgba, Stateful, TextOverflow,
     div, px, relative, rgb, rgba,
 };
 
@@ -17,7 +17,7 @@ use crate::theme::Theme;
 use crate::ui::animation::{EASE_IN, EASE_OUT};
 use crate::ui::overlay::{
     caption_spacer, set_hover_mark,
-    HOVER_MARK_CAPSULE_CHEVRON, HOVER_MARK_CAPSULE_PLUS, HOVER_MARK_WINDOW,
+    HOVER_MARK_ABOUT_TAB, HOVER_MARK_CAPSULE_CHEVRON, HOVER_MARK_CAPSULE_PLUS, HOVER_MARK_WINDOW,
 };
 use super::AtlasView;
 
@@ -30,8 +30,55 @@ pub(super) const CHROME_BUTTON_SIZE: f32 = 28.0;
 pub(super) const CHROME_BUTTON_GAP: f32 = 2.0;
 const WINDOW_CONTROL_WIDTH: f32 = 44.0;
 pub(super) const WINDOW_CONTROLS_WIDTH: f32 = 3.0 * WINDOW_CONTROL_WIDTH;
+const LAUNCH_LEADING_SPACE: f32 = 10.0;
+const LAUNCH_TRAILING_SPACE: f32 = 18.0;
+const TITLE_BAR_DRAG_SPACE: f32 = 36.0;
+const PROFILE_BUTTON_WIDTH: f32 = 22.0;
+const TAB_SEPARATOR_WIDTH: f32 = 3.0;
+const TAB_PADDING: f32 = 8.0;
+const COMPACT_TAB_PADDING: f32 = 4.0;
+const TAB_GAP: f32 = 6.0;
+const TAB_MIN_WIDTH: f32 = TAB_ICON_SIZE + TAB_CLOSE_SIZE + 2.0 * COMPACT_TAB_PADDING + 2.0;
+const ROOMY_TAB_WIDTH: f32 = 80.0;
+const TAB_MAX_WIDTH: f32 = 180.0;
 const BORDERLESS_TOP_BAR_TIMEOUT: Duration = Duration::from_millis(1000);
 const BORDERLESS_TOP_BAR_SLIDE: Duration = Duration::from_millis(50);
+
+fn top_bar_tab_width(window_width: f32, tab_count: usize) -> f32 {
+    let chrome_width = LAUNCH_LEADING_SPACE + LAUNCH_TRAILING_SPACE + TITLE_BAR_DRAG_SPACE
+        + CHROME_BUTTON_SIZE + CHROME_BUTTON_GAP + PROFILE_BUTTON_WIDTH + WINDOW_CONTROLS_WIDTH;
+    let separator_width = tab_count.saturating_sub(1) as f32 * TAB_SEPARATOR_WIDTH;
+    ((window_width - chrome_width - separator_width) / tab_count.max(1) as f32)
+        .clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
+}
+
+struct TopBarTabContents {
+    show_close: bool,
+    padding: f32,
+    title_gap: f32,
+}
+
+impl TopBarTabContents {
+    fn new(width: f32, active: bool, hovered: bool, closing: bool) -> Self {
+        let padding = if width >= ROOMY_TAB_WIDTH {
+            TAB_PADDING
+        } else {
+            COMPACT_TAB_PADDING
+        };
+        let title_gap = (width - 2.0 * padding - TAB_ICON_SIZE - TAB_CLOSE_SIZE).clamp(0.0, TAB_GAP);
+        Self {
+            show_close: !closing && (active || hovered),
+            padding,
+            title_gap,
+        }
+    }
+}
+
+fn top_bar_tab_icon(icon: &'static str, color: Rgba) -> Div {
+    div()
+        .flex_none()
+        .child(icons::icon(icon).size(px(TAB_ICON_SIZE)).text_color(color))
+}
 
 pub(super) fn chrome_button(id: ElementId, width: f32, theme: &Theme) -> Stateful<Div> {
     let hover = theme.card_hover;
@@ -54,7 +101,9 @@ pub(super) fn tab_label(label: impl IntoElement) -> Div {
         .min_w(px(0.0))
         .text_size(px(12.5))
         .font_weight(FontWeight::NORMAL)
-        .truncate()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_overflow(TextOverflow::Truncate("".into()))
         .child(label)
 }
 
@@ -174,7 +223,7 @@ impl AtlasView {
         } else {
             theme.chrome_fg_active
         };
-        chrome_button(id, 22.0, theme)
+        chrome_button(id, PROFILE_BUTTON_WIDTH, theme)
             .when(open, |button| button.bg(theme.card_hover))
             .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
                 set_hover_mark(view, HOVER_MARK_CAPSULE_CHEVRON, *hovered, cx);
@@ -200,6 +249,7 @@ impl AtlasView {
         chrome_bg: Rgba,
         sheet_bg: Rgba,
         zoomed: bool,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let tb = theme.clone();
@@ -242,9 +292,9 @@ impl AtlasView {
             .child(self.profile_menu_button(ElementId::named_usize("capsule-chevron", 0), theme, cx));
 
         bar = bar
-            .child(drag_spacer(px(10.0), 4))
+            .child(drag_spacer(px(LAUNCH_LEADING_SPACE), 4))
             .child(capsule)
-            .child(drag_spacer(px(18.0), 5));
+            .child(drag_spacer(px(LAUNCH_TRAILING_SPACE), 5));
 
         let mut tabs_tray = div()
             .id(ElementId::named_usize("topbar-tabs-tray", 0))
@@ -278,14 +328,14 @@ impl AtlasView {
         };
         let mut tab_items: Vec<(gpui::AnyElement, bool)> = Vec::new();
 
-        // Horizontal tabs: active tab is a clean rounded rect (elevated bg + subtle border)
-        // carrying the running process's own mark; inactive tabs are quiet with folder icon.
-        // Tab close is visible on active and hover.
+        // Keep tab widths stable when hovering or changing the active tab.
+        let entries = self.tab_entries();
+        let tab_count = entries.len() + usize::from(self.about_tab_open);
+        let tab_width = top_bar_tab_width(window_width, tab_count);
         let selected_tab = self.selected_tab();
-        for tab in self.tab_entries() {
+        for tab in entries {
             let key = tab.key();
             let active = selected_tab == Some(key);
-            let label = tab.label();
             let icon = tab.icon();
             let motion = tab.motion();
             let (pill_bg, pill_border, pill_fg, pill_icon) = pill_colors(active);
@@ -300,17 +350,15 @@ impl AtlasView {
             let pill_hot = if active { tb.chrome_fg_active } else { tb.chrome_fg_active };
 
             let is_dragged = self.tab_is_dragging && self.tab_drag_origin == Some(key);
-            let (max_w, min_w, px_pad, opacity) = if motion.closing {
-                let scale = (1.0 - EASE_OUT.eval(motion.close_progress)).max(0.0);
-                (180.0 * scale, 0.0, 8.0 * scale, scale)
-            } else if is_dragged {
-                // Squeezed Uno Card in-hand state: visibly contracts
-                (130.0, 72.0, 6.0, 0.95)
-            } else if active {
-                (180.0, 108.0, 10.0, 1.0)
+            let scale = if motion.closing {
+                (1.0 - EASE_OUT.eval(motion.close_progress)).max(0.0)
             } else {
-                (160.0, 92.0, 6.0, 1.0)
+                1.0
             };
+            let width = tab_width * scale;
+            let hovered = self.hover_tab == Some(key);
+            let TopBarTabContents { show_close, padding, title_gap } =
+                TopBarTabContents::new(width, active, hovered, motion.closing);
 
             let mut pill = div()
                 .id(ElementId::named_usize("tab-pill", key.element_index()))
@@ -319,13 +367,11 @@ impl AtlasView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .px(px(px_pad))
-                .max_w(px(max_w))
-                .min_w(px(min_w))
-                .opacity(opacity)
+                .px(px(padding * scale))
+                .w(px(width))
+                .opacity(scale * if is_dragged { 0.95 } else { 1.0 })
                 .overflow_hidden()
-                .flex_shrink()
+                .flex_none()
                 .rounded_t(px(TAB_RADIUS))
                 .bg(if is_dragged { tb.elevated_bg } else { pill_bg })
                 .text_color(pill_fg);
@@ -372,51 +418,46 @@ impl AtlasView {
             }
 
             pill = pill
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(pill_icon)
-                        .child(icons::icon(icon).size(px(TAB_ICON_SIZE)).text_color(pill_icon)),
-                )
-                .child(tab_label(label));
+                .child(top_bar_tab_icon(icon, pill_icon))
+                .child(tab_label(tab.label()).ml(px(title_gap)));
 
-            let close_alpha = if active {
-                motion.close_hover_progress.clamp(0.6, 1.0)
-            } else {
-                motion.close_hover_progress.clamp(0.0, 1.0)
-            };
-            if !motion.closing {
+            if show_close {
                 pill = pill.child(
                     tab_close_button(
                         ElementId::named_usize("tab-close", key.element_index()),
                         theme,
                     )
-                    .opacity(close_alpha)
+                    .ml_auto()
+                    .opacity(if hovered { 1.0 } else { 0.65 })
                     .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
                         view.close_workspace_tab(key, cx);
                         view.focus_main(window);
                     })),
                 );
             }
 
-            let tab_element = pill.uno_card_drag(
-                ElementId::named_usize(
-                    if is_dragged { "tab-uno-drag" } else { "tab-uno-settle" },
-                    key.element_index(),
-                ),
-                is_dragged,
-            ).into_any_element();
+            let tab_element = if width >= ROOMY_TAB_WIDTH && !motion.closing {
+                pill.uno_card_drag(
+                    ElementId::named_usize(
+                        if is_dragged { "tab-uno-drag" } else { "tab-uno-settle" },
+                        key.element_index(),
+                    ),
+                    is_dragged,
+                ).into_any_element()
+            } else {
+                pill.into_any_element()
+            };
             tab_items.push((tab_element, active));
         }
 
         // What's New tab pill: stays mounted on the tab bar until explicitly closed.
         if self.about_tab_open {
             let active = self.about_open;
-            let (max_w, min_w) = if active {
-                (180.0, 108.0)
-            } else {
-                (160.0, 92.0)
-            };
+            let width = tab_width;
+            let hovered = self.hover_mark == Some(HOVER_MARK_ABOUT_TAB);
+            let TopBarTabContents { show_close, padding, title_gap } =
+                TopBarTabContents::new(width, active, hovered, false);
             let (pill_bg, pill_border, pill_fg, pill_icon) = pill_colors(active);
             let pill_hover = if active {
                 sheet_bg
@@ -432,12 +473,10 @@ impl AtlasView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .px(px(8.0))
-                .max_w(px(max_w))
-                .min_w(px(min_w))
+                .px(px(padding))
+                .w(px(width))
                 .overflow_hidden()
-                .flex_shrink()
+                .flex_none()
                 .rounded_t(px(8.0))
                 .bg(pill_bg)
                 .text_color(pill_fg);
@@ -455,52 +494,35 @@ impl AtlasView {
             }
 
             wn_pill = wn_pill
+                .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                    set_hover_mark(view, HOVER_MARK_ABOUT_TAB, *hovered, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(|view, _: &MouseDownEvent, window, cx| {
                         view.close_about(window, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(pill_icon)
-                        .child(icons::icon(icons::SPARKLE).size(px(15.0)).text_color(pill_icon)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::NORMAL)
-                        .truncate()
-                        .child("About"),
-                )
-                .child(
-                    div()
-                        .id(ElementId::named_usize("tab-close-about", 0))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .hover(move |style| style.bg(tb.card_hover))
-                        .active(move |style| style.opacity(0.75))
-                        .child(
-                            icons::icon(icons::CLOSE)
-                                .size(px(11.0))
-                                .text_color(tb.faint_fg),
-                        )
-                        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            view.close_about(window, cx);
-                        })),
-                );
+                .child(top_bar_tab_icon(icons::SPARKLE, pill_icon))
+                .child(tab_label("About").ml(px(title_gap)))
+                .when(show_close, |pill| {
+                    pill.child(
+                        tab_close_button("tab-close-about".into(), theme)
+                            .ml_auto()
+                            .opacity(if hovered { 1.0 } else { 0.65 })
+                            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                view.close_about(window, cx);
+                            })),
+                    )
+                });
 
-
-            tab_items.push((wn_pill.tab_pill_expand("about-tab-pill-motion").into_any_element(), self.about_open));
+            let tab_element = if width >= ROOMY_TAB_WIDTH {
+                wn_pill.tab_pill_expand("about-tab-pill-motion").into_any_element()
+            } else {
+                wn_pill.into_any_element()
+            };
+            tab_items.push((tab_element, self.about_open));
         }
 
         // Thin separators between neighbouring tabs; hidden next to the active tab.
@@ -514,7 +536,8 @@ impl AtlasView {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .mx(px(1.0))
+                        .w(px(TAB_SEPARATOR_WIDTH))
+                        .justify_center()
                         .child(
                             div()
                                 .w(px(1.0))
@@ -531,7 +554,7 @@ impl AtlasView {
 
         // Dedicated guaranteed drag spacer: ensures the window remains draggable even
         // when many tabs are open.
-        bar = bar.child(drag_spacer(px(36.0), 1));
+        bar = bar.child(drag_spacer(px(TITLE_BAR_DRAG_SPACE), 1));
 
         let resting_btn_bg = if is_dark_theme { tb.card_hover } else { tb.elevated_bg };
         let resting_btn_border = if is_dark_theme { tb.hairline } else { tb.elevated_border };
@@ -648,6 +671,43 @@ impl AtlasView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crowded_tab_trays_stop_at_the_width_for_both_icons() {
+        assert_eq!(top_bar_tab_width(900.0, 1), TAB_MAX_WIDTH);
+        assert_eq!(top_bar_tab_width(900.0, 24), TAB_MIN_WIDTH);
+        let compact = TopBarTabContents::new(TAB_MIN_WIDTH, true, false, false);
+        assert_eq!(
+            TAB_MIN_WIDTH,
+            TAB_ICON_SIZE + TAB_CLOSE_SIZE + 2.0 * compact.padding + compact.title_gap,
+        );
+    }
+
+    #[test]
+    fn active_and_hovered_tabs_show_close_at_minimum_width() {
+        let inactive = TopBarTabContents::new(TAB_MIN_WIDTH, false, false, false);
+        assert!(!inactive.show_close);
+
+        for (active, hovered) in [(true, false), (false, true)] {
+            let tab = TopBarTabContents::new(TAB_MIN_WIDTH, active, hovered, false);
+            assert!(tab.show_close);
+            assert_eq!(tab.padding, inactive.padding);
+            assert_eq!(tab.title_gap, inactive.title_gap);
+        }
+    }
+
+    #[test]
+    fn close_button_keeps_the_title_start_fixed() {
+        for width in [TAB_MIN_WIDTH + 10.0, ROOMY_TAB_WIDTH] {
+            let resting = TopBarTabContents::new(width, false, false, false);
+            assert!(!resting.show_close);
+            let hovered = TopBarTabContents::new(width, false, true, false);
+            assert!(hovered.show_close);
+            assert_eq!(hovered.padding, resting.padding);
+            assert_eq!(hovered.title_gap, resting.title_gap);
+            assert!(width > 2.0 * hovered.padding + TAB_ICON_SIZE + TAB_CLOSE_SIZE + hovered.title_gap);
+        }
+    }
 
     #[test]
     fn borderless_top_bar_slides_in_before_starting_countdown() {

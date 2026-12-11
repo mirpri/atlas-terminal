@@ -700,12 +700,6 @@ impl Session {
                                  $null = $p \
                              } \
                          }; \
-                         function global:z { \
-                             if ($args.Count -eq 0) { atlas jump --list; return }; \
-                             $t = (atlas jump @args).Trim(); \
-                             if ($t -and (Test-Path $t)) { Set-Location $t } else { Write-Host \"Directory not found: $args\" -ForegroundColor Yellow } \
-                         }; \
-                         function global:jump { global:z @args }; \
                          $atlas_old = (Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock; \
                          function prompt { \
                              $atlas_succeeded = $?; \
@@ -729,7 +723,7 @@ impl Session {
                          }; \
                          try { \
                              if (Get-Command Register-ArgumentCompleter -ErrorAction SilentlyContinue) { \
-                                 Register-ArgumentCompleter -CommandName @('z', 'jump', 'cd', 'Set-Location') -ScriptBlock { \
+                                 Register-ArgumentCompleter -CommandName @('cd', 'Set-Location') -ScriptBlock { \
                                      param($c, $p, $w, $a, $f) \
                                      $preds = atlas jump --predict \"$w\"; \
                                      $preds | ForEach-Object { if ($_) { [System.Management.Automation.CompletionResult]::new($_, $_, 'ProviderContainer', $_) } } \
@@ -1436,7 +1430,8 @@ impl Session {
             // On Windows ConPTY, this wipes the visible prompt/top lines and causes
             // irreversible scrollback data loss. We snapshot and restore the exact
             // screen and history grids when the visible viewport expands.
-            if !is_alt && rows > old_rows && old_rows > 0 && old_cols > 0 {
+            // A width change must keep the reflowed rows and cursor.
+            if !is_alt && cols == old_cols && rows > old_rows && old_rows > 0 && old_cols > 0 {
                 let lines_added = rows - old_rows;
                 let old_history = self.term.history_size();
                 let saved_screen: Vec<alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>> =

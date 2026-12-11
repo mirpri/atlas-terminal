@@ -1,7 +1,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
     Name="Atlas+"
-    Manufacturer="Atlas+ Contributors"
+    Manufacturer="Mirpri"
     Version="$(var.Version)"
     UpgradeCode="B4C26E92-3B47-4E28-86F0-55E04F2F125E"
     Scope="perUser">
