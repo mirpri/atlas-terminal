@@ -52,28 +52,30 @@ Get the latest stable release for Windows (x64 & ARM64):
 
 ## ⌨️ Essential Keyboard Shortcuts
 
+These defaults can be changed or cleared in **Settings → Shortcuts**.
+
 ### Tabs & Panes
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+T` | Open New Tab (Default Shell Profile) |
-| `Ctrl+W` / `Alt+W` | Close Active Pane / Tab |
+| `Alt+W` | Close Active Pane / Tab |
 | `Alt+Enter` | Split Pane Vertically (Side by Side) |
 | `Alt+D` | Split Pane Horizontally (Top / Bottom) |
 | `Alt+Space` | Toggle Split Orientation (Horizontal ↔ Vertical) |
-| `Alt+Arrows` / `Alt+H/J/K/L` | Navigate Between Split Panes |
-| `Alt+Shift+Arrows` | Resize Active Split Pane |
+| `Alt+Arrows` | Navigate Between Split Panes |
+| `Alt+Shift+Left` / `Alt+Shift+Right` | Shrink / Grow Active Split Pane |
 | `Alt+Z` | Maximize / Restore Active Split Pane |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
-| `Ctrl+1` … `Ctrl+9` | Direct Jump to Tab 1–9 |
+| `Ctrl+1` … `Ctrl+8` / `Ctrl+9` | Select Tab 1–8 / Select Last Tab |
 | `Ctrl+B` | Toggle Sidebar or Temporarily Show Top Bar in Borderless Mode |
 
 ### Navigation & Actions
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+K` / `Ctrl+Shift+P` | Open Command Palette / Shell Switcher |
-| `Ctrl+F` | Find / Search in Terminal Buffer |
+| `Ctrl+F` | Find in Terminal or Settings |
 | `Ctrl+,` | Open Settings Dashboard |
-| `Esc` | Close Settings / Search / Palette |
+| `Esc` | Dismiss Search / Palette |
 | `Ctrl + Click` | Open URL or Jump to Code in Editor |
 | `Ctrl+Shift+U` | Open Keyboard Link Picker |
 | `Alt+T` | Cycle Theme Preset |

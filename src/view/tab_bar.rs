@@ -11,6 +11,7 @@ use gpui::{
     div, px, relative, rgb, rgba,
 };
 
+use crate::config::ACTION_PALETTE;
 use crate::icons;
 use crate::motion::Motion;
 use crate::theme::Theme;
@@ -558,6 +559,12 @@ impl AtlasView {
 
         let resting_btn_bg = if is_dark_theme { tb.card_hover } else { tb.elevated_bg };
         let resting_btn_border = if is_dark_theme { tb.hairline } else { tb.elevated_border };
+        let shortcut = self.shortcut_label(ACTION_PALETTE);
+        let search_label = if shortcut.is_empty() {
+            "Search".to_owned()
+        } else {
+            format!("Search ({shortcut})")
+        };
 
         let search_capsule = div()
             .id(ElementId::named_usize("topbar-search-capsule", 0))
@@ -579,7 +586,7 @@ impl AtlasView {
                 div()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .child("Search (Ctrl+K)"),
+                    .child(search_label),
             )
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.open_palette(window, cx);

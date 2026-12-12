@@ -3,7 +3,7 @@
 //! `ThemeRegistry` holds the shipped presets: "Dark" — a neutral matte
 //! charcoal sheet (#141413) under a just-lighter chrome (#1C1C1A) — is the
 //! boot default, "Warm Paper" the cream alternative (#FAF6EE over #EFECE4).
-//! Ctrl+Shift+T cycles the presets; the settings page lists them.
+//! The settings page lists the presets.
 //!
 //! Programs can re-theme their own cells at runtime through standard OSC 4 /
 //! OSC 10/11/12 sequences (`\e]11;#101010`): alacritty_terminal routes those

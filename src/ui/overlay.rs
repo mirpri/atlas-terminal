@@ -8,6 +8,7 @@ use gpui::{
     MouseButton, Pixels, Rgba, SharedString, Stateful, Window, canvas, div, px, relative, rgba,
 };
 
+use crate::config::{ACTION_NEW_WINDOW, ACTION_OPEN_SETTINGS, ACTION_PALETTE};
 use crate::discovery::{Launcher, LauncherKind};
 use crate::icons;
 use crate::theme::Theme;
@@ -286,10 +287,13 @@ pub fn profile_menu(
     // --- Section 3: Actions ---
     menu = menu.child(make_header("ACTIONS"));
 
-    // New Window (Ctrl+Shift+N)
+    let shortcut_badge = |action| {
+        let label = view.shortcut_label(action);
+        (!label.is_empty()).then(|| menu_shortcut(label, theme))
+    };
     menu = menu.child(
         menu_row("menu-item-new-window".into(), icons::WINDOW_NEW, "New Window".into())
-            .child(menu_shortcut("Ctrl + Shift + N", theme))
+            .children(shortcut_badge(ACTION_NEW_WINDOW))
             .on_click(cx.listener(|view, _: &ClickEvent, _window, cx| {
                 view.dismiss_profile(cx);
                 view.new_window(cx);
@@ -305,10 +309,9 @@ pub fn profile_menu(
             })),
     );
 
-    // Settings item (Ctrl+,)
     menu = menu.child(
         menu_row("menu-item-settings".into(), icons::SETTINGS, "Settings".into())
-            .child(menu_shortcut("Ctrl + ,", theme))
+            .children(shortcut_badge(ACTION_OPEN_SETTINGS))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.dismiss_profile(cx);
                 view.open_settings_tab(window, cx);
@@ -324,10 +327,9 @@ pub fn profile_menu(
             })),
     );
 
-    // Command palette item (Ctrl+K)
     menu = menu.child(
         menu_row("menu-item-palette".into(), icons::SEARCH, "Command Palette".into())
-            .child(menu_shortcut("Ctrl + K", theme))
+            .children(shortcut_badge(ACTION_PALETTE))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.dismiss_profile(cx);
                 view.open_palette(window, cx);

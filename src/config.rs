@@ -59,6 +59,23 @@ pub const ACTION_FIND: &str = "find";
 pub const ACTION_TOGGLE_SIDEBAR: &str = "toggle_sidebar";
 pub const ACTION_SHOW_TOP_BAR: &str = "show_top_bar";
 pub const ACTION_PROFILE_MENU: &str = "profile_menu";
+pub const ACTION_TOGGLE_SPLIT_LAYOUT: &str = "toggle_split_layout";
+pub const ACTION_FOCUS_PANE_ABOVE: &str = "focus_pane_above";
+pub const ACTION_FOCUS_PANE_BELOW: &str = "focus_pane_below";
+pub const ACTION_SHRINK_PANE: &str = "shrink_pane";
+pub const ACTION_GROW_PANE: &str = "grow_pane";
+pub const ACTION_RESTART_EXITED_PANE: &str = "restart_exited_pane";
+pub const NUMBERED_TAB_ACTIONS: [(&str, &str); 9] = [
+    ("select_tab_1", "Select Tab 1"),
+    ("select_tab_2", "Select Tab 2"),
+    ("select_tab_3", "Select Tab 3"),
+    ("select_tab_4", "Select Tab 4"),
+    ("select_tab_5", "Select Tab 5"),
+    ("select_tab_6", "Select Tab 6"),
+    ("select_tab_7", "Select Tab 7"),
+    ("select_tab_8", "Select Tab 8"),
+    ("select_last_tab", "Select Last Tab"),
+];
 
 const SHORTCUT_SCHEMA: u32 = 3;
 
@@ -80,7 +97,7 @@ pub fn action_display_name(action: &str) -> &'static str {
         ACTION_PREV_TAB => "Previous Tab",
         ACTION_COPY => "Copy Selection",
         ACTION_PASTE => "Paste Clipboard",
-        ACTION_FIND => "Find in Terminal",
+        ACTION_FIND => "Find in Terminal / Settings",
         ACTION_OPEN_SETTINGS => "Open Settings",
         ACTION_ZOOM_IN => "Zoom In (Font Size)",
         ACTION_ZOOM_OUT => "Zoom Out (Font Size)",
@@ -105,7 +122,15 @@ pub fn action_display_name(action: &str) -> &'static str {
         ACTION_TOGGLE_SIDEBAR => "Toggle Sidebar",
         ACTION_SHOW_TOP_BAR => "Show Top Bar (Borderless)",
         ACTION_PROFILE_MENU => "Open Shell / Profile Menu",
-        _ => "Custom Action",
+        ACTION_TOGGLE_SPLIT_LAYOUT => "Toggle Split Layout",
+        ACTION_FOCUS_PANE_ABOVE => "Focus Pane Above",
+        ACTION_FOCUS_PANE_BELOW => "Focus Pane Below",
+        ACTION_SHRINK_PANE => "Shrink Active Pane (5%)",
+        ACTION_GROW_PANE => "Grow Active Pane (5%)",
+        ACTION_RESTART_EXITED_PANE => "Restart Exited Pane",
+        _ => NUMBERED_TAB_ACTIONS.iter()
+            .find_map(|&(id, label)| (action == id).then_some(label))
+            .unwrap_or("Custom Action"),
     }
 }
 
@@ -145,6 +170,15 @@ pub fn default_shortcuts() -> HashMap<String, String> {
     m.insert(ACTION_TOGGLE_SIDEBAR.to_string(), "ctrl+b".to_string());
     m.insert(ACTION_SHOW_TOP_BAR.to_string(), "ctrl+b".to_string());
     m.insert(ACTION_PROFILE_MENU.to_string(), "ctrl+shift+p".to_string());
+    m.insert(ACTION_TOGGLE_SPLIT_LAYOUT.to_string(), "alt+space".to_string());
+    m.insert(ACTION_FOCUS_PANE_ABOVE.to_string(), "alt+up".to_string());
+    m.insert(ACTION_FOCUS_PANE_BELOW.to_string(), "alt+down".to_string());
+    m.insert(ACTION_SHRINK_PANE.to_string(), "alt+shift+left".to_string());
+    m.insert(ACTION_GROW_PANE.to_string(), "alt+shift+right".to_string());
+    m.insert(ACTION_RESTART_EXITED_PANE.to_string(), "r".to_string());
+    for (index, &(action, _)) in NUMBERED_TAB_ACTIONS.iter().enumerate() {
+        m.insert(action.to_string(), format!("ctrl+{}", index + 1));
+    }
     m
 }
 
@@ -176,13 +210,16 @@ fn normalize_shortcuts(shortcuts: &mut HashMap<String, String>, schema: u32) {
 
 pub fn format_keystroke_chord(ks: &Keystroke) -> Option<String> {
     let key = ks.key.to_lowercase();
-    if matches!(
+    if key.is_empty() || matches!(
         key.as_str(),
         "control" | "shift" | "alt" | "super" | "meta" | "windows" | "menu"
     ) {
         return None;
     }
     let mut parts = Vec::new();
+    if ks.modifiers.platform {
+        parts.push("super");
+    }
     if ks.modifiers.control {
         parts.push("ctrl");
     }
@@ -225,6 +262,8 @@ pub fn pretty_shortcut(chord: &str) -> String {
             "ctrl" => "Ctrl".to_string(),
             "shift" => "Shift".to_string(),
             "alt" => "Alt".to_string(),
+            "super" if cfg!(windows) => "Win".to_string(),
+            "super" if cfg!(target_os = "macos") => "Cmd".to_string(),
             "tab" => "Tab".to_string(),
             "enter" => "Enter".to_string(),
             "backspace" => "Backspace".to_string(),
@@ -565,14 +604,8 @@ pub fn load_app_settings() -> AppSettingsFile {
             if s.theme_light.is_empty() {
                 s.theme_light = default_theme_light();
             }
-            if s.shortcut_schema < 2 {
-                s.shortcuts = default_shortcuts();
-                s.shortcut_schema = SHORTCUT_SCHEMA;
-                save_app_settings(&s);
-            } else {
-                normalize_shortcuts(&mut s.shortcuts, s.shortcut_schema);
-                s.shortcut_schema = s.shortcut_schema.max(SHORTCUT_SCHEMA);
-            }
+            normalize_shortcuts(&mut s.shortcuts, s.shortcut_schema);
+            s.shortcut_schema = s.shortcut_schema.max(SHORTCUT_SCHEMA);
             return s;
         }
     }
@@ -641,6 +674,21 @@ mod tests {
         assert_eq!(shortcuts[ACTION_PALETTE], "ctrl+k");
         assert!(!shortcuts.contains_key("toggle_theme"));
         assert!(!shortcuts.contains_key("new_tab_opencode"));
+    }
+
+    #[test]
+    fn shortcut_defaults_fill_missing_actions_without_restoring_cleared_actions() {
+        let mut shortcuts = HashMap::from([
+            (ACTION_NEW_TAB.to_owned(), "ctrl+n".to_owned()),
+            (ACTION_CLOSE_TAB.to_owned(), String::new()),
+        ]);
+
+        normalize_shortcuts(&mut shortcuts, 0);
+
+        assert_eq!(shortcuts[ACTION_NEW_TAB], "ctrl+n");
+        assert!(shortcuts[ACTION_CLOSE_TAB].is_empty());
+        assert_eq!(shortcuts[ACTION_TOGGLE_SPLIT_LAYOUT], "alt+space");
+        assert_eq!(shortcuts[NUMBERED_TAB_ACTIONS[8].0], "ctrl+9");
     }
 
     #[test]

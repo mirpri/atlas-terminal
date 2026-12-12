@@ -400,10 +400,10 @@ impl AtlasView {
 
     pub fn shortcut_for_palette_command(&self, cmd: Command) -> String {
         if cmd == Command::RestartTab && self.active_pane().is_some_and(|pane| pane.exited) {
-            return "R".to_owned();
+            return self.shortcut_label(crate::config::ACTION_RESTART_EXITED_PANE);
         }
         cmd.shortcut_action(self.app_settings.tab_bar_position == "sidebar")
-            .map(|action| crate::config::pretty_shortcut(&self.get_shortcut(action)))
+            .map(|action| self.shortcut_label(action))
             .unwrap_or_default()
     }
 

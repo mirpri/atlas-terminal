@@ -9,8 +9,7 @@ use gpui::Keystroke;
 
 /// Translate a gpui keystroke into the byte sequence a terminal expects.
 ///
-/// Returns `None` for keys we deliberately don't forward (Win key, reserved
-/// Ctrl+Shift chords handled by the UI, unknown keys).
+/// Returns `None` for keys owned by the OS or without a supported terminal encoding.
 pub fn to_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let modifiers = &ks.modifiers;
     if modifiers.platform {
@@ -75,11 +74,6 @@ pub fn to_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
                         return Some(vec![control]);
                     }
                 }
-            }
-
-            // Reserved for the UI layer (tabs, paste, ...).
-            if modifiers.control && modifiers.shift {
-                return None;
             }
 
             if modifiers.control {

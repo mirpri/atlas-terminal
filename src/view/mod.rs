@@ -130,7 +130,7 @@ pub struct AtlasView {
     pub(crate) theme_transition: Option<(Theme, Theme, f32)>,
     /// Terminal font for the cell grid.
     pub(crate) font: Font,
-    /// Active preset index into `registry` (settings pills + Ctrl+Shift+T).
+    /// Active preset index into `registry`.
     pub(crate) theme_id: usize,
     /// Active dark theme preset index into `registry`.
     pub(crate) theme_dark_id: usize,
@@ -153,7 +153,7 @@ pub struct AtlasView {
     pub(crate) about_tab_open: bool,
     /// Workspace (new-tab profile) menu visibility.
     pub(crate) profile_menu: bool,
-    /// Command palette (Ctrl+K / top-bar search icon).
+    /// Command palette visibility.
     pub(crate) palette_open: bool,
     pub(crate) palette_category: crate::ui::palette::PaletteCategory,
     pub(crate) palette_category_menu_open: bool,
@@ -1584,6 +1584,11 @@ impl Render for AtlasView {
             let mut container = div().flex().flex_col().flex_1().relative().child(area);
             if tab.maximized && tab.panes.len() > 1 {
                 let tb_z = theme.clone();
+                let mut zoom_label = format!("Pane {} of {} (Zoomed)", tab.active_pane + 1, tab.panes.len());
+                let shortcut = self.shortcut_label(crate::config::ACTION_TOGGLE_MAXIMIZE);
+                if !shortcut.is_empty() {
+                    zoom_label.push_str(&format!(" • {shortcut} to restore"));
+                }
                 let unzoom_banner = div()
                     .id("unzoom-banner")
                     .absolute()
@@ -1611,7 +1616,7 @@ impl Render for AtlasView {
                         div()
                             .text_size(px(11.5))
                             .text_color(theme.fg)
-                            .child(format!("Pane {} of {} (Zoomed) • Alt+F to restore", tab.active_pane + 1, tab.panes.len())),
+                            .child(zoom_label),
                     )
                     .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                         view.toggle_maximize(cx);

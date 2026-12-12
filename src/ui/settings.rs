@@ -18,7 +18,9 @@ use crate::config::{
     ACTION_SCROLL_PAGE_DOWN, ACTION_SCROLL_TO_TOP, ACTION_SCROLL_TO_BOTTOM,
     ACTION_OPEN_URL_PICKER, ACTION_NEXT_THEME, ACTION_PREV_THEME, ACTION_TOGGLE_DARK_LIGHT,
     ACTION_TOGGLE_MAXIMIZE, ACTION_TOGGLE_SIDEBAR, ACTION_SHOW_TOP_BAR,
-    ACTION_PROFILE_MENU,
+    ACTION_PROFILE_MENU, ACTION_TOGGLE_SPLIT_LAYOUT, ACTION_FOCUS_PANE_ABOVE,
+    ACTION_FOCUS_PANE_BELOW, ACTION_SHRINK_PANE, ACTION_GROW_PANE, ACTION_RESTART_EXITED_PANE,
+    ACTION_SCROLL_LINE_UP, ACTION_SCROLL_LINE_DOWN, NUMBERED_TAB_ACTIONS,
 };
 use crate::discovery::{Launcher, LauncherKind};
 use crate::explorer_integration::{self, Action as ExplorerAction, Status as ExplorerStatus};
@@ -2109,7 +2111,7 @@ impl AtlasView {
                     .iter()
                     .find(|(act, ch)| {
                         act.as_str() != action
-                            && ch.as_str() == current_chord.as_str()
+                            && ch.as_str() == current_chord
                             && shortcut_scopes_overlap(action, act)
                     })
                     .map(|(act, _)| action_display_name(act))
@@ -2149,7 +2151,7 @@ impl AtlasView {
             } else if is_unbound {
                 "None".to_string()
             } else {
-                pretty_shortcut(&current_chord)
+                pretty_shortcut(current_chord)
             };
 
             let keycap_bg = if is_recording {
@@ -2252,40 +2254,16 @@ impl AtlasView {
             ACTION_NEXT_THEME,
             ACTION_PREV_THEME,
             ACTION_TOGGLE_DARK_LIGHT,
+            ACTION_RESTART_EXITED_PANE,
         ];
         let mut tab_window_card = card().child(section_header("Tabs & window"));
         for (i, &act) in tab_window_actions.iter().enumerate() {
             tab_window_card = tab_window_card.child(render_shortcut_row(100 + i, act));
         }
 
-        let render_reference_row = |desc: &'static str, keycaps: &'static str| {
-            shortcut_row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(13.0))
-                        .text_color(sc_label)
-                        .child(desc),
-                )
-                .child(
-                    shortcut_keycap()
-                        .flex_none()
-                        .bg(ref_keycap_bg)
-                        .border_color(ref_keycap_border)
-                        .text_color(sc_label)
-                        .child(keycaps),
-                )
-        };
-
-        let mut built_in_card = card().child(section_header("Built-in tiling shortcuts"));
-        let built_in_list = [
-            ("Toggle Split Layout", "Alt+Space"),
-            ("Focus Pane Above / Below", "Alt+Up / Alt+Down (or Alt+K / Alt+J)"),
-            ("Resize Active Pane (5%)", "Alt+Shift+Arrows"),
-        ];
-        for (label, keycap) in built_in_list {
-            built_in_card = built_in_card.child(render_reference_row(label, keycap));
+        let mut numbered_tabs_card = card().child(section_header("Direct tab selection"));
+        for (i, &(action, _)) in NUMBERED_TAB_ACTIONS.iter().enumerate() {
+            numbered_tabs_card = numbered_tabs_card.child(render_shortcut_row(600 + i, action));
         }
 
         let split_actions = [
@@ -2293,6 +2271,11 @@ impl AtlasView {
             ACTION_SPLIT_VERTICAL,
             ACTION_FOCUS_NEXT_PANE,
             ACTION_FOCUS_PREV_PANE,
+            ACTION_FOCUS_PANE_ABOVE,
+            ACTION_FOCUS_PANE_BELOW,
+            ACTION_TOGGLE_SPLIT_LAYOUT,
+            ACTION_SHRINK_PANE,
+            ACTION_GROW_PANE,
             ACTION_TOGGLE_MAXIMIZE,
         ];
         let mut split_pane_card = card().child(section_header("Split panes"));
@@ -2301,6 +2284,8 @@ impl AtlasView {
         }
 
         let scroll_actions = [
+            ACTION_SCROLL_LINE_UP,
+            ACTION_SCROLL_LINE_DOWN,
             ACTION_SCROLL_PAGE_UP,
             ACTION_SCROLL_PAGE_DOWN,
             ACTION_SCROLL_TO_TOP,
@@ -2353,7 +2338,7 @@ impl AtlasView {
                     ),
             )
             .child(tab_window_card)
-            .child(built_in_card)
+            .child(numbered_tabs_card)
             .child(split_pane_card)
             .child(scroll_card)
             .child(text_card)

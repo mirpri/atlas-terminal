@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use crate::config::{
-    default_shortcuts, format_keystroke_chord, ACTION_CLEAR_SCROLLBACK,
+    AppSettingsFile, format_keystroke_chord, pretty_shortcut, ACTION_CLEAR_SCROLLBACK,
     ACTION_CLOSE_TAB, ACTION_COPY, ACTION_FIND, ACTION_FOCUS_NEXT_PANE, ACTION_FOCUS_PREV_PANE,
     ACTION_FULLSCREEN, ACTION_NEW_TAB, ACTION_NEW_WINDOW, ACTION_NEXT_TAB, ACTION_OPEN_SETTINGS, ACTION_OPEN_URL_PICKER,
     ACTION_PALETTE, ACTION_PASTE, ACTION_PREV_TAB, ACTION_SHOW_TOP_BAR, ACTION_SCROLL_LINE_DOWN, ACTION_SCROLL_LINE_UP,
@@ -20,16 +20,98 @@ use crate::config::{
     ACTION_SCROLL_TO_BOTTOM, ACTION_SCROLL_TO_TOP, ACTION_SELECT_ALL, ACTION_SPLIT_HORIZONTAL,
     ACTION_SPLIT_VERTICAL, ACTION_TOGGLE_MAXIMIZE, ACTION_TOGGLE_SIDEBAR,
     ACTION_NEXT_THEME, ACTION_PREV_THEME, ACTION_TOGGLE_DARK_LIGHT, ACTION_ZOOM_IN,
-    ACTION_ZOOM_OUT, ACTION_ZOOM_RESET, ACTION_PROFILE_MENU,
+    ACTION_ZOOM_OUT, ACTION_ZOOM_RESET, ACTION_PROFILE_MENU, ACTION_TOGGLE_SPLIT_LAYOUT,
+    ACTION_FOCUS_PANE_ABOVE, ACTION_FOCUS_PANE_BELOW, ACTION_SHRINK_PANE,
+    ACTION_GROW_PANE, ACTION_RESTART_EXITED_PANE, NUMBERED_TAB_ACTIONS,
 };
 use crate::keymap;
 use crate::session::Profile;
 use crate::theme::Theme;
+use crate::tiling::Direction;
 use crate::ui::query_input::QueryInput;
 use crate::url::DetectedUrl;
 use crate::workspace::{Pane, SplitAxis};
 
 use super::AtlasView;
+
+fn shortcut_action(
+    settings: &AppSettingsFile,
+    chord: &str,
+    settings_open: bool,
+    pane_exited: bool,
+) -> Option<&'static str> {
+    if chord.is_empty() {
+        return None;
+    }
+
+    let window_actions = [
+        ACTION_OPEN_SETTINGS, ACTION_PALETTE, ACTION_NEXT_TAB, ACTION_PREV_TAB,
+        ACTION_NEW_TAB, ACTION_CLOSE_TAB, ACTION_FIND,
+    ];
+    let layout_action = match settings.tab_bar_position.as_str() {
+        "sidebar" => Some(ACTION_TOGGLE_SIDEBAR),
+        "borderless" => Some(ACTION_SHOW_TOP_BAR),
+        _ => None,
+    };
+    let terminal_actions = [
+        ACTION_NEW_WINDOW, ACTION_NEXT_THEME, ACTION_PREV_THEME, ACTION_TOGGLE_DARK_LIGHT,
+        ACTION_SPLIT_VERTICAL, ACTION_SPLIT_HORIZONTAL, ACTION_TOGGLE_SPLIT_LAYOUT,
+        ACTION_FOCUS_NEXT_PANE, ACTION_FOCUS_PREV_PANE, ACTION_FOCUS_PANE_ABOVE,
+        ACTION_FOCUS_PANE_BELOW, ACTION_SHRINK_PANE, ACTION_GROW_PANE,
+        ACTION_TOGGLE_MAXIMIZE, ACTION_PROFILE_MENU, ACTION_FULLSCREEN,
+        ACTION_CLEAR_SCROLLBACK, ACTION_COPY, ACTION_PASTE, ACTION_ZOOM_IN,
+        ACTION_ZOOM_OUT, ACTION_ZOOM_RESET, ACTION_SELECT_ALL, ACTION_SCROLL_LINE_UP,
+        ACTION_SCROLL_LINE_DOWN, ACTION_SCROLL_PAGE_UP, ACTION_SCROLL_PAGE_DOWN,
+        ACTION_SCROLL_TO_TOP, ACTION_SCROLL_TO_BOTTOM, ACTION_OPEN_URL_PICKER,
+    ];
+
+    window_actions
+        .into_iter()
+        .chain(layout_action)
+        .chain(terminal_actions.into_iter().filter(|_| !settings_open))
+        .chain(NUMBERED_TAB_ACTIONS.iter().map(|&(action, _)| action))
+        .chain((!settings_open && pane_exited).then_some(ACTION_RESTART_EXITED_PANE))
+        .find(|action| settings.shortcuts.get(*action).is_some_and(|binding| binding == chord))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_default_shortcuts_can_be_replaced_and_cleared() {
+        let mut settings = AppSettingsFile::default();
+        for (action, default) in crate::config::default_shortcuts() {
+            settings.tab_bar_position = if action == ACTION_SHOW_TOP_BAR {
+                "borderless".to_owned()
+            } else {
+                "sidebar".to_owned()
+            };
+            let exited = action == ACTION_RESTART_EXITED_PANE;
+            assert_eq!(shortcut_action(&settings, &default, false, exited), Some(action.as_str()));
+
+            settings.shortcuts.insert(action.clone(), "ctrl+n".to_owned());
+            assert_eq!(shortcut_action(&settings, "ctrl+n", false, exited), Some(action.as_str()));
+            assert_eq!(shortcut_action(&settings, &default, false, exited), None);
+
+            settings.shortcuts.insert(action.clone(), String::new());
+            assert_eq!(shortcut_action(&settings, "ctrl+n", false, exited), None);
+            assert_eq!(shortcut_action(&settings, &default, false, exited), None);
+            settings.shortcuts.insert(action, default);
+        }
+    }
+
+    #[test]
+    fn former_aliases_follow_the_current_action_and_context() {
+        let settings = AppSettingsFile::default();
+        assert_eq!(shortcut_action(&settings, "ctrl+shift+p", false, false), Some(ACTION_PROFILE_MENU));
+        assert_eq!(shortcut_action(&settings, "ctrl+f", true, false), Some(ACTION_FIND));
+        for old_alias in ["ctrl+w", "ctrl+v", "alt+h", "shift+up", "ctrl+shift+t"] {
+            assert_eq!(shortcut_action(&settings, old_alias, false, false), None);
+        }
+        assert_eq!(shortcut_action(&settings, "r", false, false), None);
+    }
+}
 
 impl AtlasView {
     pub(crate) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -214,17 +296,15 @@ impl AtlasView {
         cx.notify();
     }
 
-    pub fn get_shortcut(&self, action: &str) -> String {
+    pub(crate) fn get_shortcut(&self, action: &str) -> &str {
         self.app_settings
             .shortcuts
             .get(action)
-            .cloned()
-            .unwrap_or_else(|| {
-                default_shortcuts()
-                    .get(action)
-                    .cloned()
-                    .unwrap_or_default()
-            })
+            .map_or("", String::as_str)
+    }
+
+    pub(crate) fn shortcut_label(&self, action: &str) -> String {
+        pretty_shortcut(self.get_shortcut(action))
     }
 
     pub fn get_default_profile(&self) -> Profile {
@@ -608,33 +688,31 @@ impl AtlasView {
             return;
         }
 
-        // When What's New tab is open, Esc or Ctrl+W closes it.
+        let chord = format_keystroke_chord(ks);
+        let chord = chord.as_deref();
+
+        // What's New handles dismissal while it has focus.
         if self.about_open {
-            if key == "escape" || key == "esc" || (modifiers.control && (key == "w" || key == "W")) {
+            if matches!(key, "escape" | "esc") || chord == Some(self.get_shortcut(ACTION_CLOSE_TAB)) {
                 self.close_about(window, cx);
-                return;
+                cx.stop_propagation();
             }
             return;
         }
 
         if let Some(target) = self.focused_query(window) {
-            let chord = format_keystroke_chord(ks);
-            if modifiers.control && key.eq_ignore_ascii_case("v") && !modifiers.shift && !modifiers.alt {
+            if chord == Some(self.get_shortcut(ACTION_PASTE)) {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.commit_query(target, None, &text, cx);
                 }
                 cx.stop_propagation();
             } else {
                 match target {
-                    QueryTarget::Search if chord.as_deref().is_some_and(|chord| {
-                        chord == "ctrl+f" || chord == self.get_shortcut(ACTION_FIND)
-                    }) => {
+                    QueryTarget::Search if chord == Some(self.get_shortcut(ACTION_FIND)) => {
                         self.close_search(window, cx);
                         cx.stop_propagation();
                     }
-                    QueryTarget::Palette if chord.as_deref().is_some_and(|chord| {
-                        matches!(chord, "ctrl+k" | "ctrl+shift+p") || chord == self.get_shortcut(ACTION_PALETTE)
-                    }) => {
+                    QueryTarget::Palette if chord == Some(self.get_shortcut(ACTION_PALETTE)) => {
                         self.close_palette(window, cx);
                         cx.stop_propagation();
                     }
@@ -676,391 +754,34 @@ impl AtlasView {
             // Overlays checked: if none were active, fall through to terminal/shell!
         }
 
-                // Handle Settings Live Search typing
-        if self.settings_open {
-            if let Some(chord) = format_keystroke_chord(ks) {
-                if chord == "ctrl+f" {
-                    self.settings_search_active = true;
-                    cx.notify();
-                    return;
-                }
+        // Handle text entry while the settings search is active.
+        if self.settings_open && self.settings_search_active && chord != Some(self.get_shortcut(ACTION_FIND)) {
+            if key == "backspace" {
+                self.settings_search_query.pop();
+                cx.notify();
+                return;
             }
-            if self.settings_search_active {
-                if key == "backspace" {
-                    self.settings_search_query.pop();
+            if !modifiers.control && !modifiers.alt && !modifiers.platform {
+                if let Some(c) = &ks.key_char {
+                    self.settings_search_query.push_str(c);
                     cx.notify();
                     return;
-                }
-                if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
-                    if let Some(c) = &ks.key_char {
-                        self.settings_search_query.push_str(c);
-                        cx.notify();
-                        return;
-                    } else if ks.key.chars().count() == 1 {
-                        self.settings_search_query.push_str(&ks.key);
-                        cx.notify();
-                        return;
-                    }
+                } else if key.chars().count() == 1 {
+                    self.settings_search_query.push_str(key);
+                    cx.notify();
+                    return;
                 }
             }
         }
 
-        // Dynamic shortcuts matching
-        if let Some(chord) = format_keystroke_chord(ks) {
-            if chord == self.get_shortcut(ACTION_OPEN_SETTINGS) {
-                self.open_settings_tab(window, cx);
-                return;
-            }
-
-            if chord == self.get_shortcut(ACTION_PALETTE) || chord == "ctrl+k" || chord == "ctrl+shift+p" {
-                self.open_palette(window, cx);
-                return;
-            }
-            if chord == "ctrl+tab" || chord == "ctrl+shift+]" || chord == "ctrl+pagedown" || chord == self.get_shortcut(ACTION_NEXT_TAB) {
-                self.cycle(1, window, cx);
-                return;
-            }
-            if chord == "ctrl+shift+tab" || chord == "ctrl+shift+[" || chord == "ctrl+pageup" || chord == self.get_shortcut(ACTION_PREV_TAB) {
-                self.cycle(-1, window, cx);
-                return;
-            }
-            if chord == "ctrl+t" || chord == self.get_shortcut(ACTION_NEW_TAB) {
-                self.new_tab(self.get_default_profile(), cx);
-                self.focus_main(window);
-                return;
-            }
-            if chord == "ctrl+w" || chord == "ctrl+shift+w" || chord == "alt+w" || chord == "alt+q" || chord == self.get_shortcut(ACTION_CLOSE_TAB) {
-                self.close_pane(cx);
-                self.focus_main(window);
-                return;
-            }
-
-            if !self.settings_open && (chord == self.get_shortcut(ACTION_FIND) || chord == "ctrl+f") {
-                self.open_search(window, cx);
-                return;
-            }
-            match self.app_settings.tab_bar_position.as_str() {
-                "sidebar" if chord == self.get_shortcut(ACTION_TOGGLE_SIDEBAR) => {
-                    self.cycle_sidebar_mode(cx);
-                    return;
-                }
-                "borderless" if chord == self.get_shortcut(ACTION_SHOW_TOP_BAR) => {
-                    self.reveal_borderless_top_bar(cx);
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-
-            if !self.settings_open {
-                // New Window (Ctrl+Shift+N):
-                if chord == "ctrl+shift+n" || chord == self.get_shortcut(ACTION_NEW_WINDOW) {
-                    self.new_window(cx);
-                    return;
-                }
-                // Next Theme preset (Alt+T / Ctrl+Shift+T):
-                if chord == "alt+t" || chord == "ctrl+shift+t" || chord == self.get_shortcut(ACTION_NEXT_THEME) {
-                    self.next_theme(cx);
-                    return;
-                }
-                // Previous Theme preset (Alt+Shift+T):
-                if chord == "alt+shift+t" || chord == self.get_shortcut(ACTION_PREV_THEME) {
-                    self.prev_theme(cx);
-                    return;
-                }
-                // Toggle Dark / Light mode (Ctrl+Shift+L / Alt+Shift+D):
-                if chord == "ctrl+shift+l"
-                    || chord == "alt+shift+d"
-                    || chord == self.get_shortcut(ACTION_TOGGLE_DARK_LIGHT)
-                {
-                    self.toggle_theme(cx);
-                    return;
-                }
-                // Linux Tiling & Kitty split pane chords (Alt+Enter / Alt+V / Ctrl+Shift+Enter / Ctrl+Shift+E):
-                let is_split_vertical = chord == "alt+enter"
-                    || chord == "alt+v"
-                    || chord == "ctrl+shift+enter"
-                    || chord == "ctrl+shift+e"
-                    || chord == self.get_shortcut(ACTION_SPLIT_VERTICAL)
-                    || (modifiers.alt && (key == "enter" || key == "return" || key == "\r" || key == "\n"));
-                if is_split_vertical {
-                    self.split_active(SplitAxis::Columns, cx);
-                    self.focus_main(window);
-                    return;
-                }
-
-                let is_split_horizontal = chord == "alt+d"
-                    || chord == "ctrl+shift+d"
-                    || chord == "ctrl+shift+o"
-                    || chord == "alt+shift+h"
-                    || chord == self.get_shortcut(ACTION_SPLIT_HORIZONTAL)
-                    || (modifiers.alt && (key == "d" || key == "D"));
-                if is_split_horizontal {
-                    self.split_active(SplitAxis::Rows, cx);
-                    self.focus_main(window);
-                    return;
-                }
-                // Tiling layout axis toggle (Columns ↔ Rows):
-                if chord == "alt+space" || chord == "alt+s" || chord == "ctrl+shift+\\" || chord == "ctrl+\\" {
-                    self.toggle_split_axis(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                // Tiling pane directional navigation (Hyprland spatial: Alt+H/J/K/L + Alt+Arrows):
-                if chord == "alt+l" || chord == "alt+right" || chord == self.get_shortcut(ACTION_FOCUS_NEXT_PANE) {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            if let Some(next) = tab.tile_tree.find_neighbor(tab.active_pane, crate::tiling::Direction::Right) {
-                                tab.active_pane = next;
-                            } else {
-                                tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
-                            }
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                if chord == "alt+h" || chord == "alt+left" || chord == self.get_shortcut(ACTION_FOCUS_PREV_PANE) {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            if let Some(prev) = tab.tile_tree.find_neighbor(tab.active_pane, crate::tiling::Direction::Left) {
-                                tab.active_pane = prev;
-                            } else {
-                                tab.active_pane = if tab.active_pane == 0 { tab.panes.len() - 1 } else { tab.active_pane - 1 };
-                            }
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                if chord == "alt+k" || chord == "alt+up" {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            if let Some(up) = tab.tile_tree.find_neighbor(tab.active_pane, crate::tiling::Direction::Up) {
-                                tab.active_pane = up;
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
-                }
-                if chord == "alt+j" || chord == "alt+down" {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            if let Some(down) = tab.tile_tree.find_neighbor(tab.active_pane, crate::tiling::Direction::Down) {
-                                tab.active_pane = down;
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
-                }
-                // Tiling pane resizing (Alt+Ctrl+Arrows, Alt+Ctrl+H/J/K/L, Alt+Shift+Arrows):
-                if chord == "ctrl+alt+left" || chord == "ctrl+alt+h" || chord == "alt+shift+left" {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            tab.tile_tree.adjust_active_ratio(tab.active_pane, -0.05);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                if chord == "ctrl+alt+right" || chord == "ctrl+alt+l" || chord == "alt+shift+right" {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            tab.tile_tree.adjust_active_ratio(tab.active_pane, 0.05);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                if chord == "ctrl+alt+up" || chord == "ctrl+alt+k" || chord == "alt+shift+up" {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            tab.tile_tree.adjust_active_ratio(tab.active_pane, -0.05);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                if chord == "ctrl+alt+down" || chord == "ctrl+alt+j" || chord == "alt+shift+down" {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            tab.tile_tree.adjust_active_ratio(tab.active_pane, 0.05);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                // Tiling pane zoom / maximize (Alt+Z / Alt+F / Alt+M / Ctrl+Shift+M):
-                if chord == "alt+z" || chord == "alt+f" || chord == "alt+m" || chord == "ctrl+shift+m" || chord == self.get_shortcut(ACTION_TOGGLE_MAXIMIZE) {
-                    self.toggle_maximize(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                // Shell / Profile Switcher shortcuts:
-                if chord == self.get_shortcut(ACTION_PROFILE_MENU) || chord == "ctrl+shift+p" || chord == "ctrl+alt+t" {
-                    self.toggle_profile_menu(cx);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_FULLSCREEN) {
-                    self.native.toggle_fullscreen();
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_CLEAR_SCROLLBACK) {
-                    self.write_to_shell(b"\x1b[3J\x1b[H\x1b[2J");
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_COPY) {
-                    self.copy_selection(cx);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_PASTE) {
-                    self.paste(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_ZOOM_IN) {
-                    let cur = self.active_font_size();
-                    self.adjust_font_size(cur + 1.0, cx);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_ZOOM_OUT) {
-                    let cur = self.active_font_size();
-                    self.adjust_font_size(cur - 1.0, cx);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_ZOOM_RESET) {
-                    self.reset_font_size(cx);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_SELECT_ALL) {
-                    self.select_all_viewport(cx);
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_SCROLL_LINE_UP)
-                    || chord == "ctrl+shift+up"
-                    || chord == "shift+up"
-                {
-                    self.scroll(1);
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_SCROLL_LINE_DOWN)
-                    || chord == "ctrl+shift+down"
-                    || chord == "shift+down"
-                {
-                    self.scroll(-1);
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_SCROLL_PAGE_UP) {
-                    self.scroll(15);
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_SCROLL_PAGE_DOWN) {
-                    self.scroll(-15);
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_SCROLL_TO_TOP) {
-                    self.scroll(100_000);
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_SCROLL_TO_BOTTOM) {
-                    self.scroll(-100_000);
-                    cx.notify();
-                    return;
-                }
-                if chord == self.get_shortcut(ACTION_OPEN_URL_PICKER) {
-                    self.open_buffer_urls(window, cx);
-                    return;
-                }
-            }
-
-        }
-
-        // Mouseless shortcut: Ctrl+1 through Ctrl+9 to switch tabs directly
-        if modifiers.control && !modifiers.shift && !modifiers.alt {
-            if let Ok(num) = key.parse::<usize>() {
-                if (1..=9).contains(&num) && self.select_numbered_tab(num, window, cx) {
-                    return;
-                }
-            }
-
-            match key {
-                "0" => {
-                    self.reset_font_size(cx);
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        if self.settings_open {
+        if let Some(chord) = chord
+            && self.handle_shortcut(chord, window, cx)
+        {
+            cx.stop_propagation();
             return;
         }
-
-        // Mouseless shortcut: Alt+Arrows (only when Ctrl is NOT held) to cycle focus between split panes
-        if modifiers.alt && !modifiers.control && !modifiers.shift {
-            match key {
-                "arrowright" | "arrowdown" | "right" | "down" => {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                "arrowleft" | "arrowup" | "left" | "up" => {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        if tab.panes.len() > 1 {
-                            tab.active_pane = if tab.active_pane == 0 {
-                                tab.panes.len() - 1
-                            } else {
-                                tab.active_pane - 1
-                            };
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Standard terminal behavior: Ctrl+C copies if there is an active text selection,
-        // otherwise falls through to the keymap (SIGINT); Ctrl+V always pastes.
-        if modifiers.control && !modifiers.shift && !modifiers.alt {
-            match key {
-                "c" => {
-                    let has_selection = self.active_pane().map(|p| {
-                        let s = p.session.borrow();
-                        s.term.selection.is_some()
-                            && s.term.selection_to_string().map(|t| !t.is_empty()).unwrap_or(false)
-                    }).unwrap_or(false);
-                    if has_selection {
-                        self.copy_selection(cx);
-                        if let Some(p) = self.active_pane() {
-                            p.session.borrow_mut().clear_selection();
-                        }
-                        cx.notify();
-                        return;
-                    }
-                    // No selection: let Ctrl+C reach `keymap::to_bytes` as \x03.
-                }
-                "v" => {
-                    self.paste(cx);
-                    self.focus_main(window);
-                    return;
-                }
-                _ => {}
-            }
+        if self.settings_open {
+            return;
         }
 
         // Escape: deselect text if active
@@ -1074,67 +795,7 @@ impl AtlasView {
             }
         }
 
-        // App-level chords (swallowed so they never leak into the shell).
-        if modifiers.control && modifiers.shift {
-            match key {
-                "t" => self.next_theme(cx),
-                "l" => self.toggle_theme(cx),
-                "m" => {
-                    self.toggle_maximize(cx);
-                    self.focus_main(window);
-                }
-                "p" => self.open_palette(window, cx),
-                "o" => self.open_buffer_urls(window, cx),
-                "a" => self.select_all_viewport(cx),
-                "arrowup" | "up" => {
-                    self.scroll(1);
-                    cx.notify();
-                    return;
-                }
-                "arrowdown" | "down" => {
-                    self.scroll(-1);
-                    cx.notify();
-                    return;
-                }
-                "{" | "[" => self.cycle(-1, window, cx),
-                "}" | "]" => self.cycle(1, window, cx),
-                _ => {}
-            }
-            return;
-        }
-
-        if modifiers.shift && !modifiers.control && !modifiers.alt {
-            match key {
-                "pageup" => {
-                    self.scroll(15);
-                    cx.notify();
-                    return;
-                }
-                "pagedown" => {
-                    self.scroll(-15);
-                    cx.notify();
-                    return;
-                }
-                "home" => {
-                    self.scroll(100_000);
-                    cx.notify();
-                    return;
-                }
-                "end" => {
-                    self.scroll(-100_000);
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        // Dead pane: only R restarts it.
-        if self.active_pane().map(|pane| pane.exited).unwrap_or(false) {
-            if !modifiers.control && !modifiers.alt && key == "r" {
-                let index = self.active;
-                self.restart_tab(index, cx);
-            }
+        if self.active_pane().is_some_and(|pane| pane.exited) {
             return;
         }
 
@@ -1195,6 +856,131 @@ impl AtlasView {
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    fn handle_shortcut(&mut self, chord: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let pane_exited = self.active_pane().is_some_and(|pane| pane.exited);
+        let Some(action) = shortcut_action(&self.app_settings, chord, self.settings_open, pane_exited) else {
+            return false;
+        };
+        match action {
+            ACTION_OPEN_SETTINGS => self.open_settings_tab(window, cx),
+            ACTION_PALETTE => self.open_palette(window, cx),
+            ACTION_NEXT_TAB => self.cycle(1, window, cx),
+            ACTION_PREV_TAB => self.cycle(-1, window, cx),
+            ACTION_NEW_TAB => {
+                self.new_tab(self.get_default_profile(), cx);
+                self.focus_main(window);
+            }
+            ACTION_CLOSE_TAB => {
+                self.close_pane(cx);
+                self.focus_main(window);
+            }
+            ACTION_FIND if self.settings_open => {
+                self.settings_search_active = true;
+                cx.notify();
+            }
+            ACTION_FIND => self.open_search(window, cx),
+            ACTION_TOGGLE_SIDEBAR => self.cycle_sidebar_mode(cx),
+            ACTION_SHOW_TOP_BAR => {
+                self.reveal_borderless_top_bar(cx);
+                cx.notify();
+            }
+            ACTION_NEW_WINDOW => self.new_window(cx),
+            ACTION_NEXT_THEME => self.next_theme(cx),
+            ACTION_PREV_THEME => self.prev_theme(cx),
+            ACTION_TOGGLE_DARK_LIGHT => self.toggle_theme(cx),
+            ACTION_SPLIT_VERTICAL | ACTION_SPLIT_HORIZONTAL => {
+                let axis = if action == ACTION_SPLIT_VERTICAL {
+                    SplitAxis::Columns
+                } else {
+                    SplitAxis::Rows
+                };
+                self.split_active(axis, cx);
+                self.focus_main(window);
+            }
+            ACTION_TOGGLE_SPLIT_LAYOUT => {
+                self.toggle_split_axis(cx);
+                self.focus_main(window);
+            }
+            ACTION_FOCUS_NEXT_PANE | ACTION_FOCUS_PREV_PANE
+            | ACTION_FOCUS_PANE_ABOVE | ACTION_FOCUS_PANE_BELOW => {
+                let direction = match action {
+                    ACTION_FOCUS_NEXT_PANE => Direction::Right,
+                    ACTION_FOCUS_PREV_PANE => Direction::Left,
+                    ACTION_FOCUS_PANE_ABOVE => Direction::Up,
+                    _ => Direction::Down,
+                };
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| tab.panes.len() > 1) else {
+                    return false;
+                };
+                let next = tab.tile_tree.find_neighbor(tab.active_pane, direction)
+                    .or_else(|| match direction {
+                        Direction::Right => Some((tab.active_pane + 1) % tab.panes.len()),
+                        Direction::Left => Some((tab.active_pane + tab.panes.len() - 1) % tab.panes.len()),
+                        _ => None,
+                    });
+                let Some(next) = next else {
+                    return false;
+                };
+                tab.active_pane = next;
+                cx.notify();
+            }
+            ACTION_SHRINK_PANE | ACTION_GROW_PANE => {
+                let delta = if action == ACTION_SHRINK_PANE { -0.05 } else { 0.05 };
+                let Some(tab) = self.tabs.get_mut(self.active) else {
+                    return false;
+                };
+                if !tab.tile_tree.adjust_active_ratio(tab.active_pane, delta) {
+                    return false;
+                }
+                cx.notify();
+            }
+            ACTION_TOGGLE_MAXIMIZE => {
+                self.toggle_maximize(cx);
+                self.focus_main(window);
+            }
+            ACTION_PROFILE_MENU => self.toggle_profile_menu(cx),
+            ACTION_FULLSCREEN => {
+                self.native.toggle_fullscreen();
+                cx.notify();
+            }
+            ACTION_CLEAR_SCROLLBACK => {
+                self.write_to_shell(b"\x1b[3J\x1b[H\x1b[2J");
+                cx.notify();
+            }
+            ACTION_COPY => self.copy_selection(cx),
+            ACTION_PASTE => {
+                self.paste(cx);
+                self.focus_main(window);
+            }
+            ACTION_ZOOM_IN => self.adjust_font_size(self.active_font_size() + 1.0, cx),
+            ACTION_ZOOM_OUT => self.adjust_font_size(self.active_font_size() - 1.0, cx),
+            ACTION_ZOOM_RESET => self.reset_font_size(cx),
+            ACTION_SELECT_ALL => self.select_all_viewport(cx),
+            ACTION_SCROLL_LINE_UP | ACTION_SCROLL_LINE_DOWN | ACTION_SCROLL_PAGE_UP
+            | ACTION_SCROLL_PAGE_DOWN | ACTION_SCROLL_TO_TOP | ACTION_SCROLL_TO_BOTTOM => {
+                let lines = match action {
+                    ACTION_SCROLL_LINE_UP => 1,
+                    ACTION_SCROLL_LINE_DOWN => -1,
+                    ACTION_SCROLL_PAGE_UP => 15,
+                    ACTION_SCROLL_PAGE_DOWN => -15,
+                    ACTION_SCROLL_TO_TOP => 100_000,
+                    _ => -100_000,
+                };
+                self.scroll(lines);
+                cx.notify();
+            }
+            ACTION_OPEN_URL_PICKER => self.open_buffer_urls(window, cx),
+            ACTION_RESTART_EXITED_PANE => self.restart_tab(self.active, cx),
+            _ => {
+                let Some(index) = NUMBERED_TAB_ACTIONS.iter().position(|&(id, _)| id == action) else {
+                    return false;
+                };
+                return self.select_numbered_tab(index + 1, window, cx);
+            }
+        }
+        true
     }
 
     fn trigger_typing_effects(&mut self, is_backspace: bool, is_enter: bool, is_printable: bool) {
