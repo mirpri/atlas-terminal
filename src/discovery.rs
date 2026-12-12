@@ -177,6 +177,8 @@ struct ToolPreferences {
     hidden: Vec<String>,
     hidden_groups: HashSet<LauncherKind>,
     order: HashMap<LauncherKind, Vec<String>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    arguments: HashMap<String, String>,
 }
 
 impl ToolPreferences {
@@ -322,11 +324,65 @@ impl UserProfile {
         self.tool_preferences = edit_tool_preferences(&profile_dir(), |prefs| {
             prefs.manual_paths_mut(kind).retain(|existing| !same_tool_path(existing, path));
             prefs.hidden.retain(|entry| !same_tool_path(entry, &id));
+            prefs.arguments.retain(|entry, _| !same_tool_path(entry, &id));
             if let Some(order) = prefs.order.get_mut(&kind) {
                 order.retain(|entry| !same_tool_path(entry, &id));
             }
         })?;
         Ok(())
+    }
+
+    pub(crate) fn launcher_id(&self, profile: &Profile) -> String {
+        if matches!(profile, Profile::CustomTool { .. }) {
+            if let Some(launcher) = self.all_tool_launchers().find(|entry| &entry.profile == profile) {
+                return launcher.id;
+            }
+        }
+        profile.to_serialized_id()
+    }
+
+    pub(crate) fn launcher_arguments(&self, id: &str) -> Option<&str> {
+        self.tool_preferences.arguments.iter()
+            .find(|(key, _)| same_tool_path(key, id))
+            .map(|(_, arguments)| arguments.as_str())
+    }
+
+    pub(crate) fn set_launcher_arguments(&mut self, id: &str, arguments: Option<&str>) -> anyhow::Result<()> {
+        self.set_launcher_arguments_at(&profile_dir(), id, arguments)
+    }
+
+    fn set_launcher_arguments_at(&mut self, dir: &Path, id: &str, arguments: Option<&str>) -> anyhow::Result<()> {
+        anyhow::ensure!(!id.starts_with("ssh:"), "SSH hosts use the OpenSSH configuration");
+        let arguments = arguments.map(str::trim);
+        if let Some(arguments) = arguments {
+            let parsed = crate::session::parse_profile_arguments(arguments)?;
+            if !parsed.is_empty() && cfg!(windows) && self.explorer_launchers().any(|launcher| {
+                same_tool_path(&launcher.id, id)
+                    && Path::new(launcher.path).extension().and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+            }) {
+                crate::session::validate_batch_arguments(&parsed)?;
+            }
+        }
+        self.tool_preferences = edit_tool_preferences(dir, |prefs| {
+            prefs.arguments.retain(|entry, _| !same_tool_path(entry, id));
+            if let Some(arguments) = arguments {
+                prefs.arguments.insert(id.to_owned(), arguments.to_owned());
+            }
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_profile(&self, id: &str) -> Profile {
+        if id.starts_with("tool:") || id.starts_with("custom-tool:") {
+            if let Some(launcher) = self.all_tool_launchers().find(|entry| {
+                same_tool_path(&entry.id, id)
+                    || same_tool_path(&entry.profile.to_serialized_id(), id)
+            }) {
+                return launcher.profile;
+            }
+        }
+        Profile::from_name(id)
     }
 
     pub fn is_launcher_hidden(&self, id: &str) -> bool {
@@ -1042,17 +1098,7 @@ pub fn git_bash_candidates() -> Vec<String> {
 }
 
 #[cfg(windows)]
-pub fn ensure_opencode_binary_link() {
-    let local = match std::env::var_os("LOCALAPPDATA") {
-        Some(l) => PathBuf::from(l),
-        None => return,
-    };
-    let pnpm_bin = local.join("pnpm").join("bin");
-    let target_exe = pnpm_bin.join("opencode.exe");
-    if !pnpm_bin.is_dir() {
-        let _ = std::fs::create_dir_all(&pnpm_bin);
-    }
-
+fn find_pnpm_opencode_binary(local: &Path) -> Option<PathBuf> {
     let mut latest_candidate: Option<PathBuf> = None;
     let mut latest_mtime = std::time::SystemTime::UNIX_EPOCH;
 
@@ -1109,70 +1155,17 @@ pub fn ensure_opencode_binary_link() {
         }
     }
 
-    if let Some(candidate) = latest_candidate {
-        let needs_copy = match (target_exe.metadata(), candidate.metadata()) {
-            (Ok(tm), Ok(cm)) => tm.len() != cm.len(),
-            _ => true,
-        };
-        if needs_copy {
-            let _ = std::fs::remove_file(&target_exe);
-            let _ = std::fs::copy(&candidate, &target_exe);
-        }
-    }
-
-    // Repair pnpm wrapper shims if broken or pointing to stale hashes
-    repair_pnpm_opencode_shims(&pnpm_bin);
-}
-
-#[cfg(windows)]
-fn repair_pnpm_opencode_shims(pnpm_bin: &Path) {
-    let ps1_shim = pnpm_bin.join("opencode.ps1");
-    let cmd_shim = pnpm_bin.join("opencode.cmd");
-    let target_exe = pnpm_bin.join("opencode.exe");
-
-    if target_exe.is_file() {
-        if ps1_shim.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&ps1_shim) {
-                if content.contains("/global/v11/") && !content.contains("Join-Path $basedir \"opencode.exe\"") {
-                    let fixed_ps1 = "#!/usr/bin/env pwsh\n\
-$basedir = Split-Path $MyInvocation.MyCommand.Definition -Parent\n\
-$target = Join-Path $basedir \"opencode.exe\"\n\
-if (-not (Test-Path $target)) {\n\
-    $found = Resolve-Path \"$basedir/../global/v11/*/node_modules/@opencode/cli/bin/opencode.exe\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -Last 1\n\
-    if ($found) { $target = $found }\n\
-}\n\
-if ($MyInvocation.ExpectingInput) {\n\
-    $input | & $target $args\n\
-} else {\n\
-    & $target $args\n\
-}\n\
-exit $LASTEXITCODE\n";
-                    let _ = std::fs::write(&ps1_shim, fixed_ps1);
-                }
-            }
-        }
-
-        if cmd_shim.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&cmd_shim) {
-                if content.contains("\\global\\v11\\") && !content.contains("%~dp0\\opencode.exe") {
-                    let fixed_cmd = "@SETLOCAL\r\n\
-@IF EXIST \"%~dp0\\opencode.exe\" (\r\n\
-  @\"%~dp0\\opencode.exe\" %*\r\n\
-) ELSE (\r\n\
-  @\"%~dp0\\..\\global\\v11\\6778c4801c795a91f7162d2c5e61c64b62eb29408dbf407e4bd7d76eef2ea239\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*\r\n\
-)\r\n";
-                    let _ = std::fs::write(&cmd_shim, fixed_cmd);
-                }
-            }
-        }
-    }
+    latest_candidate
 }
 
 /// Find a CLI tool on the system using fast file existence checks.
 pub fn find_tool_in_system(tool_name: &str) -> Option<String> {
     #[cfg(windows)]
-    if tool_name == "opencode" {
-        ensure_opencode_binary_link();
+    if tool_name == "opencode"
+        && let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && let Some(path) = find_pnpm_opencode_binary(Path::new(&local))
+    {
+        return Some(path.to_string_lossy().into_owned());
     }
 
     // 1. Well-known package manager directories
@@ -1232,237 +1225,27 @@ pub fn find_executable_on_path(name: &str) -> Option<String> {
     None
 }
 
-#[cfg(windows)]
-fn query_registry_path(hkey: isize, subkey: &str) -> Option<String> {
-    use std::os::windows::ffi::OsStrExt;
-
-    unsafe extern "system" {
-        fn RegOpenKeyExW(
-            hKey: isize,
-            lpSubKey: *const u16,
-            ulOptions: u32,
-            samDesired: u32,
-            phkResult: *mut isize,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hKey: isize,
-            lpValueName: *const u16,
-            lpReserved: *mut u32,
-            lpType: *mut u32,
-            lpData: *mut u8,
-            lpcbData: *mut u32,
-        ) -> i32;
-        fn RegCloseKey(hKey: isize) -> i32;
-        fn ExpandEnvironmentStringsW(
-            lpSrc: *const u16,
-            lpDst: *mut u16,
-            nSize: u32,
-        ) -> u32;
-    }
-
-    const KEY_READ: u32 = 0x20019;
-    let subkey_w: Vec<u16> = std::ffi::OsStr::new(subkey)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let value_w: Vec<u16> = std::ffi::OsStr::new("Path")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let mut key: isize = 0;
-    let status = unsafe {
-        RegOpenKeyExW(
-            hkey,
-            subkey_w.as_ptr(),
-            0,
-            KEY_READ,
-            &mut key,
-        )
-    };
-    if status != 0 || key == 0 {
-        return None;
-    }
-
-    let mut buf_size: u32 = 0;
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            value_w.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut buf_size,
-        )
-    };
-    if status != 0 || buf_size == 0 {
-        unsafe { RegCloseKey(key) };
-        return None;
-    }
-
-    let mut buf = vec![0u8; buf_size as usize];
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            value_w.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            buf.as_mut_ptr(),
-            &mut buf_size,
-        )
-    };
-    unsafe { RegCloseKey(key) };
-
-    if status != 0 {
-        return None;
-    }
-
-    let u16_slice: &[u16] = unsafe {
-        std::slice::from_raw_parts(buf.as_ptr() as *const u16, buf_size as usize / 2)
-    };
-    let raw_w = if let Some((&0, rest)) = u16_slice.split_last() {
-        rest
-    } else {
-        u16_slice
-    };
-
-    let raw_w_null: Vec<u16> = raw_w.iter().copied().chain(std::iter::once(0)).collect();
-    let needed = unsafe { ExpandEnvironmentStringsW(raw_w_null.as_ptr(), std::ptr::null_mut(), 0) };
-    if needed > 0 {
-        let mut expanded = vec![0u16; needed as usize];
-        let written = unsafe {
-            ExpandEnvironmentStringsW(raw_w_null.as_ptr(), expanded.as_mut_ptr(), needed)
-        };
-        if written > 0 {
-            if let Some((&0, rest)) = expanded.split_last() {
-                return Some(String::from_utf16_lossy(rest));
-            }
-            return Some(String::from_utf16_lossy(&expanded));
-        }
-    }
-
-    Some(String::from_utf16_lossy(raw_w))
-}
-
-/// Builds an enriched, de-duplicated `PATH` for spawned terminal sessions.
-/// - Loads the real-time User (`HKCU\Environment`) and System (`HKLM\...\Environment`) Registry `PATH`
-/// - Ensures well-known prompt engines (`oh-my-posh`, `starship`) and package managers (`pnpm`, `npm`, `cargo`, `scoop`, `bun`, `winget`) are discoverable
-/// - Embeds `ATLAS_DIR` so `atlas` CLI commands always work inside all shells
-pub fn build_enriched_path() -> std::ffi::OsString {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    let mut add_path = |p: PathBuf| {
-        let s = p.to_string_lossy();
-        let trimmed = s.trim().trim_matches('"').trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let key = if cfg!(windows) {
-            trimmed.to_lowercase()
-        } else {
-            trimmed.to_string()
-        };
-        if seen.insert(key) {
-            paths.push(PathBuf::from(trimmed));
-        }
-    };
-
-    // 0. Atlas directory so `atlas` CLI is always in PATH
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            add_path(exe_dir.to_path_buf());
-        }
-    }
-
-    // 1. Existing process PATH entries
-    if let Some(current_path) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&current_path) {
-            add_path(p);
-        }
-    }
-
-    // 2. Windows Registry: User PATH (HKCU\Environment) & Machine PATH (HKLM)
-    #[cfg(windows)]
-    {
-        // HKEY_CURRENT_USER = 0x80000001
-        if let Some(user_reg) = query_registry_path(-2147483647, "Environment") {
-            for p in std::env::split_paths(&user_reg) {
-                add_path(p);
-            }
-        }
-        // HKEY_LOCAL_MACHINE = 0x80000002
-        if let Some(machine_reg) = query_registry_path(
-            -2147483646,
-            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
-        ) {
-            for p in std::env::split_paths(&machine_reg) {
-                add_path(p);
-            }
-        }
-    }
-
-    // 3. Explicit well-known tool directories
-    let mut explicit_dirs = Vec::new();
-
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local_path = PathBuf::from(&local);
-        explicit_dirs.push(local_path.join("Programs").join("oh-my-posh").join("bin"));
-        explicit_dirs.push(local_path.join("Microsoft").join("WindowsApps"));
-        explicit_dirs.push(local_path.join("Microsoft").join("WinGet").join("Links"));
-        explicit_dirs.push(local_path.join("Programs").join("starship"));
-        explicit_dirs.push(local_path.join("Programs").join("starship").join("bin"));
-        explicit_dirs.push(local_path.join("pnpm").join("bin"));
-        explicit_dirs.push(local_path.join("pnpm"));
-        explicit_dirs.push(local_path.join("agy").join("bin"));
-
-        // Scan WinGet package directories for JanDeDobbeleer.OhMyPosh
-        let winget_pkgs = local_path.join("Microsoft").join("WinGet").join("Packages");
-        if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.file_name().and_then(|n| n.to_str()).map_or(false, |s| s.contains("OhMyPosh")) {
-                    let bin = p.join("bin");
-                    explicit_dirs.push(if bin.is_dir() { bin } else { p });
-                }
-            }
-        }
-    }
-
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        explicit_dirs.push(PathBuf::from(appdata).join("npm"));
-    }
-
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let prof_path = PathBuf::from(profile);
-        explicit_dirs.push(prof_path.join("scoop").join("shims"));
-        explicit_dirs.push(prof_path.join("scoop").join("apps").join("oh-my-posh").join("current").join("bin"));
-        explicit_dirs.push(prof_path.join(".cargo").join("bin"));
-        explicit_dirs.push(prof_path.join(".bun").join("bin"));
-        explicit_dirs.push(prof_path.join(".local").join("bin"));
-        explicit_dirs.push(prof_path.join(".oh-my-posh").join("bin"));
-    }
-
-    if let Some(prog_files) = std::env::var_os("ProgramFiles") {
-        explicit_dirs.push(PathBuf::from(prog_files).join("oh-my-posh").join("bin"));
-    }
-
-    if let Some(prog_files_x86) = std::env::var_os("ProgramFiles(x86)") {
-        explicit_dirs.push(PathBuf::from(prog_files_x86).join("oh-my-posh").join("bin"));
-    }
-
-    for dir in explicit_dirs {
-        if dir.is_dir() {
-            add_path(dir);
-        }
-    }
-
-    std::env::join_paths(paths).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_arguments_persist_independently_of_other_launcher_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut first = UserProfile::default();
+        let mut second = UserProfile::default();
+        first.set_launcher_arguments_at(directory.path(), "pwsh", Some("-NoLogo -NoProfile")).unwrap();
+        second.set_launcher_arguments_at(directory.path(), "wsl:Ubuntu", Some("--cd ~")).unwrap();
+        assert_eq!(second.launcher_arguments("pwsh"), Some("-NoLogo -NoProfile"));
+        assert_eq!(second.launcher_arguments("wsl:Ubuntu"), Some("--cd ~"));
+        first.set_launcher_arguments_at(directory.path(), "pwsh", Some(" ")).unwrap();
+        second.tool_preferences = read_tool_preferences(&directory.path().join("custom-tools.json")).unwrap();
+        assert_eq!(second.launcher_arguments("pwsh"), Some(""));
+        second.set_launcher_arguments_at(directory.path(), "pwsh", None).unwrap();
+        assert_eq!(second.launcher_arguments("pwsh"), None);
+        assert_eq!(second.launcher_arguments("wsl:Ubuntu"), Some("--cd ~"));
+        assert!(second.set_launcher_arguments_at(directory.path(), "ssh:server", Some("-v")).is_err());
+    }
 
     #[test]
     fn manual_tool_survives_reload_and_rescan() {
@@ -1863,17 +1646,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_enriched_path() {
-        let enriched = build_enriched_path();
-        let paths: Vec<PathBuf> = std::env::split_paths(&enriched).collect();
-        assert!(!paths.is_empty(), "enriched PATH must never be empty");
-        // Verify no empty paths or malformed segments
-        for p in &paths {
-            assert!(!p.as_os_str().is_empty(), "PATH segments must not be empty");
-        }
-    }
-
-    #[test]
     fn test_opencode_tool_detection() {
         if let Some(path) = find_tool_in_system("opencode") {
             assert!(path.to_lowercase().contains("opencode"));
@@ -1882,25 +1654,21 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn test_repair_pnpm_opencode_shims() {
-        let temp_dir = std::env::temp_dir().join(format!("atlas_test_pnpm_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let target_exe = temp_dir.join("opencode.exe");
-        let ps1_shim = temp_dir.join("opencode.ps1");
-        let cmd_shim = temp_dir.join("opencode.cmd");
+    fn pnpm_opencode_discovery_uses_the_installed_binary_without_rewriting_shims() {
+        let local = tempfile::tempdir().unwrap();
+        let pnpm = local.path().join("pnpm");
+        let bin = pnpm.join("global/v11/example/node_modules/@opencode/cli/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let executable = bin.join("opencode.exe");
+        std::fs::write(&executable, b"MZ").unwrap();
+        let shim_dir = pnpm.join("bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim = shim_dir.join("opencode.cmd");
+        let original = b"@echo user shim for \\global\\v11\\opencode";
+        std::fs::write(&shim, original).unwrap();
 
-        let _ = std::fs::write(&target_exe, b"MZ dummy binary");
-        let _ = std::fs::write(&ps1_shim, "$basedir/../global/v11/6778c4801c795a91f7162d2c5e61c64b62eb29408dbf407e4bd7d76eef2ea239/node_modules/@opencode/cli/bin/opencode.exe");
-        let _ = std::fs::write(&cmd_shim, "@\"%~dp0\\..\\global\\v11\\6778c4801c795a91f7162d2c5e61c64b62eb29408dbf407e4bd7d76eef2ea239\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*");
-
-        repair_pnpm_opencode_shims(&temp_dir);
-
-        let repaired_ps1 = std::fs::read_to_string(&ps1_shim).unwrap_or_default();
-        let repaired_cmd = std::fs::read_to_string(&cmd_shim).unwrap_or_default();
-
-        assert!(repaired_ps1.contains("Join-Path $basedir \"opencode.exe\""), "ps1 must be repaired");
-        assert!(repaired_cmd.contains("%~dp0\\opencode.exe"), "cmd must be repaired");
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(find_pnpm_opencode_binary(local.path()), Some(executable));
+        assert_eq!(std::fs::read(shim).unwrap(), original);
+        assert!(!shim_dir.join("opencode.exe").exists());
     }
 }

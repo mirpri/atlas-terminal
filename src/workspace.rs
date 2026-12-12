@@ -84,6 +84,7 @@ pub struct Pane {
     pub pane_expansion: f32,
     /// Smooth focus transition progress (0.0 .. 1.0).
     pub focus_progress: f32,
+    pub(crate) scrollbar_highlight: f32,
     /// Smooth pane collapse on close.
     pub closing: bool,
     /// Name/title of the currently running foreground command.
@@ -200,14 +201,6 @@ pub fn resolve_start_directory(
             }
         }
 
-        // 4. Most recent directory from jump frecency store (dirs.json)
-        let store = crate::tools::system::jump::load_store();
-        for entry in &store.entries {
-            let p = PathBuf::from(&entry.path);
-            if let Some(dir) = sanitize_working_dir(Some(p)) {
-                return Some(dir);
-            }
-        }
     }
 
     // Default fallback: User's home directory

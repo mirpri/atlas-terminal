@@ -1,6 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
-//! Windows 11 rounded corners, acrylic blur & full-bleed client area.
+//! Windows rounded corners, acrylic blur and native resize borders.
 //! Subclasses the HWND to handle WM_NCCALCSIZE and WM_NCHITTEST with native DWM composition.
 
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, rc::Rc};
@@ -81,6 +81,7 @@ const LR_DEFAULTSIZE: u32 = 0x0040;
 
 // DWM window attributes and policies.
 const DWMWA_NCRENDERING_POLICY: u32 = 2;
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 /// Border colour attribute (Windows 11 22000+). DWMWA_COLOR_DEFAULT restores
@@ -236,13 +237,8 @@ unsafe extern "system" {
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> i32;
     fn SetWindowTextW(hwnd: Hwnd, lp_string: *const u16) -> i32;
     fn GetForegroundWindow() -> Hwnd;
-    fn GetSystemMetrics(n_index: i32) -> i32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
 }
-
-const SM_CXFRAME: i32 = 32;
-const SM_CYFRAME: i32 = 33;
-const SM_CXPADDEDBORDER: i32 = 92;
 
 #[repr(C)]
 struct NcCalcSizeParams {
@@ -258,6 +254,7 @@ unsafe extern "system" {
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
+    fn DwmGetWindowAttribute(hwnd: Hwnd, attr: u32, value: *mut core::ffi::c_void, size: u32) -> i32;
     fn DwmSetWindowAttribute(
         hwnd: Hwnd,
         attr: u32,
@@ -406,51 +403,107 @@ fn apply_backdrop(hwnd: Hwnd, opacity: f32) {
     }
 }
 
-/// Resize-border hit test for the frameless window (physical screen
-/// coords). `None` means the point is not on a resize edge.
-/// Scaled by window DPI so fractional scaling (1.15x, 1.25x, 1.5x) preserves
-/// comfortable mouse grab targets.
-fn resize_hit_test(hwnd: Hwnd, x: i32, y: i32) -> Option<Lresult> {
-    let mut rect = Rect::default();
-    // Safety: `hwnd` is alive for the duration of the call.
-    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-        return None;
-    }
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).max(1.0) };
-    let border = (6.0 * scale).round() as i32;
-    let corner = (16.0 * scale).round() as i32;
+fn restored_frame_insets(dpi: u32) -> Rect {
+    use ::windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use ::windows::Win32::UI::WindowsAndMessaging::{SM_CXFRAME, SM_CYFRAME, SM_CXPADDEDBORDER};
 
-    let left = x - rect.left;
-    let right = rect.right - x;
-    let top = y - rect.top;
-    let bottom = rect.bottom - y;
-    if left < 0 || top < 0 || right < 0 || bottom < 0 {
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let padding = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+    let side = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + padding;
+    let bottom = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + padding;
+    // Keep the custom title bar at the top of the window.
+    Rect {
+        left: side,
+        top: 0,
+        right: side,
+        bottom,
+    }
+}
+
+fn visible_resize_frame(hwnd: Hwnd, window: Rect) -> Rect {
+    let mut frame = Rect::default();
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut frame as *mut Rect).cast(),
+            core::mem::size_of::<Rect>() as u32,
+        )
+    };
+    // DWM uses physical coordinates. Fall back if the bounds are unavailable
+    // or don't fit inside the window rectangle, as with DPI virtualization.
+    if result >= 0
+        && window.left <= frame.left && frame.left < frame.right && frame.right <= window.right
+        && window.top <= frame.top && frame.top < frame.bottom && frame.bottom <= window.bottom
+    {
+        frame
+    } else {
+        window
+    }
+}
+
+fn resize_hit_test(window: Rect, frame: Rect, dpi: u32, x: i32, y: i32) -> Option<Lresult> {
+    if !(window.left..window.right).contains(&x) || !(window.top..window.bottom).contains(&y) {
         return None;
     }
-    Some(if top < border {
-        if left < corner {
-            HTTOPLEFT
-        } else if right < corner {
-            HTTOPRIGHT
-        } else {
-            HTTOP
-        }
-    } else if bottom < border {
-        if left < corner {
-            HTBOTTOMLEFT
-        } else if right < corner {
-            HTBOTTOMRIGHT
-        } else {
-            HTBOTTOM
-        }
-    } else if left < border {
-        HTLEFT
-    } else if right < border {
-        HTRIGHT
-    } else {
+    let scale = (dpi as f32 / 96.0).max(1.0);
+    let inner = (3.0 * scale).round() as i32;
+    let corner = (16.0 * scale).round() as i32;
+    let left = x - frame.left;
+    let right = frame.right - 1 - x;
+    let top = y - frame.top;
+    let bottom = frame.bottom - 1 - y;
+    if left.min(right).min(top).min(bottom) >= inner {
         return None;
-    })
+    }
+
+    let horizontal = if left < corner { -1 } else if right < corner { 1 } else { 0 };
+    let vertical = if top < corner { -1 } else if bottom < corner { 1 } else { 0 };
+    match (horizontal, vertical) {
+        (-1, -1) => Some(HTTOPLEFT),
+        (1, -1) => Some(HTTOPRIGHT),
+        (-1, 1) => Some(HTBOTTOMLEFT),
+        (1, 1) => Some(HTBOTTOMRIGHT),
+        (-1, 0) => Some(HTLEFT),
+        (1, 0) => Some(HTRIGHT),
+        (0, -1) => Some(HTTOP),
+        (0, 1) => Some(HTBOTTOM),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod resize_hit_tests {
+    use super::*;
+
+    const WINDOW: Rect = Rect { left: -110, top: 190, right: 730, bottom: 710 };
+    const FRAME: Rect = Rect { left: -100, top: 200, right: 720, bottom: 700 };
+
+    #[test]
+    fn resize_band_uses_the_native_border_and_stops_three_pixels_inside() {
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, -108, 450), Some(HTLEFT));
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, -98, 450), Some(HTLEFT));
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, -97, 450), None);
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, 728, 450), Some(HTRIGHT));
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, 730, 450), None);
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, 300, 705), Some(HTBOTTOM));
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, 300, 710), None);
+    }
+
+    #[test]
+    fn resize_corners_are_reachable_from_both_adjacent_edges() {
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, -99, 212), Some(HTTOPLEFT));
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, -88, 201), Some(HTTOPLEFT));
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, 719, 688), Some(HTBOTTOMRIGHT));
+        assert_eq!(resize_hit_test(WINDOW, FRAME, 96, 708, 699), Some(HTBOTTOMRIGHT));
+    }
+
+    #[test]
+    fn visible_border_stays_thin_when_there_is_no_invisible_frame() {
+        assert_eq!(resize_hit_test(FRAME, FRAME, 144, 300, 204), Some(HTTOP));
+        assert_eq!(resize_hit_test(FRAME, FRAME, 144, 300, 205), None);
+        assert_eq!(resize_hit_test(FRAME, FRAME, 144, 300, 199), None);
+    }
 }
 
 fn min_window_track_size(scale: f32) -> (i32, i32) {
@@ -508,9 +561,12 @@ fn snapped_window_size(hwnd: Hwnd, state: &WindowState, width: i32, height: i32)
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
     let (min_w, min_h) = min_window_track_size(scale as f32);
+    let frame = restored_frame_insets(dpi);
+    let frame_width = frame.left + frame.right;
+    let frame_height = frame.top + frame.bottom;
     Some((
-        snap_extent(width, cw * scale, fw * scale, min_w),
-        snap_extent(height, ch * scale, fh * scale, min_h),
+        snap_extent(width - frame_width, cw * scale, fw * scale, min_w) + frame_width,
+        snap_extent(height - frame_height, ch * scale, fh * scale, min_h) + frame_height,
     ))
 }
 
@@ -1044,8 +1100,8 @@ fn apply_toggle_fullscreen(hwnd: Hwnd, state: &WindowState) {
     }
 }
 
-/// Replacement window procedure: the client area covers the entire window
-/// (so DWM can round the real content); WM_NCHITTEST serves the resize
+/// Replacement window procedure: WM_NCCALCSIZE preserves the invisible frame
+/// around our custom chrome; WM_NCHITTEST serves the resize
 /// borders and the view-reported drag band; presses on those non-client
 /// codes bypass gpui and run DefWindowProc's native move/size loops (snap,
 /// double-click maximize). Every other message goes to gpui's procedure.
@@ -1083,10 +1139,14 @@ unsafe extern "system" fn window_proc(
                 // so small that the top bar, tab drag zone, or caption controls get clipped/inaccessible.
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 let (min_w, min_h) = min_window_track_size(dpi as f32 / 96.0);
-                unsafe {
-                    (*info).pt_min_track_size.x = (*info).pt_min_track_size.x.max(min_w);
-                    (*info).pt_min_track_size.y = (*info).pt_min_track_size.y.max(min_h);
-                }
+                let frame = if state.fullscreen.get().is_none() {
+                    restored_frame_insets(dpi)
+                } else {
+                    Rect::default()
+                };
+                let track = &mut (*info).pt_min_track_size;
+                track.x = track.x.max(min_w + frame.left + frame.right);
+                track.y = track.y.max(min_h + frame.top + frame.bottom);
             }
             result
         }
@@ -1104,41 +1164,40 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_NCCALCSIZE => {
-            // Full client area coverage: 100% of window rect is client area so
-            // DWM DirectComposition acrylic blur extends smoothly to every screen edge.
-            // When maximized, pin client rect strictly to the monitor work area to eliminate
-            // the 8px thickframe overhang that causes DWM sampling edge noise and clipped bands.
-            // We resolve the monitor from the proposed window rect rather than MonitorFromWindow(hwnd):
-            // during multi-monitor movement (Win+Shift+Left/Right), hwnd is still on the source display
-            // while the proposed rect holds the target monitor coordinates.
-            if !state.fullscreen.get().is_some() && unsafe { IsZoomed(hwnd) } != 0 {
-                let rect_ptr = if wparam != 0 {
-                    let params = unsafe { &mut *(lparam as *mut NcCalcSizeParams) };
-                    &mut params.rgrc[0] as *mut Rect
-                } else {
-                    lparam as *mut Rect
+            if lparam == 0 || state.fullscreen.get().is_some() {
+                return 0;
+            }
+            let rect = if wparam != 0 {
+                &mut (*(lparam as *mut NcCalcSizeParams)).rgrc[0]
+            } else {
+                &mut *(lparam as *mut Rect)
+            };
+            if IsZoomed(hwnd) == 0 {
+                // Reserve the native invisible border outside the rendered client area.
+                let frame = restored_frame_insets(GetDpiForWindow(hwnd));
+                rect.left += frame.left;
+                rect.top += frame.top;
+                rect.right -= frame.right;
+                rect.bottom -= frame.bottom;
+            } else {
+                // The proposed rect identifies the destination during a maximized monitor hop.
+                let monitor = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MonitorInfo {
+                    cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+                    rc_monitor: Rect::default(),
+                    rc_work: Rect::default(),
+                    dw_flags: 0,
                 };
-                if !rect_ptr.is_null() {
-                    let proposed = unsafe { *rect_ptr };
-                    let monitor = unsafe { MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST) };
-                    if !monitor.is_null() {
-                        let mut mi = MonitorInfo {
-                            cb_size: core::mem::size_of::<MonitorInfo>() as u32,
-                            rc_monitor: Rect::default(),
-                            rc_work: Rect::default(),
-                            dw_flags: 0,
-                        };
-                        if unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
-                            unsafe {
-                                *rect_ptr = mi.rc_work;
-                            }
-                        }
-                    }
+                if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mi) != 0 {
+                    *rect = mi.rc_work;
                 }
             }
             0
         }
         WM_NCHITTEST => {
+            use ::windows::Win32::Foundation::{HWND, POINT};
+            use ::windows::Win32::Graphics::Gdi::ScreenToClient;
+
             if state.fullscreen.get().is_some() {
                 return HTCLIENT;
             }
@@ -1149,13 +1208,12 @@ unsafe extern "system" fn window_proc(
             if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
                 let zoomed = IsZoomed(hwnd) != 0;
                 if !zoomed {
-                    if let Some(hit) = resize_hit_test(hwnd, x, y) {
+                    let frame = visible_resize_frame(hwnd, rect);
+                    let dpi = GetDpiForWindow(hwnd);
+                    if let Some(hit) = resize_hit_test(rect, frame, dpi, x, y) {
                         return hit;
                     }
                 }
-                let client_x = (x - rect.left) as f32;
-                let client_y = (y - rect.top) as f32;
-
                 // Alt+drag keeps a way to move the window while its top bar is hidden.
                 if state.borderless.get() && !zoomed {
                     const VK_MENU: i32 = 0x12;
@@ -1164,7 +1222,10 @@ unsafe extern "system" fn window_proc(
                     }
                 }
 
-                if caption_hit(hwnd, &state, client_x, client_y) {
+                let mut position = POINT { x, y };
+                if ScreenToClient(HWND(hwnd), &mut position).as_bool()
+                    && caption_hit(hwnd, &state, position.x as f32, position.y as f32)
+                {
                     return HTCAPTION;
                 }
             }
@@ -1297,9 +1358,8 @@ fn initialize_frame(hwnd: Hwnd, state: &WindowState) {
     unsafe {
         // 2. Windows 11 DWM rounded corners, animations, and compositor shadows require
         //    standard desktop styles (WS_THICKFRAME, WS_CAPTION, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX).
-        //    Because our WM_NCCALCSIZE returns 0, the custom client chrome covers 100%
-        //    of the window so no native caption/border is drawn, while DWM preserves full
-        //    native minimize/maximize animations and Win+Shift+M restore capability.
+        //    WM_NCCALCSIZE keeps the native resize frame and gives the caption area to our
+        //    client chrome. DWM still handles native animations and Win+Shift+M restore.
         let style = GetWindowLongW(hwnd, GWL_STYLE);
         let styled = (style | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME) & !WS_POPUP;
         SetWindowLongW(hwnd, GWL_STYLE, styled);
@@ -1327,9 +1387,7 @@ fn initialize_frame(hwnd: Hwnd, state: &WindowState) {
                 | SWP_NOACTIVATE,
         );
 
-        // 3b. The client area just grew by the old non-client
-        //     ring; nudge the window size by one pixel so gpui
-        //     is guaranteed to see a WM_SIZE for it.
+        // 3b. Nudge the window size by one pixel so GPUI receives WM_SIZE for the new frame.
         let mut window_rect = Rect::default();
         if GetWindowRect(hwnd, &mut window_rect) != 0 {
             let width = window_rect.right - window_rect.left;
@@ -1404,8 +1462,7 @@ fn initialize_frame(hwnd: Hwnd, state: &WindowState) {
             crate::log_line("backdrop: PostMessageW(WM_APP_BACKDROP) failed");
         }
 
-        // 6. Diagnostics: with the ring gone the client should
-        //    match the window size.
+        // 6. Log the final client and outer window dimensions.
         let mut client_rect = Rect::default();
         GetClientRect(hwnd, &mut client_rect);
         crate::log_line(&format!(

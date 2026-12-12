@@ -1138,58 +1138,6 @@ impl AtlasView {
             return;
         }
 
-
-        // Ghost text acceptance: Right Arrow, Tab, or End accepts the active inline suggestion
-        if !modifiers.control && !modifiers.alt && (key == "arrowright" || key == "right" || key == "tab" || key == "end") {
-            let ghost_opt = self.active_ghost_suggestion.borrow_mut().take();
-            if let Some(ghost) = ghost_opt {
-                let bytes = ghost.into_bytes();
-                let ink_enabled = self.app_settings.ascii_ink;
-                let letter_anim = self.app_settings.letter_animations;
-                let ink_size = self.app_settings.ascii_ink_size.clone();
-
-                if ink_enabled || letter_anim {
-                    if let Some(pane) = self.active_pane_mut() {
-                        let (cur_col, cur_row, cols, rows, can_animate) = {
-                            let sess = pane.session.borrow();
-                            let content = sess.term.renderable_content();
-                            let offset = content.display_offset as i32;
-                            let r = (content.cursor.point.line.0 + offset).max(0) as usize;
-                            let c = content.cursor.point.column.0;
-                            let is_alt = sess.term.mode().contains(TermMode::ALT_SCREEN);
-                            let show = sess.term.mode().contains(TermMode::SHOW_CURSOR);
-                            let ok = !is_alt && show && offset == 0 && r < sess.rows && c < sess.cols;
-                            (c, r, sess.cols, sess.rows, ok)
-                        };
-                        pane.ascii_ink.resize(cols, rows);
-                        pane.ascii_ink.set_scale_from_name(&ink_size);
-                        if can_animate {
-                            if ink_enabled {
-                                pane.ascii_ink.splash(cur_col as f32, cur_row as f32, 1.2, 1);
-                            }
-                            if letter_anim {
-                                pane.ascii_ink.pop_letter(cur_col, cur_row);
-                                pane.ascii_ink.jostle_line(cur_col, cur_row);
-                            }
-                        }
-                    }
-                }
-                self.dismiss_borderless_top_bar(cx);
-                self.write_to_shell(&bytes);
-                cx.notify();
-                return;
-            }
-        }
-
-        // Escape: clear ghost suggestion
-        if (key == "escape" || key == "esc") && !modifiers.control && !modifiers.alt && !modifiers.shift {
-            if self.active_ghost_suggestion.borrow().is_some() {
-                *self.active_ghost_suggestion.borrow_mut() = None;
-                cx.notify();
-                return;
-            }
-        }
-
         let mode = self.active_mode();
         let is_plain_text_key = !modifiers.control
             && !modifiers.alt

@@ -1,22 +1,169 @@
 //! Default editor selector and custom argument controls.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, ClipboardItem, Context, KeyDownEvent, Window, div, px};
+use gpui::{AnyElement, ClickEvent, ClipboardItem, Context, FocusHandle, KeyDownEvent, Window, div, px};
 
 use crate::editor::{self, CUSTOM, NOTEPAD, SYSTEM};
 use crate::theme::Theme;
 use crate::view::AtlasView;
 
-use super::controls::{picker_button, picker_choice, picker_grid};
+use super::controls::{picker_button, picker_choice, picker_grid, pill_button_with_window};
 
 pub(crate) struct ArgumentDraft {
-    text: String,
+    pub(crate) text: String,
     cursor: usize,
     all_selected: bool,
-    invalid: bool,
+    pub(crate) invalid: bool,
 }
 
 impl ArgumentDraft {
+    pub(crate) fn new(text: String) -> Self {
+        Self { cursor: text.len(), text, all_selected: false, invalid: false }
+    }
+
+    pub(crate) fn render(
+        &self,
+        id: &'static str,
+        button_id: usize,
+        focus: &FocusHandle,
+        edit_draft: impl Fn(&mut AtlasView) -> Option<&mut Self> + 'static,
+        submit: impl Fn(&mut AtlasView, bool, &mut Window, &mut Context<AtlasView>) + 'static,
+        theme: &Theme,
+        cx: &mut Context<AtlasView>,
+    ) -> (AnyElement, [AnyElement; 2]) {
+        let (before, after) = self.text.split_at(self.cursor);
+        let field_focus = focus.clone();
+        let on_submit = std::rc::Rc::new(submit);
+        let on_key = on_submit.clone();
+        let field = div()
+            .id(id)
+            .h(px(30.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(theme.accent)
+            .bg(theme.soft_bg)
+            .text_size(px(13.0))
+            .text_color(theme.chrome_fg_active)
+            .track_focus(focus)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .when(self.all_selected, |text| text.bg(theme.card_active))
+                    .child(before.to_owned())
+                    .when(!self.all_selected, |text| {
+                        text.child(div().w(px(1.0)).h(px(16.0)).bg(theme.accent))
+                    })
+                    .child(after.to_owned()),
+            )
+            .on_click(cx.listener(move |_, _: &ClickEvent, window, _| {
+                window.focus(&field_focus)
+            }))
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                cx.stop_propagation();
+                let key = &event.keystroke;
+                if matches!(key.key.as_str(), "enter" | "escape" | "esc") {
+                    on_key(view, key.key == "enter", window, cx);
+                    return;
+                }
+                let Some(draft) = edit_draft(view) else {
+                    return;
+                };
+                if key.modifiers.control || key.modifiers.platform {
+                    match key.key.to_ascii_lowercase().as_str() {
+                        "a" => draft.all_selected = true,
+                        "c" | "x" if draft.all_selected => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                draft.text.clone(),
+                            ));
+                            if key.key.eq_ignore_ascii_case("x") {
+                                draft.insert("");
+                            }
+                        }
+                        "v" => {
+                            if let Some(text) =
+                                cx.read_from_clipboard().and_then(|clip| clip.text())
+                            {
+                                draft.insert(&text.replace(['\r', '\n'], " "));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if !key.modifiers.alt {
+                    match key.key.as_str() {
+                        "home" => {
+                            draft.cursor = 0;
+                            draft.all_selected = false;
+                        }
+                        "end" => {
+                            draft.cursor = draft.text.len();
+                            draft.all_selected = false;
+                        }
+                        "left" => {
+                            draft.cursor = if draft.all_selected {
+                                0
+                            } else {
+                                draft.previous()
+                            };
+                            draft.all_selected = false;
+                        }
+                        "right" => {
+                            draft.cursor = if draft.all_selected {
+                                draft.text.len()
+                            } else {
+                                draft.next()
+                            };
+                            draft.all_selected = false;
+                        }
+                        "backspace" | "delete" if draft.all_selected => draft.insert(""),
+                        "backspace" => {
+                            let start = draft.previous();
+                            draft.text.replace_range(start..draft.cursor, "");
+                            draft.cursor = start;
+                            draft.invalid = false;
+                        }
+                        "delete" => {
+                            draft.text.replace_range(draft.cursor..draft.next(), "");
+                            draft.invalid = false;
+                        }
+                        _ => {
+                            if let Some(text) = key
+                                .key_char
+                                .as_deref()
+                                .filter(|s| !s.chars().any(char::is_control))
+                            {
+                                draft.insert(text);
+                            } else if key.key == "space" {
+                                draft.insert(" ");
+                            } else if key.key.chars().count() == 1 {
+                                draft.insert(&key.key);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }));
+        let buttons = [("Save", true), ("Cancel", false)].map(|(label, save)| {
+            let on_submit = on_submit.clone();
+            pill_button_with_window(
+                label.into(),
+                button_id + usize::from(!save),
+                false,
+                theme,
+                move |view, window, cx| {
+                    on_submit(view, save, window, cx);
+                },
+                cx,
+            )
+        });
+        (field.into_any_element(), buttons)
+    }
+
     fn insert(&mut self, text: &str) {
         if self.all_selected {
             self.text.clear();
@@ -258,12 +405,7 @@ impl AtlasView {
                     .child("Edit Arguments…")
                     .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                         let text = view.app_settings.custom_editor_arguments.clone();
-                        view.editor_arguments_draft = Some(ArgumentDraft {
-                            cursor: text.len(),
-                            text,
-                            all_selected: false,
-                            invalid: false,
-                        });
+                        view.editor_arguments_draft = Some(ArgumentDraft::new(text));
                         window.focus(&view.editor_arguments_focus);
                         cx.notify();
                     })),
@@ -276,139 +418,15 @@ impl AtlasView {
             .pb(px(14.0))
             .child(row);
         if let Some(draft) = &self.editor_arguments_draft {
-            let (before, after) = draft.text.split_at(draft.cursor);
-            let field = div()
-                .id("editor-argument-field")
-                .h(px(30.0))
-                .px(px(8.0))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(theme.accent)
-                .bg(theme.soft_bg)
-                .text_size(px(13.0))
-                .text_color(theme.chrome_fg_active)
-                .track_focus(&self.editor_arguments_focus)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .when(draft.all_selected, |text| text.bg(theme.card_active))
-                        .child(before.to_owned())
-                        .when(!draft.all_selected, |text| {
-                            text.child(div().w(px(1.0)).h(px(16.0)).bg(theme.accent))
-                        })
-                        .child(after.to_owned()),
-                )
-                .on_click(cx.listener(|view, _: &ClickEvent, window, _| {
-                    window.focus(&view.editor_arguments_focus)
-                }))
-                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let key = &event.keystroke;
-                    if matches!(key.key.as_str(), "enter" | "escape" | "esc") {
-                        view.finish_editor_arguments(key.key == "enter", window, cx);
-                        return;
-                    }
-                    let Some(draft) = view.editor_arguments_draft.as_mut() else {
-                        return;
-                    };
-                    if key.modifiers.control || key.modifiers.platform {
-                        match key.key.to_ascii_lowercase().as_str() {
-                            "a" => draft.all_selected = true,
-                            "c" | "x" if draft.all_selected => {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    draft.text.clone(),
-                                ));
-                                if key.key.eq_ignore_ascii_case("x") {
-                                    draft.insert("");
-                                }
-                            }
-                            "v" => {
-                                if let Some(text) =
-                                    cx.read_from_clipboard().and_then(|clip| clip.text())
-                                {
-                                    draft.insert(&text.replace(['\r', '\n'], " "));
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if !key.modifiers.alt {
-                        match key.key.as_str() {
-                            "home" => {
-                                draft.cursor = 0;
-                                draft.all_selected = false;
-                            }
-                            "end" => {
-                                draft.cursor = draft.text.len();
-                                draft.all_selected = false;
-                            }
-                            "left" => {
-                                draft.cursor = if draft.all_selected {
-                                    0
-                                } else {
-                                    draft.previous()
-                                };
-                                draft.all_selected = false;
-                            }
-                            "right" => {
-                                draft.cursor = if draft.all_selected {
-                                    draft.text.len()
-                                } else {
-                                    draft.next()
-                                };
-                                draft.all_selected = false;
-                            }
-                            "backspace" | "delete" if draft.all_selected => draft.insert(""),
-                            "backspace" => {
-                                let start = draft.previous();
-                                draft.text.replace_range(start..draft.cursor, "");
-                                draft.cursor = start;
-                                draft.invalid = false;
-                            }
-                            "delete" => {
-                                draft.text.replace_range(draft.cursor..draft.next(), "");
-                                draft.invalid = false;
-                            }
-                            _ => {
-                                if let Some(text) = key
-                                    .key_char
-                                    .as_deref()
-                                    .filter(|s| !s.chars().any(char::is_control))
-                                {
-                                    draft.insert(text);
-                                } else if key.key == "space" {
-                                    draft.insert(" ");
-                                } else if key.key.chars().count() == 1 {
-                                    draft.insert(&key.key);
-                                }
-                            }
-                        }
-                    }
-                    cx.notify();
-                }));
-            let buttons = [("Save", true), ("Cancel", false)].map(|(label, save)| {
-                let hover = theme.card_hover;
-                div()
-                    .id(label)
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.0))
-                    .bg(theme.soft_bg)
-                    .text_size(px(12.0))
-                    .text_color(theme.chrome_fg_active)
-                    .hover(move |style| style.bg(hover))
-                    .cursor_pointer()
-                    .child(label)
-                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                        view.finish_editor_arguments(save, window, cx);
-                    }))
-            });
+            let (field, buttons) = draft.render(
+                "editor-argument-field",
+                9050,
+                &self.editor_arguments_focus,
+                |view| view.editor_arguments_draft.as_mut(),
+                AtlasView::finish_editor_arguments,
+                theme,
+                cx,
+            );
             details = details
                 .child(field)
                 .child(div().text_size(px(12.0)).text_color(theme.faint_fg).child(

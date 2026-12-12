@@ -64,6 +64,20 @@ fn in_floating_controls_area(visible: bool, sidebar_toggle: bool, right_inset: f
     (0.0..width).contains(&right_inset) && (0.0..height).contains(&y)
 }
 
+fn tick_scrollbar_highlight(progress: &mut f32, highlighted: bool, dt: f32) -> bool {
+    let target = if highlighted { 1.0 } else { 0.0 };
+    let diff = target - *progress;
+    if diff == 0.0 {
+        return false;
+    }
+    if diff.abs() > 0.005 {
+        *progress += diff * (1.0 - (-20.0 * dt).exp());
+    } else {
+        *progress = target;
+    }
+    true
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum UpdateDownloadState {
@@ -184,8 +198,7 @@ pub struct AtlasView {
     /// Floating auto-hiding scrollbar opacity and activity timer.
     pub(crate) scrollbar_opacity: f32,
     pub(crate) scrollbar_drag: Option<ScrollbarDragState>,
-    pub(crate) scrollbar_hovered: Option<usize>,
-    pub(crate) scrollbar_highlight: f32,
+    scrollbar_hovered: Option<Weak<RefCell<Session>>>,
     pub(crate) last_scroll_time: std::time::Instant,
     pub(crate) settings_scrollbar_drag: Option<SettingsScrollbarDragState>,
     pub(crate) settings_scrollbar_hovered: bool,
@@ -228,6 +241,8 @@ pub struct AtlasView {
     pub(crate) editor_choices: Option<Vec<&'static crate::editor::Editor>>,
     pub(crate) editor_arguments_focus: FocusHandle,
     pub(crate) editor_arguments_draft: Option<crate::ui::editor::ArgumentDraft>,
+    pub(crate) profile_arguments_focus: FocusHandle,
+    pub(crate) profile_arguments_draft: Option<crate::ui::settings::ProfileArgumentDraft>,
     pub(crate) recording_shortcut: Option<String>,
     pub(crate) font_family: String,
     pub(crate) available_fonts: Vec<String>,
@@ -252,7 +267,6 @@ pub struct AtlasView {
     pub(crate) settings_nav_scroll_handle: ScrollHandle,
     pub(crate) tab_bar_scroll_handle: ScrollHandle,
     pub(crate) sidebar_scroll_handle: ScrollHandle,
-    pub(crate) active_ghost_suggestion: std::cell::RefCell<Option<String>>,
     pub(crate) hovered_link: Option<(u64, crate::url::DetectedUrl)>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_expansion: f32,
@@ -452,7 +466,6 @@ impl AtlasView {
             scrollbar_opacity: 0.0,
             scrollbar_drag: None,
             scrollbar_hovered: None,
-            scrollbar_highlight: 0.0,
             last_scroll_time: std::time::Instant::now(),
             settings_scrollbar_drag: None,
             settings_scrollbar_hovered: false,
@@ -498,6 +511,8 @@ impl AtlasView {
             editor_choices: None,
             editor_arguments_focus: cx.focus_handle(),
             editor_arguments_draft: None,
+            profile_arguments_focus: cx.focus_handle(),
+            profile_arguments_draft: None,
             recording_shortcut: None,
             font_family,
             available_fonts: vec!["Cascadia Code".into(), "Cascadia Mono".into(), "JetBrains Mono".into(), "Fira Code".into(), "Consolas".into()],
@@ -522,7 +537,6 @@ impl AtlasView {
             settings_nav_scroll_handle: ScrollHandle::new(),
             tab_bar_scroll_handle: ScrollHandle::new(),
             sidebar_scroll_handle: ScrollHandle::new(),
-            active_ghost_suggestion: std::cell::RefCell::new(None),
             hovered_link: None,
             sidebar_open: true,
             sidebar_expansion: sidebar_current_width / sidebar_width,
@@ -678,6 +692,41 @@ impl AtlasView {
                         }
                     }
 
+                    // Native mouse leave can arrive without a final mouse move over the view.
+                    let window_hovered = window.is_window_hovered();
+                    if let Some(hovered) = &view.scrollbar_hovered {
+                        let position = window.mouse_position();
+                        let over_thumb = window_hovered
+                            && !view.settings_open
+                            && !view.about_open
+                            && view.app_settings.scrollbar_mode != "hidden"
+                            && view.active_tab().is_some_and(|tab| {
+                                tab.panes.iter().enumerate().any(|(index, pane)| {
+                                    Rc::as_ptr(&pane.session) == hovered.as_ptr()
+                                        && (!tab.maximized || tab.active_pane == index)
+                                        && !pane.closing
+                                        && pane.session.borrow().scrollbar_geometry
+                                            .and_then(|geom| geom.thumb_bounds)
+                                            .is_some_and(|bounds| bounds.contains(&position))
+                                })
+                            });
+                        if !over_thumb {
+                            view.scrollbar_hovered = None;
+                            view.last_scroll_time = now;
+                            needs_paint = true;
+                        }
+                    }
+                    if view.settings_scrollbar_hovered
+                        && (!window_hovered || !view.settings_open
+                            || view.app_settings.scrollbar_mode == "hidden"
+                            || view.settings_scroll_handle.max_offset().height <= px(1.0)
+                            || view.settings_scroll_handle.bounds().size.height <= px(50.0))
+                    {
+                        view.settings_scrollbar_hovered = false;
+                        view.settings_last_scroll_time = now;
+                        needs_paint = true;
+                    }
+
                     // 4. Floating scrollbar fade / visibility
                     if view.app_settings.scrollbar_mode == "always"
                         || view.scrollbar_drag.is_some()
@@ -738,39 +787,11 @@ impl AtlasView {
                         }
                     }
 
-                    // 4b. Smooth scrollbar highlight (width & color) transitions
-                    let term_hl_target = if view.scrollbar_drag.is_some() || view.scrollbar_hovered.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let term_hl_diff = term_hl_target - view.scrollbar_highlight;
-                    if term_hl_diff.abs() > 0.005 {
+                    let settings_highlighted = view.settings_open
+                        && (view.settings_scrollbar_drag.is_some() || view.settings_scrollbar_hovered);
+                    if tick_scrollbar_highlight(&mut view.settings_scrollbar_highlight, settings_highlighted, dt) {
                         active_motion = true;
-                        let factor = (1.0 - (-20.0 * dt).exp()).clamp(0.0, 1.0);
-                        view.scrollbar_highlight += term_hl_diff * factor;
                         needs_paint = true;
-                    } else if view.scrollbar_highlight != term_hl_target {
-                        view.scrollbar_highlight = term_hl_target;
-                        needs_paint = true;
-                    }
-
-                    if view.settings_open {
-                        let set_hl_target = if view.settings_scrollbar_drag.is_some() || view.settings_scrollbar_hovered {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        let set_hl_diff = set_hl_target - view.settings_scrollbar_highlight;
-                        if set_hl_diff.abs() > 0.005 {
-                            active_motion = true;
-                            let factor = (1.0 - (-20.0 * dt).exp()).clamp(0.0, 1.0);
-                            view.settings_scrollbar_highlight += set_hl_diff * factor;
-                            needs_paint = true;
-                        } else if view.settings_scrollbar_highlight != set_hl_target {
-                            view.settings_scrollbar_highlight = set_hl_target;
-                            needs_paint = true;
-                        }
                     }
 
                     let bar = view.borderless_top_bar;
@@ -833,9 +854,18 @@ impl AtlasView {
                     }
 
                     // 6. Spatial cursor warp smear, split pane expansion and pane collapse
-                    for tab in &mut view.tabs {
+                    let hovered_scrollbar = view.scrollbar_hovered.as_ref().map(Weak::as_ptr);
+                    let dragged_scrollbar = view.scrollbar_drag.as_ref().map(|drag| drag.pane_ix);
+                    for (tab_index, tab) in view.tabs.iter_mut().enumerate() {
                         let mut panes_to_remove = Vec::new();
                         for (p_ix, pane) in tab.panes.iter_mut().enumerate() {
+                            let scrollbar_highlighted = tab_index == view.active
+                                && (hovered_scrollbar == Some(Rc::as_ptr(&pane.session))
+                                    || dragged_scrollbar == Some(p_ix));
+                            if tick_scrollbar_highlight(&mut pane.scrollbar_highlight, scrollbar_highlighted, dt) {
+                                active_motion = true;
+                                needs_paint = true;
+                            }
                             if !pane.cursor_motion.is_settled {
                                 pane.cursor_motion.elapsed_secs += dt;
                                 if pane.cursor_motion.elapsed_secs >= pane.cursor_motion.duration_secs {
@@ -1005,7 +1035,6 @@ impl AtlasView {
                                     continue;
                                 };
                                 if !crate::workspace::is_internal_app_dir(&cwd) && pane.cwd.as_deref() != Some(cwd.as_path()) {
-                                    crate::tools::system::jump::record_visit(&cwd.to_string_lossy());
                                     pane.cwd = Some(cwd);
                                     changed = true;
                                 }
@@ -1257,8 +1286,12 @@ impl AtlasView {
         self.tab_drag_candidate = None;
         self.tab_is_dragging = false;
         self.tab_drag_origin = None;
-        self.scrollbar_drag = None;
-        self.settings_scrollbar_drag = None;
+        if self.scrollbar_drag.take().is_some() {
+            self.last_scroll_time = Instant::now();
+        }
+        if self.settings_scrollbar_drag.take().is_some() {
+            self.settings_last_scroll_time = Instant::now();
+        }
         self.active_split_resize = None;
         self.clear_tab_drag_feedback(cx);
         if had_drag {
@@ -1987,7 +2020,7 @@ impl Render for AtlasView {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_floating_controls_area, normalize_opacity};
+    use super::{in_floating_controls_area, normalize_opacity, tick_scrollbar_highlight};
     use crate::view::AtlasView;
     use alacritty_terminal::term::TermMode;
 
@@ -2002,6 +2035,22 @@ mod tests {
         assert!(in_floating_controls_area(true, true, 163.0, 39.0));
         assert!(!in_floating_controls_area(true, true, 20.0, 45.0));
         assert!(!in_floating_controls_area(true, true, -1.0, 10.0));
+    }
+
+    #[test]
+    fn scrollbar_highlight_reverses_from_its_current_width_and_color() {
+        let mut progress = 0.0;
+        assert!(tick_scrollbar_highlight(&mut progress, true, 0.016));
+        let highlighted = progress;
+        assert!((0.0..1.0).contains(&highlighted));
+
+        assert!(tick_scrollbar_highlight(&mut progress, false, 0.016));
+        assert!(progress > 0.0 && progress < highlighted);
+        for _ in 0..30 {
+            tick_scrollbar_highlight(&mut progress, false, 0.016);
+        }
+        assert_eq!(progress, 0.0);
+        assert!(!tick_scrollbar_highlight(&mut progress, false, 0.016));
     }
 
     #[test]

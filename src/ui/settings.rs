@@ -28,6 +28,7 @@ use crate::motion::Motion;
 use crate::theme::Theme;
 use crate::view::AtlasView;
 use super::controls::{pill_button, pill_button_with_window, segmented_control, stepper, toggle_pill};
+use super::editor::ArgumentDraft;
 
 const SETTINGS_CATEGORIES: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::General, "General", icons::TERMINAL),
@@ -43,6 +44,17 @@ const SETTINGS_CATEGORIES: &[(SettingsTab, &str, &str)] = &[
 ];
 const SECTION_GAP: f32 = 12.0;
 const ROW_INSET: f32 = 14.0;
+
+pub(crate) struct ProfileArgumentDraft {
+    id: String,
+    arguments: ArgumentDraft,
+}
+
+enum ProfileArgumentAction {
+    Save,
+    RestoreDefaults,
+    Cancel,
+}
 
 impl AtlasView {
     pub(crate) fn reveal_settings_category(&self) {
@@ -102,6 +114,31 @@ impl AtlasView {
         self.open_settings_tab(window, cx);
     }
 
+    fn finish_profile_arguments(
+        &mut self,
+        action: ProfileArgumentAction,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = &mut self.profile_arguments_draft {
+            let result = match action {
+                ProfileArgumentAction::Save => self.user_profile.set_launcher_arguments(&draft.id, Some(&draft.arguments.text)),
+                ProfileArgumentAction::RestoreDefaults => self.user_profile.set_launcher_arguments(&draft.id, None),
+                ProfileArgumentAction::Cancel => Ok(()),
+            };
+            if let Err(err) = result {
+                draft.arguments.invalid = true;
+                self.show_update_toast(format!("Could not save profile arguments. {err}"), false, cx);
+                window.focus(&self.profile_arguments_focus);
+                cx.notify();
+                return;
+            }
+        }
+        self.profile_arguments_draft = None;
+        window.focus(&self.settings_focus);
+        cx.notify();
+    }
+
     fn render_profile_row(
         &self,
         kind: LauncherKind,
@@ -112,7 +149,7 @@ impl AtlasView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = 10000 + row * 3;
+        let key = 10000 + row * 7;
         let hidden = self.user_profile.is_launcher_hidden(&launcher.id);
         let visible = !hidden && !self.user_profile.is_group_hidden(kind);
         let installed = !launcher.is_manual || std::path::Path::new(launcher.path).is_file();
@@ -154,9 +191,10 @@ impl AtlasView {
                 .child(move_button(false, can_move_down))
         });
         let id = launcher.id.clone();
-        let visibility = (kind != LauncherKind::Ssh).then(|| pill_button(
-            if hidden { "Show" } else { "Hide" }.into(), key, false, theme,
+        let visibility = (kind != LauncherKind::Ssh).then(|| toggle_pill(
+            key, !hidden, theme,
             move |view, cx| {
+                let hidden = view.user_profile.is_launcher_hidden(&id);
                 if let Err(err) = view.user_profile.set_launcher_hidden(&id, !hidden) {
                     view.show_update_toast(format!("Could not update visibility. {err}"), false, cx);
                 }
@@ -173,6 +211,55 @@ impl AtlasView {
                 cx.notify();
             }, cx)
         });
+        let edit_arguments = (kind != LauncherKind::Ssh).then(|| {
+            let id = launcher.id.clone();
+            let defaults = launcher.profile.default_arguments();
+            pill_button_with_window(
+                "Arguments…".into(), key + 3, self.user_profile.launcher_arguments(&id).is_some(),
+                theme, move |view, window, cx| {
+                    let text = view.user_profile.launcher_arguments(&id)
+                        .map_or_else(|| defaults.join(" "), str::to_owned);
+                    let arguments = ArgumentDraft::new(text);
+                    view.profile_arguments_draft = Some(ProfileArgumentDraft { id: id.clone(), arguments });
+                    window.focus(&view.profile_arguments_focus);
+                    cx.notify();
+                }, cx,
+            )
+        });
+        let arguments_editor = self.profile_arguments_draft.as_ref()
+            .filter(|draft| draft.id == launcher.id)
+            .map(|draft| {
+                let (field, buttons) = draft.arguments.render(
+                    "profile-argument-field",
+                    key + 4,
+                    &self.profile_arguments_focus,
+                    |view| view.profile_arguments_draft.as_mut().map(|draft| &mut draft.arguments),
+                    |view, save, window, cx| {
+                        let action = if save { ProfileArgumentAction::Save } else { ProfileArgumentAction::Cancel };
+                        view.finish_profile_arguments(action, window, cx);
+                    },
+                    theme,
+                    cx,
+                );
+                let restore_defaults = pill_button_with_window(
+                    "Restore Defaults".into(), key + 6, false, theme,
+                    |view, window, cx| {
+                        view.finish_profile_arguments(ProfileArgumentAction::RestoreDefaults, window, cx);
+                    },
+                    cx,
+                );
+                let hint = if launcher.profile == crate::session::Profile::GitBash {
+                    "Full Bash arguments. Save an empty field to launch Bash without arguments."
+                } else if kind == LauncherKind::Distro {
+                    "Arguments passed to wsl.exe. Quote values that contain spaces."
+                } else {
+                    "Quote values that contain spaces."
+                };
+                div().flex().flex_col().gap(px(6.0)).px(px(ROW_INSET)).pb(px(10.0))
+                    .child(field)
+                    .child(div().text_size(px(12.0)).text_color(theme.faint_fg).child(hint))
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(buttons).child(restore_defaults))
+            });
         let set_default = if selected {
             Some(div().text_size(px(12.0)).text_color(theme.accent).child("Default").into_any_element())
         } else if visible && installed {
@@ -197,7 +284,7 @@ impl AtlasView {
         } else {
             launcher.path.to_owned()
         };
-        div()
+        let row = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -233,8 +320,9 @@ impl AtlasView {
             .child(
                 div().ml_auto().max_w_full().flex_none().flex().flex_wrap()
                     .items_center().justify_end().gap(px(5.0))
-                    .children(set_default).children(visibility).children(remove).children(reorder),
-            )
+                    .children(set_default).children(edit_arguments).children(visibility).children(remove).children(reorder),
+            );
+        div().child(row).children(arguments_editor)
             .into_any_element()
     }
 
@@ -462,6 +550,7 @@ impl AtlasView {
                         view.reveal_settings_category();
                         view.editor_picker_open = false;
                         view.editor_arguments_draft = None;
+                        view.profile_arguments_draft = None;
                         view.settings_scroll_pos = 0.0;
                         view.settings_scroll_target = 0.0;
                         view.settings_scroll_handle.set_offset(gpui::Point::default());
@@ -2287,7 +2376,6 @@ impl AtlasView {
         // ==========================================
 
         let mut tool_action_row = |cmd: &'static str, id: usize| -> AnyElement {
-            let cmd_text = cmd.to_string();
             let cmd_copy = cmd.to_string();
             div()
                 .flex()
@@ -2336,9 +2424,8 @@ impl AtlasView {
                             false,
                             theme,
                             move |view, cx| {
-                                if view.show_active_terminal(cx) {
-                                    view.write_to_shell(format!("{cmd_text}\r").as_bytes());
-                                    cx.notify();
+                                if let Some(args) = cmd.strip_prefix("atlas ") {
+                                    view.run_atlas_tool(args, cx);
                                 }
                             },
                             cx,
@@ -2431,8 +2518,8 @@ impl AtlasView {
                 false,
             ))
             .child(setting_row(
-                "Smart Directory Memory (jump, z)",
-                Some("Frecency path tracker & ghost-text autosuggestion engine for instant folder jumps"),
+                "Directory Memory (jump)",
+                Some("Rank directories explicitly recorded with 'atlas jump --add'"),
                 tool_action_row("atlas jump --list", 715),
                 false,
             ))
@@ -2814,7 +2901,7 @@ impl AtlasView {
                 ("Explorer Context Menu", "General", SettingsTab::General, "Install or remove Open in Atlas+ in Windows 11 File Explorer"),
                 ("Confirm Process Exit", "General", SettingsTab::General, "Warn before closing tabs running foreground processes"),
                 ("Desktop Notifications", "General", SettingsTab::General, "Get alerts from terminal apps and when long shell commands finish"),
-                ("Atlas Jump (z)", "Tools & Satellites", SettingsTab::Tools, "Frecency directory memory & ghost-text inline path suggestions"),
+                ("Atlas Jump", "Tools & Satellites", SettingsTab::Tools, "List and search manually recorded directories"),
                 ("Atlas Serve (http)", "Tools & Satellites", SettingsTab::Tools, "Zero-dependency static HTTP file server with QR handoff"),
                 ("Atlas Hash (crypto)", "Tools & Satellites", SettingsTab::Tools, "Fast SHA-256 and MD5 checksums, Base64 & URL encoding"),
                 ("Atlas Clip (copy)", "Tools & Satellites", SettingsTab::Tools, "Terminal clipboard manager & pipe sink/source (cmd | atlas clip)"),
@@ -3041,13 +3128,18 @@ impl AtlasView {
                             .flex()
                             .items_center()
                             .justify_end()
+                            .on_mouse_move(cx.listener(|view, _: &gpui::MouseMoveEvent, _window, cx| {
+                                if !view.settings_scrollbar_hovered {
+                                    view.settings_scrollbar_hovered = true;
+                                    view.settings_scrollbar_opacity = 1.0;
+                                    view.settings_last_scroll_time = std::time::Instant::now();
+                                    cx.notify();
+                                }
+                            }))
                             .on_hover(cx.listener(|view, hovered: &bool, _window, cx| {
-                                if view.settings_scrollbar_hovered != *hovered {
-                                    view.settings_scrollbar_hovered = *hovered;
-                                    if *hovered {
-                                        view.settings_scrollbar_opacity = 1.0;
-                                        view.settings_last_scroll_time = std::time::Instant::now();
-                                    }
+                                if !*hovered && view.settings_scrollbar_hovered {
+                                    view.settings_scrollbar_hovered = false;
+                                    view.settings_last_scroll_time = std::time::Instant::now();
                                     cx.notify();
                                 }
                             }))

@@ -45,7 +45,7 @@ pub fn maybe_handle_cli() -> bool {
             return false;
         }
 
-        attach_parent_console();
+        let console = attach_parent_console();
         eprintln!();
         eprintln!("  \x1b[1;31matlas:\x1b[0m '{}' is not a registered satellite tool.", first);
         eprintln!("  Even our deep-space radar couldn't find that one.");
@@ -74,11 +74,12 @@ pub fn maybe_handle_cli() -> bool {
         eprintln!("  Run \x1b[1;36matlas -h\x1b[0m to view the full constellation of tools.");
         eprintln!();
         let _ = std::io::stderr().flush();
+        drop(console);
         std::process::exit(1);
     }
 
     // Attach to parent console and configure standard handles
-    attach_parent_console();
+    let _console = attach_parent_console();
 
     let subargs = if args.len() > 1 { &args[1..] } else { &[] };
 
@@ -125,7 +126,7 @@ pub fn print_tools_help() {
     println!("  \x1b[1;33mSYSTEM TOOLS:\x1b[0m");
     println!("    \x1b[1;36mversion, -v\x1b[0m       Rich system, GPU & runtime specification card");
     println!("    \x1b[1;36minfo, env\x1b[0m         Toolchain, detected shells & PTY environment audit");
-    println!("    \x1b[1;36mjump, z\x1b[0m           Smart directory memory & ghost-text autosuggestion engine");
+    println!("    \x1b[1;36mjump, z\x1b[0m           Rank and look up saved directories");
     println!("    \x1b[1;36mtop, proc\x1b[0m         Ultra-lightweight inline system memory & process snapshot");
     println!("    \x1b[1;36mtheme\x1b[0m             Inspect, list, and switch UI themes");
     println!("    \x1b[1;36mconfig\x1b[0m            Configuration getter, setter & direct editor");
@@ -157,7 +158,27 @@ pub fn print_tools_help() {
 }
 
 #[cfg(windows)]
-fn attach_parent_console() {
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleMode(handle: *mut core::ffi::c_void, mode: u32) -> i32;
+}
+
+struct ParentConsole {
+    #[cfg(windows)]
+    original_mode: Option<(*mut core::ffi::c_void, u32)>,
+}
+
+#[cfg(windows)]
+impl Drop for ParentConsole {
+    fn drop(&mut self) {
+        if let Some((handle, mode)) = self.original_mode {
+            unsafe { SetConsoleMode(handle, mode) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_parent_console() -> ParentConsole {
     unsafe {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -174,9 +195,6 @@ fn attach_parent_console() {
                 hTemplateFile: *mut core::ffi::c_void,
             ) -> *mut core::ffi::c_void;
             fn GetConsoleMode(hConsoleHandle: *mut core::ffi::c_void, lpMode: *mut u32) -> i32;
-            fn SetConsoleMode(hConsoleHandle: *mut core::ffi::c_void, dwMode: u32) -> i32;
-            fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
-            fn SetConsoleCP(wCodePageID: u32) -> i32;
         }
 
         const ATTACH_PARENT_PROCESS: u32 = 0xFFFFFFFF;
@@ -197,9 +215,7 @@ fn attach_parent_console() {
 
         // Try to attach to the parent console if invoked from terminal
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        let _ = SetConsoleOutputCP(65001);
-        let _ = SetConsoleCP(65001);
-
+        let mut output = existing_stdout;
         if !stdout_is_pipe {
             let conout_name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
             let conout = CreateFileW(
@@ -216,10 +232,7 @@ fn attach_parent_console() {
                 SetStdHandle(STD_OUTPUT_HANDLE, conout);
                 SetStdHandle(STD_ERROR_HANDLE, conout);
 
-                let mut mode: u32 = 0;
-                if GetConsoleMode(conout, &mut mode) != 0 {
-                    SetConsoleMode(conout, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-                }
+                output = conout;
             }
 
             let conin_name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
@@ -235,17 +248,25 @@ fn attach_parent_console() {
             if !conin.is_null() && conin != INVALID_HANDLE_VALUE {
                 SetStdHandle(STD_INPUT_HANDLE, conin);
             }
-        } else {
-            let mut mode: u32 = 0;
-            if GetConsoleMode(existing_stdout, &mut mode) != 0 {
-                SetConsoleMode(existing_stdout, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-            }
         }
+
+        let mut mode = 0;
+        let original_mode = if GetConsoleMode(output, &mut mode) != 0
+            && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0
+            && SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        {
+            Some((output, mode))
+        } else {
+            None
+        };
+        ParentConsole { original_mode }
     }
 }
 
 #[cfg(not(windows))]
-fn attach_parent_console() {}
+fn attach_parent_console() -> ParentConsole {
+    ParentConsole {}
+}
 
 #[cfg(test)]
 mod tests {

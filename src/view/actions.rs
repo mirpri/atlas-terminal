@@ -16,7 +16,7 @@ use gpui::{
     MouseButton, Rgba, Window, div, px, rgb, svg,
 };
 
-use crate::session::{Profile, Session, SessionMsg, TerminalNotice};
+use crate::session::{Profile, Session, SessionMsg, SessionStartup, TerminalNotice};
 use crate::theme::Theme;
 use crate::ui::animation::OVERLAY_OUT_MS;
 use crate::workspace::{home_dir, profile_title, CursorMotionState, Pane, SplitAxis, Tab, TabMotion};
@@ -31,6 +31,13 @@ fn next_tab_id() -> u64 {
 }
 
 impl AtlasView {
+    fn profile_arguments(&self, profile: &Profile) -> Option<&str> {
+        match profile {
+            Profile::Ssh(_) | Profile::Neovim(_) => None,
+            _ => self.user_profile.launcher_arguments(&self.user_profile.launcher_id(profile)),
+        }
+    }
+
     /// Grid size to spawn a new PTY at: the active pane's current grid when
     /// one exists, so a fresh shell starts at (roughly) its final width
     /// instead of the classic 80x24 and reflowing under its first prompt.
@@ -92,6 +99,21 @@ impl AtlasView {
         startup_file: Option<&std::path::Path>,
         cx: &mut Context<Self>,
     ) {
+        let startup = startup_file.map_or(SessionStartup::Shell, SessionStartup::File);
+        self.new_tab_with_startup(profile, cwd_override, startup, cx);
+    }
+
+    pub(crate) fn run_atlas_tool(&mut self, args: &str, cx: &mut Context<Self>) {
+        self.new_tab_with_startup(Profile::Cmd, None, SessionStartup::AtlasTool(args), cx);
+    }
+
+    fn new_tab_with_startup(
+        &mut self,
+        profile: Profile,
+        cwd_override: Option<PathBuf>,
+        startup: SessionStartup<'_>,
+        cx: &mut Context<Self>,
+    ) {
         let id = next_tab_id();
         let epoch = self.next_epoch;
         self.next_epoch += 1;
@@ -113,6 +135,11 @@ impl AtlasView {
             self.user_profile.add_recent_directory(&d.to_string_lossy());
         }
         let (init_cols, init_rows) = self.default_grid_size();
+        let arguments = if matches!(startup, SessionStartup::AtlasTool(_)) {
+            None
+        } else {
+            self.profile_arguments(&profile)
+        };
         match Session::spawn(
             init_cols,
             init_rows,
@@ -120,7 +147,8 @@ impl AtlasView {
             profile.clone(),
             self.app_settings.scrollback_lines,
             self.app_settings.ssh_config_path.as_deref(),
-            startup_file,
+            arguments,
+            startup,
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -142,6 +170,7 @@ impl AtlasView {
                         ascii_ink: crate::terminal::AsciiInkState::default(),
                         pane_expansion: 1.0,
                         focus_progress: 1.0,
+                        scrollbar_highlight: 0.0,
                         closing: false,
                         running_cmd: None,
                         running_icon: None,
@@ -160,8 +189,12 @@ impl AtlasView {
             Err(err) => {
                 eprintln!("atlas-native: failed to spawn shell: {err:#}");
                 crate::log_line(&format!("tab {id}: spawn failed: {err:#}"));
-                if matches!(profile, Profile::Neovim(_)) {
+                if matches!(startup, SessionStartup::AtlasTool(_)) {
+                    self.show_update_toast(format!("Could not run Atlas command. {err}"), false, cx);
+                } else if matches!(profile, Profile::Neovim(_)) {
                     self.show_update_toast(format!("Could not open Neovim. {err}"), false, cx);
+                } else if self.profile_arguments(&profile).is_some() {
+                    self.show_update_toast(format!("Could not launch {}. {err}", profile_title(&profile)), false, cx);
                 }
             }
         }
@@ -262,7 +295,8 @@ impl AtlasView {
             profile.clone(),
             self.app_settings.scrollback_lines,
             self.app_settings.ssh_config_path.as_deref(),
-            None,
+            self.profile_arguments(&profile),
+            SessionStartup::Shell,
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -273,6 +307,7 @@ impl AtlasView {
                         pane.epoch = epoch;
                         pane.watch_owner = watch_owner;
                         pane.session = session.clone();
+                        pane.scrollbar_highlight = 0.0;
                         pane.cwd = cwd;
                         pane.branch = None;
                         pane.title = profile_title(&profile);
@@ -317,7 +352,8 @@ impl AtlasView {
             profile.clone(),
             self.app_settings.scrollback_lines,
             self.app_settings.ssh_config_path.as_deref(),
-            None,
+            self.profile_arguments(&profile),
+            SessionStartup::Shell,
         ) {
             Ok((session, rx)) => {
                 let session = Rc::new(RefCell::new(session));
@@ -339,6 +375,7 @@ impl AtlasView {
                         ascii_ink: crate::terminal::AsciiInkState::default(),
                         pane_expansion: 0.05,
                         focus_progress: 1.0,
+                        scrollbar_highlight: 0.0,
                         closing: false,
                         running_cmd: None,
                         running_icon: None,
@@ -950,7 +987,7 @@ impl AtlasView {
                         let cwd = crate::workspace::sanitize_working_dir(live.or_else(|| p.cwd.clone()))
                             .or_else(home_dir);
                         crate::workspace::SavedPane {
-                            profile: p.profile.to_serialized_id(),
+                            profile: self.user_profile.launcher_id(&p.profile),
                             cwd,
                         }
                     })
@@ -1018,7 +1055,7 @@ impl AtlasView {
             for saved_pane in saved_tab.panes {
                 let epoch = self.next_epoch;
                 self.next_epoch += 1;
-                let profile = Profile::from_name(&saved_pane.profile);
+                let profile = self.user_profile.restore_profile(&saved_pane.profile);
                 let cwd = crate::workspace::sanitize_working_dir(saved_pane.cwd)
                     .or_else(|| crate::workspace::resolve_start_directory("current", None));
 
@@ -1029,7 +1066,8 @@ impl AtlasView {
                     profile.clone(),
                     self.app_settings.scrollback_lines,
                     self.app_settings.ssh_config_path.as_deref(),
-                    None,
+                    self.profile_arguments(&profile),
+                    SessionStartup::Shell,
                 ) {
                     Ok((session, rx)) => {
                         let session = Rc::new(RefCell::new(session));
@@ -1048,6 +1086,7 @@ impl AtlasView {
                             ascii_ink: crate::terminal::AsciiInkState::default(),
                             pane_expansion: 1.0,
                             focus_progress: 1.0,
+                            scrollbar_highlight: 0.0,
                             closing: false,
                             running_cmd: None,
                             running_icon: None,
